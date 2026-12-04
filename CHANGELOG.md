@@ -2,6 +2,18 @@
 
 Все заметные изменения проекта **FreeTG** документируются в этом файле.
 
+## [0.5.0] — 2026-12-04
+
+### Добавлено
+- **Встроенный `zapret2` (`winws2.exe` + Lua) с A/B-переключением на `zapret1` (`winws.exe`):** поддержка профилей `--lua-desync` на лету без ручных `.bat`-скриптов и автоматическая уступка при запущенном внешнем `zapret` / `winws` / `winws2`.
+- **Расширенные профили из `zapret-discord-youtube 2.0.0-rc3`:** добавлены профили `z2_tlsmod_zero4` (`zero4` + `tls_mod` + `multidisorder` без `tcp_md5`) и `z2_hostfakesplit` (`tls_clienthello_sochi_park.bin` + `hostfakesplit`), а также именованные профили `CF-Domains` и `CF-IPs`.
+- **Диагностика среды Windows (`check_winws_environment`):** автоматическая проверка не-ASCII/кириллических путей (`WINWS_RUNTIME_DIR`), выключенных `TCP timestamps`, конфликтующих процессов (`adguardsvc.exe`, `goodbyedpi.exe`) и зависшей службы `WinDivert`.
+- **Автоматическая проверка обновлений через GitHub Releases (`freetg/updater.py`):** анонимный опрос `releases/latest`, баннер в настройках и диалог обновления.
+
+### Изменено
+- **Облегчённый GUI на `tkinter` + нативном Win32-трее (`win_tray.py`):** полный отказ от `PyQt6` уменьшил размер standalone-сборки `FreeTG.exe` с ~39.8 МБ до ~13.9 МБ при сохранении тёмной темы, адаптивной вёрстки и уведомлений.
+- **Оптимизированы ресурсы:** сжаты `assets/logo.png` и `icon.ico`.
+
 ## [0.2.2] — 2026-11-23
 
 ### Улучшено

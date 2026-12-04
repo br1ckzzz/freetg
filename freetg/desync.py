@@ -38,6 +38,9 @@ _WINWS2_FILES: Tuple[str, ...] = (
     "cygwin1.dll",
     "lua/zapret-lib.lua",
     "lua/zapret-antidpi.lua",
+    "tls_clienthello_www_sferum_ru.bin",
+    "tls_clienthello_sochi_park.bin",
+    "stun2.bin",
 )
 
 _WINWS1_FILES: Tuple[str, ...] = (
@@ -51,12 +54,16 @@ _WINWS1_FILES: Tuple[str, ...] = (
 
 ZAPRET2_PROFILE_ORDER: Tuple[str, ...] = (
     "z2_md5_disorder",
+    "z2_tlsmod_zero4",
+    "z2_hostfakesplit",
     "z2_autottl_fakedsplit",
     "z2_disorder_only",
 )
 
 ZAPRET2_PROFILE_LABELS: Dict[str, str] = {
     "z2_md5_disorder": "md5 + multidisorder",
+    "z2_tlsmod_zero4": "zero4 + tls_mod + multidisorder (без md5)",
+    "z2_hostfakesplit": "hostfakesplit + sochi_park (EXP)",
     "z2_autottl_fakedsplit": "autottl + fakedsplit",
     "z2_disorder_only": "multidisorder (без фейков, для роутера/NAT)",
 }
@@ -65,6 +72,15 @@ ZAPRET2_PROFILES: Dict[str, Tuple[str, ...]] = {
     "z2_md5_disorder": (
         "--lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000:repeats=6",
         "--lua-desync=multidisorder:pos=1,midsld",
+    ),
+    "z2_tlsmod_zero4": (
+        "--lua-desync=fake:blob=zero4:tcp_ts=-600000:repeats=4",
+        "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_ts=-600000:repeats=4",
+        "--lua-desync=multidisorder:pos=1,midsld",
+    ),
+    "z2_hostfakesplit": (
+        "--lua-desync=fake:blob=tls_sochi_park:tcp_ts=-600000:repeats=4",
+        "--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:ip_id=zero",
     ),
     "z2_autottl_fakedsplit": (
         "--lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20:tcp_md5",
@@ -186,26 +202,82 @@ def is_user_admin() -> bool:
         return False
 
 
-def _list_winws_pids() -> List[int]:
-    """Return PIDs of all running winws.exe and winws2.exe processes."""
+def _list_matching_pids(names: frozenset[str]) -> List[Tuple[int, str]]:
+    """Return (pid, exe_name_lower) for running Windows processes matching names."""
     if sys.platform != "win32":
         return []
     kernel32 = ctypes.windll.kernel32
     snap = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
     if snap == ctypes.c_void_p(-1).value or not snap:
         return []
-    pids: List[int] = []
+    matches: List[Tuple[int, str]] = []
     try:
         entry = _PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
         ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
         while ok:
-            if entry.szExeFile.lower() in _WINWS_EXE_NAMES:
-                pids.append(int(entry.th32ProcessID))
+            exe = entry.szExeFile.lower()
+            if exe in names:
+                matches.append((int(entry.th32ProcessID), exe))
             ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
     finally:
         kernel32.CloseHandle(snap)
-    return pids
+    return matches
+
+
+def _list_winws_pids() -> List[int]:
+    """Return PIDs of all running winws.exe and winws2.exe processes."""
+    return [pid for pid, _ in _list_matching_pids(_WINWS_EXE_NAMES)]
+
+
+def check_winws_environment() -> List[str]:
+    """Check Windows runtime conditions that commonly break WinDivert/zapret2."""
+    if sys.platform != "win32":
+        return []
+    warnings: List[str] = []
+    if not str(WINWS_RUNTIME_DIR).isascii():
+        warnings.append(
+            f"Путь '{WINWS_RUNTIME_DIR}' содержит кириллицу/не-ASCII — используйте --portable в C:\\FreeTG"
+        )
+    conflicts = sorted({exe for _, exe in _list_matching_pids(frozenset({"adguardsvc.exe", "goodbyedpi.exe"}))})
+    if conflicts:
+        warnings.append(f"Конфликтующий процесс: {', '.join(conflicts)}")
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        res = subprocess.run(
+            ["netsh", "interface", "tcp", "show", "global"],
+            capture_output=True,
+            text=True,
+            encoding="cp866",
+            errors="ignore",
+            creationflags=flags,
+            timeout=1.5,
+        )
+        for line in res.stdout.splitlines():
+            low = line.lower()
+            if "timestamp" in low or "временн" in low:
+                if "disabled" in low or "отключ" in low:
+                    warnings.append("TCP timestamps отключены (профили tcp_ts могут не работать)")
+                break
+    except Exception:
+        pass
+
+    if not _list_winws_pids():
+        try:
+            res = subprocess.run(
+                ["sc.exe", "query", "WinDivert"],
+                capture_output=True,
+                text=True,
+                errors="ignore",
+                creationflags=flags,
+                timeout=1.5,
+            )
+            if "RUNNING" in res.stdout or "STOP_PENDING" in res.stdout:
+                warnings.append("Зависшая служба WinDivert без winws/winws2")
+        except Exception:
+            pass
+    return warnings
 
 
 def _quote_arg(arg: str) -> str:
@@ -295,8 +367,13 @@ def _build_zapret2_args(winws_dir: Path, worker_domain: str, profile: str) -> Li
 
     return [
         "--wf-tcp-out=443",
+        "--blob=zero4:0x00000000",
+        "--blob=tls_sferum:@tls_clienthello_www_sferum_ru.bin",
+        "--blob=tls_sochi_park:@tls_clienthello_sochi_park.bin",
+        "--blob=stun2:@stun2.bin",
         "--lua-init=@lua/zapret-lib.lua",
         "--lua-init=@lua/zapret-antidpi.lua",
+        "--name=CF-Domains",
         "--filter-tcp=443",
         "--filter-l7=tls",
         "--hostlist=cf_domains.txt",
@@ -304,6 +381,7 @@ def _build_zapret2_args(winws_dir: Path, worker_domain: str, profile: str) -> Li
         "--payload=tls_client_hello",
         *desync_calls,
         "--new",
+        "--name=CF-IPs",
         "--filter-tcp=443",
         "--filter-l7=tls",
         "--ipset=cf_ipset.txt",
@@ -441,6 +519,9 @@ class BuiltinDesyncManager:
                 return False, stage_err
 
             winws_exe = winws_dir / exe_name
+            env_warnings = check_winws_environment()
+            for w in env_warnings:
+                log.warning("WinDivert/env check: %s", w)
             try:
                 args = self._build_args(
                     winws_dir, clean_domain, profile=eff_profile, engine=eff_engine
@@ -473,7 +554,8 @@ class BuiltinDesyncManager:
                         rc = proc.returncode
                         self._popen = None
                         self._pid = None
-                        return False, f"Встроенный {exe_name} завершился сразу (код {rc})"
+                        hint = f" ({env_warnings[0]})" if env_warnings else ""
+                        return False, f"Встроенный {exe_name} завершился сразу (код {rc}){hint}"
                 else:
                     WINWS_ARGS_JSON.write_text(
                         json.dumps(args, ensure_ascii=False), encoding="utf-8"

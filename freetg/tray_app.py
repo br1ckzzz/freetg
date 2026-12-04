@@ -47,6 +47,7 @@ from .crypto import (
 from .desync import (
     ZAPRET2_PROFILE_LABELS,
     ZAPRET2_PROFILE_ORDER,
+    check_winws_environment,
     desync_manager,
     has_bundled_engine,
 )
@@ -915,21 +916,27 @@ async def test_worker_connectivity_async(
             elif desync_manager.is_running():
                 winws_note = f", {desync_manager.active_engine or 'zapret2'}"
 
+        env_warn = ""
+        if (not deep_ok or bmode in ("windivert", "windivert1")) and bmode != "direct":
+            warnings = check_winws_environment()
+            if warnings:
+                env_warn = "\n⚠ " + "; ".join(warnings)
+
         frag_note = ", TLS-фраг вкл" if effective_frag else ""
         if deep_ok and len(ok_dcs) == 3:
             return (
                 f"✓ Все датацентры ({', '.join(ok_dcs)}) работают: {target_label} "
-                f"(режим {mode_label}{frag_note}{winws_note}).",
+                f"(режим {mode_label}{frag_note}{winws_note}).{env_warn}",
                 effective_frag,
             )
         if ok_dcs:
             return (
                 f"~ Частичный успех ({target_label}, режим {mode_label}{frag_note}{winws_note}):\n"
                 f"✓ Доступны: {', '.join(ok_dcs)}\n"
-                f"✗ Проблемы: {'; '.join(fail_lines)}",
+                f"✗ Проблемы: {'; '.join(fail_lines)}{env_warn}",
                 effective_frag,
             )
-        return f"✗ {target_label} не проходит проверку:\n" + "\n".join(fail_lines), effective_frag
+        return f"✗ {target_label} не проходит проверку:\n" + "\n".join(fail_lines) + env_warn, effective_frag
     except Exception as exc:
         return f"✗ Ошибка проверки {target_label}: {exc}", frag_tls
 
@@ -1188,9 +1195,7 @@ class SettingsDialog:
     ]
     _PROFILE_ITEMS: List[Tuple[str, str]] = [
         ("auto", "Авто (перебор стратегий)"),
-        ("z2_md5_disorder", "Профиль 1: md5 + multidisorder"),
-        ("z2_autottl_fakedsplit", "Профиль 2: autottl + fakedsplit"),
-        ("z2_disorder_only", "Профиль 3: только multidisorder (роутер/NAT)"),
+        *((k, f"Профиль {i}: {ZAPRET2_PROFILE_LABELS.get(k, k)}") for i, k in enumerate(ZAPRET2_PROFILE_ORDER, 1)),
     ]
     _MODE_ITEMS: List[Tuple[str, str]] = [
         ("auto", "Авто (V1 / V2)"),

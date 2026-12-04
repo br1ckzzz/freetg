@@ -111,7 +111,7 @@ class CryptoUnitTests(unittest.TestCase):
                 self.assertEqual(parsed.proto_tag, tag)
 
     def test_public_pool_defaults_and_domain_parsing(self):
-        self.assertEqual(__version__, "0.3.0-z2ab")
+        self.assertEqual(__version__, "0.5.0")
         self.assertEqual(DEFAULT_WORKER_DOMAIN, "")
         self.assertEqual(parse_worker_domains(""), [])
         self.assertEqual(
@@ -269,11 +269,19 @@ class CryptoUnitTests(unittest.TestCase):
                 args = _build_zapret2_args(td, "my.workers.dev, proxy.example.com", prof)
                 joined = " ".join(args)
                 self.assertIn("--wf-tcp-out=443", args)
+                self.assertIn("--blob=zero4:0x00000000", args)
+                self.assertIn("--name=CF-Domains", args)
+                self.assertIn("--name=CF-IPs", args)
                 self.assertIn("--lua-init=@lua/zapret-lib.lua", args)
                 self.assertIn("--lua-init=@lua/zapret-antidpi.lua", args)
                 self.assertIn("--hostlist=cf_domains.txt", args)
                 self.assertIn("--ipset=cf_ipset.txt", args)
-                self.assertIn("multidisorder" if "disorder" in prof else "fakedsplit", joined)
+                if "hostfakesplit" in prof:
+                    self.assertIn("hostfakesplit", joined)
+                elif "fakedsplit" in prof:
+                    self.assertIn("fakedsplit", joined)
+                else:
+                    self.assertIn("multidisorder", joined)
                 if prof == "z2_disorder_only":
                     self.assertNotIn("fake:blob", joined)
             doms_txt = (td / "cf_domains.txt").read_text(encoding="ascii")
@@ -283,6 +291,8 @@ class CryptoUnitTests(unittest.TestCase):
             args_v1 = _build_zapret1_args(td, "proxy.example.com")
             self.assertIn("--dpi-desync", args_v1)
 
+        from freetg.desync import check_winws_environment
+        self.assertIsInstance(check_winws_environment(), list)
         self.assertTrue(has_bundled_engine("zapret2"))
         self.assertTrue(has_bundled_engine("zapret1"))
         mgr = BuiltinDesyncManager()
