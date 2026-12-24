@@ -35,8 +35,8 @@ a = Analysis(
     optimize=0,
 )
 
-# Drop root-level duplicate cygwin1.dll (staged safely inside assets/winws/)
-a.binaries = [b for b in a.binaries if os.path.basename(b[0]).lower() != 'cygwin1.dll']
+# Drop only root-level duplicate cygwin1.dll while preserving assets/winws/cygwin1.dll
+a.binaries = [b for b in a.binaries if b[0].replace('\\', '/').lower() != 'cygwin1.dll']
 
 # Drop bulky non-runtime Tcl/Tk tzdata & demo files
 a.datas = [

@@ -9,8 +9,9 @@ import sys
 from pathlib import Path
 
 from freetg import __version__
-from freetg.app_config import APP_DIR, DEFAULT_CONFIG, ensure_dirs, load_config, resource_path, setup_logging
+from freetg.app_config import APP_DIR, DEFAULT_CONFIG, ensure_dirs, load_config, resolve_theme, resource_path, setup_logging
 from freetg.crypto import AES_BACKEND_NAME
+from freetg.desync import cleanup_stale_winws, verify_sidecars
 from freetg.tray_app import ProxyController, run_tray_main
 
 
@@ -59,10 +60,12 @@ def run_selftest() -> int:
         finally:
             controller.stop(timeout=5.0)
 
+    sidecars_ok, sidecars_err = verify_sidecars("zapret2")
     payload = {
-        "status": "SELFTEST_OK" if (ok and tcp_ok) else "SELFTEST_FAILED",
+        "status": "SELFTEST_OK" if (ok and tcp_ok and sidecars_ok) else "SELFTEST_FAILED",
         "version": __version__,
         "aes_backend": AES_BACKEND_NAME,
+        "theme_resolved": resolve_theme("auto"),
         "logo_exists": logo_path.exists(),
         "logo_path": str(logo_path),
         "icon_exists": icon_path.exists(),
@@ -70,6 +73,8 @@ def run_selftest() -> int:
         "winws2_exists": winws2_exe.exists(),
         "winws2_lua_exists": lua_antidpi.exists(),
         "winws1_exists": winws1_exe.exists(),
+        "sidecars_verified": sidecars_ok,
+        "sidecars_error": sidecars_err,
         "bind_ok": ok,
         "tcp_ok": tcp_ok,
         "error": err,
@@ -82,12 +87,26 @@ def run_selftest() -> int:
         pass
 
     _safe_print(json.dumps(payload, ensure_ascii=False))
-    return 0 if (ok and tcp_ok) else 1
+    return 0 if (ok and tcp_ok and sidecars_ok) else 1
+
+
+def run_cleanup() -> int:
+    """Stop any orphaned winws/winws2 processes and stale WinDivert service without GUI."""
+    ok, msg = cleanup_stale_winws()
+    payload = {
+        "status": "CLEANUP_OK" if ok else "CLEANUP_WARN",
+        "version": __version__,
+        "message": msg,
+    }
+    _safe_print(json.dumps(payload, ensure_ascii=False))
+    return 0 if ok else 1
 
 
 def main() -> int:
     if "--selftest" in sys.argv:
         return run_selftest()
+    if "--cleanup" in sys.argv or "--recover" in sys.argv:
+        return run_cleanup()
     return run_tray_main()
 
 

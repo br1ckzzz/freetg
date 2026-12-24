@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 import ctypes.wintypes as wintypes
+import hashlib
 import json
 import logging
 import os
@@ -51,6 +52,19 @@ _WINWS1_FILES: Tuple[str, ...] = (
     "stun2.bin",
     "tls_clienthello_www_sferum_ru.bin",
 )
+
+SIDECAR_SHA256: Dict[str, str] = {
+    "WinDivert.dll": "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2",
+    "WinDivert64.sys": "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2",
+    "cygwin1.dll": "103104a52e5293ce418944725df19e2bf81ad9269b9a120d71d39028e821499b",
+    "stun2.bin": "b7c2497496039c541f7337ac8536813f0a1cf52363ab2faa5213b7816d458813",
+    "tls_clienthello_sochi_park.bin": "ad552922acfe029521da884ea29f4bb28bb6bdcee9b1a70b46adbfd266c11d4d",
+    "tls_clienthello_www_sferum_ru.bin": "e6dd8d724eecc6a7340bf64e2ebec81c60bc4e078c6f702b4b6ba9bf184180ad",
+    "winws.exe": "affb4f69d2ea302a7abccd5325d81826e140ddae014f1e070bc4a6c0dd555188",
+    "winws2.exe": "9f25492575ff7c3f9e0d6211daac85704c309a0ca695423f0276d9ebde3156aa",
+    "lua/zapret-antidpi.lua": "e4e07321921e8f28d2e93844d51674eddff19901d04f8f659ae06d589edd7ce7",
+    "lua/zapret-lib.lua": "d6c0c18c94723f918b4d8ae377b13e6f2399e2fcc2d54d5a1d7ba0bf6e174852",
+}
 
 ZAPRET2_PROFILE_ORDER: Tuple[str, ...] = (
     "z2_md5_disorder",
@@ -313,27 +327,138 @@ def _write_cf_lists(worker_domain: str, target_dir: Path) -> Tuple[Path, Path]:
     return ipset_path, domains_path
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def verify_sidecars(
+    engine: str = "zapret2",
+    src_dir: Optional[Path] = None,
+) -> Tuple[bool, Optional[str]]:
+    """Verify bundled zapret sidecar binaries and Lua modules against pinned SHA-256."""
+    base = src_dir if src_dir is not None else resource_path("assets/winws")
+    required = _WINWS1_FILES if engine == "zapret1" else _WINWS2_FILES
+    missing = [name for name in required if not (base / name).exists()]
+    if missing:
+        return False, f"Отсутствуют файлы встроенного {engine}: {', '.join(missing)}"
+    mismatched: List[str] = []
+    for name in required:
+        expected = SIDECAR_SHA256.get(name)
+        if not expected:
+            continue
+        actual = _sha256_file(base / name)
+        if actual != expected:
+            mismatched.append(name)
+    if mismatched:
+        return False, f"Нарушена контрольная сумма SHA-256 сайдкаров: {', '.join(mismatched)}"
+    return True, None
+
+
 def _stage_winws_files(engine: str = "zapret2") -> Tuple[Optional[Path], Optional[str]]:
-    """Copy bundled zapret binaries and Lua modules into %APPDATA%\\FreeTG\\winws_bin."""
+    """Verify and copy bundled zapret binaries and Lua modules into %APPDATA%\\FreeTG\\winws_bin."""
     ensure_dirs()
     src_dir = resource_path("assets/winws")
-    required = _WINWS1_FILES if engine == "zapret1" else _WINWS2_FILES
-    missing = [name for name in required if not (src_dir / name).exists()]
-    if missing:
-        return None, f"Отсутствуют файлы встроенного {engine}: {', '.join(missing)}"
+    ok_sha, err_sha = verify_sidecars(engine, src_dir)
+    if not ok_sha:
+        return None, err_sha
 
+    required = _WINWS1_FILES if engine == "zapret1" else _WINWS2_FILES
     WINWS_RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     for name in required:
         src = src_dir / name
         dst = WINWS_RUNTIME_DIR / name
         dst.parent.mkdir(parents=True, exist_ok=True)
+        expected = SIDECAR_SHA256.get(name)
         try:
-            if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+            needs_copy = not dst.exists() or dst.stat().st_size != src.stat().st_size
+            if not needs_copy and expected:
+                needs_copy = _sha256_file(dst) != expected
+            if needs_copy:
                 shutil.copy2(src, dst)
         except OSError as exc:
             if not dst.exists():
                 return None, f"Не удалось подготовить {name}: {exc}"
     return WINWS_RUNTIME_DIR, None
+
+
+def cleanup_stale_winws() -> Tuple[bool, str]:
+    """Stop any orphaned FreeTG winws/winws2 processes and stale WinDivert service."""
+    if sys.platform != "win32":
+        return True, "На данной ОС драйвер WinDivert не используется."
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    desync_manager.stop()
+    actions: List[str] = []
+
+    runtime_str = str(WINWS_RUNTIME_DIR).replace("'", "''")
+    ps_cmd = (
+        f"$rt = '{runtime_str}'; "
+        "Get-CimInstance Win32_Process -Filter \"Name='winws.exe' OR Name='winws2.exe'\" | "
+        "ForEach-Object { "
+        "  if ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($rt, [System.StringComparison]::OrdinalIgnoreCase)) { "
+        "    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; "
+        "    Write-Output $_.ProcessId "
+        "  } "
+        "}"
+    )
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            creationflags=flags,
+            timeout=5.0,
+        )
+        killed = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().isdigit()]
+        if killed:
+            actions.append(f"остановлены процессы winws ({', '.join(killed)})")
+    except Exception:
+        pass
+
+    for stale in (WINWS_PID_FILE, WINWS_STOP_FILE):
+        try:
+            if stale.exists():
+                stale.unlink()
+                actions.append(f"удалён {stale.name}")
+        except OSError:
+            pass
+
+    if not _list_winws_pids():
+        try:
+            q = subprocess.run(
+                ["sc.exe", "query", "WinDivert"],
+                capture_output=True,
+                text=True,
+                errors="ignore",
+                creationflags=flags,
+                timeout=2.0,
+            )
+            if "RUNNING" in q.stdout or "STOP_PENDING" in q.stdout:
+                st = subprocess.run(
+                    ["sc.exe", "stop", "WinDivert"],
+                    capture_output=True,
+                    text=True,
+                    errors="ignore",
+                    creationflags=flags,
+                    timeout=3.0,
+                )
+                if st.returncode == 0:
+                    actions.append("служба WinDivert остановлена")
+                else:
+                    return False, "Зависшая служба WinDivert требует прав администратора (запустите --cleanup от имени администратора)."
+        except Exception:
+            pass
+
+    if not actions:
+        return True, "Зависших процессов winws2 и службы WinDivert не обнаружено."
+    return True, "Очистка выполнена: " + "; ".join(actions) + "."
 
 
 def has_bundled_engine(engine: str) -> bool:

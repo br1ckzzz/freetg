@@ -42,6 +42,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "autostart": False,
     "check_updates": True,
     "skipped_update_tag": "",
+    "theme": "auto",
 }
 
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -251,6 +252,16 @@ def set_verbose_logging(verbose: bool) -> None:
     logging.getLogger("asyncio").setLevel(logging.WARNING)
 
 
+class _SafeRotatingFileHandler(RotatingFileHandler):
+    """RotatingFileHandler that tolerates Windows WinError 32 if another instance holds proxy.log."""
+
+    def doRollover(self) -> None:
+        try:
+            super().doRollover()
+        except PermissionError:
+            pass
+
+
 def setup_logging(
     verbose: bool = False,
     log_max_mb: float = 5,
@@ -267,7 +278,7 @@ def setup_logging(
             pass
 
     max_bytes = max(256 * 1024, int(float(log_max_mb or 5) * 1024 * 1024))
-    fh = RotatingFileHandler(
+    fh = _SafeRotatingFileHandler(
         str(LOG_FILE),
         maxBytes=max_bytes,
         backupCount=1,
@@ -326,3 +337,28 @@ def set_autostart_enabled(enabled: bool) -> Tuple[bool, Optional[str]]:
         return True, None
     except OSError as exc:
         return False, str(exc)
+
+
+def detect_system_theme() -> str:
+    """Return 'light' or 'dark' matching Windows Personalize AppsUseLightTheme."""
+    if winreg is None:
+        return "dark"
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            0,
+            winreg.KEY_READ,
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        return "light" if int(val) == 1 else "dark"
+    except Exception:
+        return "dark"
+
+
+def resolve_theme(theme_pref: str) -> str:
+    """Resolve user preference ('auto' | 'dark' | 'light') into 'dark' or 'light'."""
+    pref = (theme_pref or "auto").strip().lower()
+    if pref in ("dark", "light"):
+        return pref
+    return detect_system_theme()

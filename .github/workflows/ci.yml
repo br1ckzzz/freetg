@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit-and-privacy:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Privacy Gate & sidecar SHA-256 verification
+        run: python scripts/privacy_gate.py
+
+      - name: Run offline unit tests
+        run: python -m unittest test_freetg.CryptoUnitTests -v
+
+      - name: Build standalone FreeTG.exe & run selftest
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip pyinstaller cryptography
+          python -m PyInstaller --noconfirm --clean FreeTG.spec
+          $p = Start-Process -FilePath .\dist\FreeTG.exe -ArgumentList '--selftest' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "FreeTG.exe --selftest failed with exit code $($p.ExitCode)" }
+          $p2 = Start-Process -FilePath .\dist\FreeTG.exe -ArgumentList '--cleanup' -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "FreeTG.exe --cleanup failed with exit code $($p2.ExitCode)" }

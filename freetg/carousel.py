@@ -20,7 +20,9 @@ import time
 import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
+
+from . import __version__
 
 log = logging.getLogger("freetg.carousel")
 
@@ -119,7 +121,7 @@ def _decode_cfproxy_entry(entry: str) -> str:
 def _fetch_remote_public_domains_sync() -> List[str]:
     req = urllib.request.Request(
         CF_PUBLIC_DOMAINS_URL,
-        headers={"User-Agent": "FreeTG/0.5.0"},
+        headers={"User-Agent": f"FreeTG/{__version__}"},
     )
     with urllib.request.urlopen(req, timeout=6.0) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
@@ -168,6 +170,39 @@ _OP_PING = 0x9
 _OP_PONG = 0xA
 _MAX_WS_FRAME = 16 * 1024 * 1024
 _XOR_TABLES = tuple(bytes(v ^ k for v in range(256)) for k in range(256))
+
+
+_LOCAL_OFFLINE_ERRNOS = frozenset({
+    10050,  # WSAENETDOWN
+    10051,  # WSAENETUNREACH
+    10065,  # WSAEHOSTUNREACH
+    11001,  # WSAHOST_NOT_FOUND
+    11002,  # WSATRY_AGAIN
+    101,    # ENETUNREACH (Linux)
+    113,    # EHOSTUNREACH (Linux)
+    50,     # ENETDOWN (macOS)
+    51,     # ENETUNREACH (macOS)
+    65,     # EHOSTUNREACH (macOS)
+    -2,     # EAI_NONAME
+    -3,     # EAI_AGAIN
+})
+
+
+def classify_connect_failure(exc: BaseException) -> Optional[bool]:
+    """Three-state failure classifier inspired by domain_watcher:
+    - Returns None if the failure indicates local network / Wi-Fi / DNS outage (do NOT penalize pool).
+    - Returns False if a specific remote endpoint/domain failed (penalize that endpoint/domain).
+    """
+    if isinstance(exc, _socket.gaierror):
+        return None
+    if isinstance(exc, OSError):
+        code = getattr(exc, "winerror", None)
+        if code in _LOCAL_OFFLINE_ERRNOS:
+            return None
+        eno = getattr(exc, "errno", None)
+        if eno in _LOCAL_OFFLINE_ERRNOS:
+            return None
+    return False
 
 
 class WorkerRateLimitError(ConnectionError):
@@ -1064,6 +1099,9 @@ class DcCarouselPool:
         self._tls_timeout_streak = 0
         self._rr_cursor = 0
         self._cf_domain_cursor = 0
+        self._network_state: Optional[bool] = True  # True=ok, None=local offline, False=degraded
+        self._last_rtt_ms: Optional[int] = None
+        self._last_dc: Optional[int] = None
 
         self._idle: Dict[Tuple[int, bool], Deque[EphemeralWorkerSocket]] = {}
         self._refilling: Set[Tuple[int, bool]] = set()
@@ -1257,14 +1295,44 @@ class DcCarouselPool:
         self._rr_cursor += 1
         return ep
 
-    def _mark_endpoint_failed(self, ep: Tuple[str, int]) -> None:
+    def _mark_endpoint_failed(self, ep: Tuple[str, int], exc: Optional[BaseException] = None) -> None:
+        if exc is not None and classify_connect_failure(exc) is None:
+            if self._network_state is not None:
+                log.warning("Local network appears offline (%r); preserving Cloudflare pool cooldowns", exc)
+            self._network_state = None
+            return
         self._endpoint_cooldown[ep] = time.monotonic() + ENDPOINT_COOLDOWN_SECONDS
         self._endpoint_rtt.pop(ep, None)
 
-    def _mark_endpoint_ok(self, ep: Tuple[str, int], rtt: float) -> None:
+    def _mark_endpoint_ok(self, ep: Tuple[str, int], rtt: float, *, dc: Optional[int] = None) -> None:
         self._endpoint_cooldown.pop(ep, None)
+        self._network_state = True
         prev = self._endpoint_rtt.get(ep)
         self._endpoint_rtt[ep] = rtt if prev is None else (prev * 0.6 + rtt * 0.4)
+        self._last_rtt_ms = max(1, int(round(rtt * 1000)))
+        if dc is not None:
+            self._last_dc = dc
+
+    def get_pool_health(self) -> Dict[str, Any]:
+        """Return live pool and network-state summary for UI telemetry."""
+        now = time.monotonic()
+        domains = self.public_domains
+        domains_total = len(domains)
+        domains_healthy = sum(1 for d in domains if now >= self._cf_domain_cooldown.get(d, 0.0))
+        eps_total = len(self._endpoints)
+        eps_healthy = sum(1 for ep in self._endpoints if now >= self._endpoint_cooldown.get(ep, 0.0))
+        net_state = self._network_state
+        if net_state is True and domains_healthy == 0 and eps_healthy == 0:
+            net_state = False
+        return {
+            "domains_healthy": domains_healthy,
+            "domains_total": domains_total,
+            "endpoints_healthy": eps_healthy,
+            "endpoints_total": eps_total,
+            "network_state": net_state,
+            "last_rtt_ms": self._last_rtt_ms,
+            "last_dc": self._last_dc,
+        }
 
     def _mark_worker_rate_limited(self, domain: str) -> None:
         """Put a rate-limited custom Worker domain (HTTP 429) on cooldown until UTC midnight."""
@@ -1318,7 +1386,7 @@ class DcCarouselPool:
                     ssl_ctx=self.ssl_ctx,
                     frag_tls=self.frag_tls,
                 )
-                self._mark_endpoint_ok(ep, time.monotonic() - t0)
+                self._mark_endpoint_ok(ep, time.monotonic() - t0, dc=dc)
                 self.stats.sockets_opened += 1
                 return sock
             except WorkerRateLimitError as exc:
@@ -1329,8 +1397,10 @@ class DcCarouselPool:
                     raise
             except Exception as exc:
                 self.stats.sockets_failed += 1
-                self._mark_endpoint_failed(ep)
+                self._mark_endpoint_failed(ep, exc)
                 last_exc = exc
+                if classify_connect_failure(exc) is None:
+                    raise
         raise last_exc or ConnectionError("All Cloudflare endpoints failed")
 
     def _schedule_refill(self, dc: int, is_test_dc: bool) -> None:
@@ -1432,7 +1502,7 @@ class DcCarouselPool:
                     use_tls=use_tls,
                 )
                 self._cf_domain_cooldown.pop(base_domain, None)
-                self._mark_endpoint_ok((cf_ip, cf_port), time.monotonic() - t0)
+                self._mark_endpoint_ok((cf_ip, cf_port), time.monotonic() - t0, dc=dc)
                 self.stats.sockets_opened += 1
                 log.info(
                     "Stream DC%d connected via CF %s %s (%s:%d)",
@@ -1450,8 +1520,10 @@ class DcCarouselPool:
                 last_exc = exc
             except Exception as exc:
                 self.stats.sockets_failed += 1
-                self._mark_endpoint_failed((cf_ip, cf_port))
+                self._mark_endpoint_failed((cf_ip, cf_port), exc)
                 last_exc = exc
+                if classify_connect_failure(exc) is None:
+                    break
         raise last_exc or ConnectionError(
             f"All public CF {'Port 443' if use_tls else 'Port 80'} endpoints failed for DC{dc}"
         )
@@ -1524,7 +1596,7 @@ class DcCarouselPool:
                             frag_tls=(self.frag_tls if use_tls else False),
                             use_tls=use_tls,
                         )
-                        self._mark_endpoint_ok((ep[0], cf_port), time.monotonic() - t0)
+                        self._mark_endpoint_ok((ep[0], cf_port), time.monotonic() - t0, dc=dc)
                         if use_tls:
                             self._record_tls_result(tls_ok=True)
                         elif tls_timed_out:
@@ -1542,17 +1614,19 @@ class DcCarouselPool:
                         if not use_tls and exc.status in (301, 302, 307, 308, 403):
                             self._worker_no_port80.add(w_dom.lower())
                         else:
-                            self._mark_endpoint_failed((ep[0], cf_port))
+                            self._mark_endpoint_failed((ep[0], cf_port), exc)
                     except (TimeoutError, asyncio.TimeoutError) as exc:
                         self.stats.sockets_failed += 1
-                        self._mark_endpoint_failed((ep[0], cf_port))
+                        self._mark_endpoint_failed((ep[0], cf_port), exc)
                         last_exc = exc
                         if use_tls:
                             tls_timed_out = True
                     except Exception as exc:
                         self.stats.sockets_failed += 1
-                        self._mark_endpoint_failed((ep[0], cf_port))
+                        self._mark_endpoint_failed((ep[0], cf_port), exc)
                         last_exc = exc
+                        if classify_connect_failure(exc) is None:
+                            raise
 
         if can_cf_public:
             if self.prefer_port80_cf:

@@ -26,6 +26,8 @@ if sys.platform == "win32":
     _WM_NULL = 0x0000
     _WM_DESTROY = 0x0002
     _WM_CLOSE = 0x0010
+    _WM_QUERYENDSESSION = 0x0011
+    _WM_ENDSESSION = 0x0016
     _WM_COMMAND = 0x0111
     _WM_LBUTTONUP = 0x0202
     _WM_LBUTTONDBLCLK = 0x0203
@@ -160,11 +162,11 @@ def enable_high_dpi() -> None:
         pass
 
 
-def apply_dark_titlebar(hwnd: int) -> None:
-    """Enable native Windows 10/11 dark window titlebar for an HWND."""
+def apply_titlebar_theme(hwnd: int, *, dark: bool = True) -> None:
+    """Enable native Windows 10/11 dark or light window titlebar for an HWND."""
     if sys.platform != "win32" or _dwmapi is None or not hwnd:
         return
-    val = ctypes.c_int(1)
+    val = ctypes.c_int(1 if dark else 0)
     for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10 1903+)
         try:
             _dwmapi.DwmSetWindowAttribute(
@@ -175,6 +177,11 @@ def apply_dark_titlebar(hwnd: int) -> None:
             )
         except Exception:
             pass
+
+
+def apply_dark_titlebar(hwnd: int) -> None:
+    """Backwards-compatible alias enabling dark Windows titlebar."""
+    apply_titlebar_theme(hwnd, dark=True)
 
 
 def _load_hicon(icon_path: Optional[Path]) -> Tuple[int, bool]:
@@ -205,11 +212,14 @@ class Win32TrayIcon:
         *,
         on_activate: Optional[Callable[[], None]] = None,
         menu_builder: Optional[Callable[[], List[MenuItem]]] = None,
+        on_system_shutdown: Optional[Callable[[], None]] = None,
     ) -> None:
         self._icon_path = icon_path
         self._tooltip = (tooltip or "FreeTG")[:127]
         self._on_activate = on_activate
         self._menu_builder = menu_builder
+        self._on_system_shutdown = on_system_shutdown
+        self._shutdown_handled = False
         self._hwnd: int = 0
         self._hicon: int = 0
         self._owns_icon: bool = False
@@ -339,7 +349,25 @@ class Win32TrayIcon:
         taskbar_msg = _user32.RegisterWindowMessageW("TaskbarCreated")
         self._hicon, self._owns_icon = _load_hicon(self._icon_path)
 
+        def _fire_shutdown() -> None:
+            if self._shutdown_handled:
+                return
+            self._shutdown_handled = True
+            if self._on_system_shutdown is not None:
+                try:
+                    self._on_system_shutdown()
+                except Exception:
+                    pass
+
         def _wnd_proc(hwnd, msg, wparam, lparam):
+            if msg == _WM_QUERYENDSESSION:
+                _fire_shutdown()
+                return 1
+            if msg == _WM_ENDSESSION:
+                if wparam:
+                    _fire_shutdown()
+                    self._remove_nid()
+                return 0
             if msg == _WM_TRAY:
                 ev = lparam & 0xFFFF
                 if ev in (_WM_LBUTTONUP, _WM_LBUTTONDBLCLK):
@@ -389,6 +417,10 @@ class Win32TrayIcon:
         )
         self._hwnd = int(hwnd or 0)
         if self._hwnd:
+            try:
+                _kernel32.SetProcessShutdownParameters(0x3FF, 0)
+            except Exception:
+                pass
             self._add_nid()
         self._ready.set()
 

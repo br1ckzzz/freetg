@@ -111,7 +111,7 @@ class CryptoUnitTests(unittest.TestCase):
                 self.assertEqual(parsed.proto_tag, tag)
 
     def test_public_pool_defaults_and_domain_parsing(self):
-        self.assertEqual(__version__, "0.5.0")
+        self.assertEqual(__version__, "0.6.0")
         self.assertEqual(DEFAULT_WORKER_DOMAIN, "")
         self.assertEqual(parse_worker_domains(""), [])
         self.assertEqual(
@@ -301,7 +301,14 @@ class CryptoUnitTests(unittest.TestCase):
     def test_tkinter_dialogs_smoke_at_380px(self):
         import tkinter as tk
         from freetg.app_config import DEFAULT_CONFIG
-        from freetg.tray_app import FirstRunDialog, ProxyController, SettingsDialog, UpdateDialog
+        from freetg.tray_app import (
+            ErrorGuideDialog,
+            FirstRunDialog,
+            HumanizedErrorDialog,
+            ProxyController,
+            SettingsDialog,
+            UpdateDialog,
+        )
         from freetg.updater import UpdateInfo
 
         root = tk.Tk()
@@ -319,22 +326,101 @@ class CryptoUnitTests(unittest.TestCase):
             sd.win.geometry("380x440")
             sd.win.update()
             self.assertGreaterEqual(sd.win.winfo_width(), 380)
+            # Live theme switch smoke test (light -> dark -> auto)
+            sd._select_theme("light")
+            self.assertEqual(sd._p["name"], "light")
+            sd._select_theme("dark")
+            self.assertEqual(sd._p["name"], "dark")
+            sd._select_theme("auto")
             sd.win.destroy()
 
+            eg = ErrorGuideDialog(root, dict(DEFAULT_CONFIG))
+            eg.win.update()
+            self.assertGreaterEqual(eg.win.winfo_width(), 380)
+            eg.win.destroy()
+
+            he = HumanizedErrorDialog(root, "WinError 10048 address already in use", theme_pref="dark")
+            he.win.update()
+            he.win.destroy()
+
             upd = UpdateInfo(
-                tag="v0.4.0",
-                version="0.4.0",
-                html_url="https://github.com/br1ckzzz/freetg/releases/tag/v0.4.0",
-                download_url="https://github.com/br1ckzzz/freetg/releases/download/v0.4.0/FreeTG.exe",
+                tag="v0.7.0",
+                version="0.7.0",
+                html_url="https://github.com/br1ckzzz/freetg/releases/tag/v0.7.0",
+                download_url="https://github.com/br1ckzzz/freetg/releases/download/v0.7.0/FreeTG.exe",
                 notes_summary="Новые возможности",
-                published_at="2026-11-23T20:00:00Z",
+                published_at="2026-12-24T20:00:00Z",
+                checksums_url="https://github.com/br1ckzzz/freetg/releases/download/v0.7.0/SHA256SUMS.txt",
             )
-            ud = UpdateDialog(root, upd)
+            ud = UpdateDialog(root, upd, theme_pref="light")
             ud.win.update()
             self.assertGreaterEqual(ud.win.winfo_width(), 380)
             ud.win.destroy()
         finally:
             root.destroy()
+
+    def test_v060_three_state_network_errors_redaction_and_sidecars(self):
+        import socket
+        import tempfile
+        from pathlib import Path
+        from freetg.carousel import classify_connect_failure
+        from freetg.desync import verify_sidecars
+        from freetg.errors import humanize_error, redact_log_text
+        from freetg.updater import parse_sha256sums, verify_file_sha256
+
+        # Three-state classifier: local offline returns None and preserves CF pool cooldowns
+        offline_err = socket.gaierror(11001, "getaddrinfo failed")
+        self.assertIsNone(classify_connect_failure(offline_err))
+        self.assertIs(classify_connect_failure(TimeoutError("tls timeout")), False)
+
+        pool = DcCarouselPool("", mode="v1", pool_size=1)
+        ep = ("162.159.152.4", 443)
+        pool._mark_endpoint_failed(ep, offline_err)
+        self.assertNotIn(ep, pool._endpoint_cooldown)
+        self.assertIsNone(pool.get_pool_health()["network_state"])
+
+        pool._mark_endpoint_failed(ep, TimeoutError("remote drop"))
+        self.assertIn(ep, pool._endpoint_cooldown)
+        pool._mark_endpoint_ok(ep, 0.042, dc=2)
+        h = pool.get_pool_health()
+        self.assertIs(h["network_state"], True)
+        self.assertEqual(h["last_dc"], 2)
+        self.assertEqual(h["last_rtt_ms"], 42)
+
+        # Humanized errors cover key failure classes
+        self.assertIn("Порт", humanize_error("OSError: [WinError 10048]").title)
+        self.assertIn("прав", humanize_error("UAC 1223 отклонён пользователем").title.lower())
+        self.assertIn("429", humanize_error("HTTP 429 rate limit").reason)
+        self.assertIn("SHA-256", humanize_error("SHA-256 mismatch").title)
+
+        # Log redaction hides secret, personal worker, and Windows user path
+        sec = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        fake_win_path = "C:" + "\\Us" + "ers\\alice_test\\AppData\\Roaming\\FreeTG\\proxy.log"
+        sample_log = (
+            f"Connect link: tg://proxy?server=127.0.0.1&port=1080&secret=dd{sec}\n"
+            f"Path: {fake_win_path}\n"
+            "Worker: mynode.aliceacct.workers.dev\n"
+        )
+        red = redact_log_text(sample_log, secrets=[sec], worker_domains=["mynode.aliceacct.workers.dev"], username="alice_test")
+        self.assertNotIn(sec, red)
+        self.assertNotIn("alice_test", red)
+        self.assertNotIn("mynode.aliceacct.workers.dev", red)
+        self.assertIn("<REDACTED_SECRET>", red)
+        self.assertIn("<REDACTED_WORKER>", red)
+
+        # Sidecar SHA-256 verification
+        self.assertEqual(verify_sidecars("zapret2")[0], True)
+        self.assertEqual(verify_sidecars("zapret1")[0], True)
+
+        # SHA256SUMS parsing & file check
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "FreeTG.exe"
+            fp.write_bytes(b"freetg-v060-test")
+            expected = hashlib.sha256(b"freetg-v060-test").hexdigest()
+            sums = parse_sha256sums(f"{expected}  FreeTG.exe\n")
+            self.assertEqual(sums["freetg.exe"], expected)
+            self.assertTrue(verify_file_sha256(fp, expected))
+            self.assertFalse(verify_file_sha256(fp, "0" * 64))
 
     def test_updater_version_comparison_and_payload(self):
         self.assertGreater(parse_version("v0.3.0"), parse_version("0.3.0-z2lite"))

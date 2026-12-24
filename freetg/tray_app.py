@@ -14,19 +14,23 @@ import threading
 import time
 import tkinter as tk
 from copy import deepcopy
-from tkinter import messagebox, ttk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import webbrowser
 
 from . import __version__
 from .app_config import (
+    APP_DIR,
     APP_NAME,
     DEFAULT_CONFIG,
     FIRST_RUN_MARKER,
+    IS_FROZEN,
     LOG_FILE,
     ensure_dirs,
     get_link_host,
     load_config,
+    resolve_theme,
     resource_path,
     sanitize_worker_domain,
     save_config,
@@ -48,30 +52,115 @@ from .desync import (
     ZAPRET2_PROFILE_LABELS,
     ZAPRET2_PROFILE_ORDER,
     check_winws_environment,
+    cleanup_stale_winws,
     desync_manager,
     has_bundled_engine,
 )
+from .errors import ERROR_GUIDE_ENTRIES, HumanizedError, export_redacted_log, humanize_error
 from .server import FreeTGProxyServer, _human_bytes
-from .updater import UpdateInfo, check_for_update_sync
-from .win_tray import Win32TrayIcon, apply_dark_titlebar, enable_high_dpi
+from .updater import (
+    AUTO_UPDATE_INITIAL_DELAY_MS,
+    AUTO_UPDATE_INTERVAL_MS,
+    UpdateInfo,
+    check_for_update_sync,
+    download_and_verify_update,
+    schedule_windows_self_replace,
+)
+from .win_tray import Win32TrayIcon, apply_titlebar_theme, enable_high_dpi
 
 log = logging.getLogger("freetg.tray")
 
-_BG = "#0B1120"
-_CARD_BG = "#121B2E"
-_CARD_BORDER = "#1E2D45"
-_INPUT_BG = "#0F172A"
-_INPUT_BORDER = "#26354D"
-_TEXT = "#E2E8F0"
-_MUTED = "#94A3B8"
-_DIM = "#64748B"
-_ACCENT = "#10B981"
-_ACCENT_HOVER = "#34D399"
-_ACCENT_TEXT = "#052E16"
-_BTN_BG = "#182338"
-_BTN_HOVER = "#22304A"
-_DANGER_BG = "#23141B"
-_DANGER_FG = "#FCA5A5"
+AUTHOR_GITHUB_URL = "https://github.com/br1ckzzz/freetg"
+TELEGRAM_CHANNEL_URL = "https://t.me/lunemi_dns"
+_WORKER_PLACEHOLDER = "Свой Worker (пусто = публичный пул CF)"
+
+THEMES: Dict[str, Dict[str, str]] = {
+    "dark": {
+        "name": "dark",
+        "bg": "#141517",
+        "surface": "#191A1E",
+        "footer_bg": "#17181C",
+        "input_bg": "#18191D",
+        "border": "#2A2C32",
+        "border_strong": "#383B44",
+        "text": "#ECEEF2",
+        "muted": "#8C9099",
+        "dim": "#626772",
+        "placeholder": "#5C606A",
+        "btn_bg": "#202227",
+        "btn_hover": "#2A2D34",
+        "btn_fg": "#E6E8ED",
+        "primary_bg": "#EAECEF",
+        "primary_hover": "#FFFFFF",
+        "primary_fg": "#111214",
+        "primary_border": "#EAECEF",
+        "seg_track": "#1B1C20",
+        "seg_active_bg": "#2C2F38",
+        "seg_active_fg": "#F5F6F8",
+        "status_ok": "#3ECF8E",
+        "status_warn": "#EAB308",
+        "status_err": "#E06C6C",
+        "danger_fg": "#DF6B6B",
+        "danger_hover_bg": "#27191C",
+        "badge_bg": "#202227",
+        "badge_fg": "#9CA1AD",
+        "banner_bg": "#1A2520",
+        "banner_border": "#2D5A45",
+        "banner_fg": "#D1FAE5",
+        "select_bg": "#2C2F38",
+        "select_fg": "#FFFFFF",
+        "check_bg": "#141517",
+        "link_fg": "#7C8290",
+        "link_hover": "#C9CDD6",
+    },
+    "light": {
+        "name": "light",
+        "bg": "#F6F7F9",
+        "surface": "#FFFFFF",
+        "footer_bg": "#F0F2F5",
+        "input_bg": "#FFFFFF",
+        "border": "#CFD5E0",
+        "border_strong": "#B4BCCB",
+        "text": "#15171C",
+        "muted": "#5C6270",
+        "dim": "#8C93A0",
+        "placeholder": "#98A0AE",
+        "btn_bg": "#FFFFFF",
+        "btn_hover": "#ECEEF2",
+        "btn_fg": "#1B1E26",
+        "primary_bg": "#1F75CB",
+        "primary_hover": "#1963AD",
+        "primary_fg": "#FFFFFF",
+        "primary_border": "#1F75CB",
+        "seg_track": "#E8EBF0",
+        "seg_active_bg": "#FFFFFF",
+        "seg_active_fg": "#15171C",
+        "status_ok": "#1F9D55",
+        "status_warn": "#B7791F",
+        "status_err": "#C53030",
+        "danger_fg": "#C53030",
+        "danger_hover_bg": "#FDECEC",
+        "badge_bg": "#E9ECF1",
+        "badge_fg": "#4F5664",
+        "banner_bg": "#EAF3FC",
+        "banner_border": "#B7D4F2",
+        "banner_fg": "#14487E",
+        "select_bg": "#1F75CB",
+        "select_fg": "#FFFFFF",
+        "check_bg": "#FFFFFF",
+        "link_fg": "#7B8291",
+        "link_hover": "#2B313E",
+    },
+}
+
+
+def get_theme_palette(theme_pref: str = "auto") -> Dict[str, str]:
+    """Return active color token palette ('dark' or 'light') for the requested preference."""
+    return THEMES[resolve_theme(theme_pref)]
+
+
+_BG = THEMES["dark"]["bg"]
+_CARD_BG = THEMES["dark"]["surface"]
 
 _PROXY_RESTART_KEYS = frozenset({
     "host",
@@ -132,19 +221,7 @@ def show_native_info(text: str, title: str = APP_NAME, error: bool = False) -> N
 
 
 def _format_listen_error(host: str, port: int, exc: Exception) -> str:
-    if isinstance(exc, OSError):
-        errno = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
-        if errno in (10048, 98, 48):
-            return (
-                f"Порт {host}:{port} уже занят другим приложением.\n\n"
-                "Остановите другой процесс на этом порту и попробуйте другой порт в Настройках."
-            )
-        if errno in (10013, 13):
-            return (
-                f"Нет прав на прослушивание {host}:{port}.\n\n"
-                "Выберите порт выше 1024 или запустите от имени администратора."
-            )
-    return f"Не удалось запустить прокси на {host}:{port}:\n{exc}"
+    return humanize_error(f"{host}:{port} — {exc}").format_plain(include_technical=True)
 
 
 def _open_tg_link(
@@ -177,7 +254,7 @@ def _open_tg_link(
         show_native_info(msg, APP_NAME)
 
 
-def _apply_window_branding(win: tk.Wm, *, title: str) -> None:
+def _apply_window_branding(win: tk.Wm, *, title: str, dark: bool = True) -> None:
     win.title(title)
     try:
         ico = resource_path("icon.ico")
@@ -189,19 +266,20 @@ def _apply_window_branding(win: tk.Wm, *, title: str) -> None:
         try:
             win.update_idletasks()
             hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
-            apply_dark_titlebar(int(hwnd))
+            apply_titlebar_theme(int(hwnd), dark=dark)
         except Exception:
             pass
 
 
-def _load_logo_photo(master: Optional[tk.Misc] = None) -> Optional[tk.PhotoImage]:
+def _load_logo_photo(master: Optional[tk.Misc] = None, *, target_px: int = 38) -> Optional[tk.PhotoImage]:
+    """Load the original FreeTG padlock+paper-plane logo (identical across all themes)."""
     try:
         logo = resource_path("assets/logo.png")
         if logo.exists():
             pm = tk.PhotoImage(master=master, file=str(logo))
             w = pm.width()
-            if w >= 96:
-                factor = max(1, w // 48)
+            if w > target_px * 1.4:
+                factor = max(1, round(w / target_px))
                 pm = pm.subsample(factor, factor)
             return pm
     except Exception:
@@ -209,41 +287,50 @@ def _load_logo_photo(master: Optional[tk.Misc] = None) -> Optional[tk.PhotoImage
     return None
 
 
-def _style_ttk(root: tk.Misc) -> None:
+def _style_ttk(root: tk.Misc, palette: Optional[Dict[str, str]] = None) -> None:
+    p = palette or THEMES["dark"]
     style = ttk.Style(root)
     try:
         style.theme_use("clam")
     except Exception:
         pass
     style.configure(
-        "Dark.TCombobox",
-        fieldbackground=_INPUT_BG,
-        background=_BTN_BG,
-        foreground="#F8FAFC",
-        arrowcolor=_ACCENT_HOVER,
-        bordercolor=_INPUT_BORDER,
-        lightcolor=_INPUT_BORDER,
-        darkcolor=_INPUT_BORDER,
-        padding=4,
+        "FreeTG.TCombobox",
+        fieldbackground=p["input_bg"],
+        background=p["btn_bg"],
+        foreground=p["text"],
+        arrowcolor=p["muted"],
+        bordercolor=p["border"],
+        lightcolor=p["border"],
+        darkcolor=p["border"],
+        padding=(7, 5),
     )
     style.map(
-        "Dark.TCombobox",
-        fieldbackground=[("readonly", _INPUT_BG)],
-        foreground=[("readonly", "#F8FAFC")],
-        background=[("active", _BTN_HOVER)],
+        "FreeTG.TCombobox",
+        fieldbackground=[("readonly", p["input_bg"]), ("focus", p["input_bg"])],
+        foreground=[("readonly", p["text"])],
+        background=[("active", p["btn_hover"])],
+        bordercolor=[("focus", p["border_strong"])],
     )
     style.configure(
-        "Dark.Vertical.TScrollbar",
-        background=_BTN_BG,
-        troughcolor=_BG,
-        bordercolor=_BG,
-        arrowcolor=_MUTED,
+        "FreeTG.Vertical.TScrollbar",
+        background=p["btn_hover"],
+        troughcolor=p["bg"],
+        bordercolor=p["bg"],
+        lightcolor=p["btn_hover"],
+        darkcolor=p["btn_hover"],
+        arrowcolor=p["muted"],
         gripcount=0,
+        width=9,
     )
-    root.option_add("*TCombobox*Listbox.background", _INPUT_BG)
-    root.option_add("*TCombobox*Listbox.foreground", "#F8FAFC")
-    root.option_add("*TCombobox*Listbox.selectBackground", "#059669")
-    root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
+    style.map(
+        "FreeTG.Vertical.TScrollbar",
+        background=[("active", p["border_strong"]), ("!disabled", p["btn_hover"])],
+    )
+    root.option_add("*TCombobox*Listbox.background", p["surface"])
+    root.option_add("*TCombobox*Listbox.foreground", p["text"])
+    root.option_add("*TCombobox*Listbox.selectBackground", p["select_bg"])
+    root.option_add("*TCombobox*Listbox.selectForeground", p["select_fg"])
 
 
 def _make_btn(
@@ -251,16 +338,35 @@ def _make_btn(
     text: str,
     command: Callable[[], None],
     *,
+    palette: Optional[Dict[str, str]] = None,
     primary: bool = False,
     danger: bool = False,
+    ghost: bool = False,
+    compact: bool = False,
     image: Optional[tk.PhotoImage] = None,
 ) -> tk.Button:
+    p = palette or THEMES["dark"]
     if primary:
-        bg, fg, abg, afg, font = _ACCENT, _ACCENT_TEXT, _ACCENT_HOVER, _ACCENT_TEXT, ("Segoe UI", 9, "bold")
+        bg, fg, abg, afg = p["primary_bg"], p["primary_fg"], p["primary_hover"], p["primary_fg"]
+        border, bthick = p["primary_border"], 1
+        font = ("Segoe UI", 9, "bold")
     elif danger:
-        bg, fg, abg, afg, font = _DANGER_BG, _DANGER_FG, "#331822", _DANGER_FG, ("Segoe UI", 9)
+        bg = parent.cget("bg") if ghost else p["btn_bg"]
+        fg, abg, afg = p["danger_fg"], p["danger_hover_bg"], p["danger_fg"]
+        border, bthick = (bg, 0) if ghost else (p["border"], 1)
+        font = ("Segoe UI", 9)
+    elif ghost:
+        bg = parent.cget("bg")
+        fg, abg, afg = p["muted"], p["btn_hover"], p["text"]
+        border, bthick = bg, 0
+        font = ("Segoe UI", 9)
     else:
-        bg, fg, abg, afg, font = _BTN_BG, _TEXT, _BTN_HOVER, "#FFFFFF", ("Segoe UI", 9)
+        bg, fg, abg, afg = p["btn_bg"], p["btn_fg"], p["btn_hover"], p["text"]
+        border, bthick = p["border"], 1
+        font = ("Segoe UI", 9)
+
+    padx = 10 if compact else 13
+    pady = 3 if compact else 5
     kw: Dict[str, Any] = {
         "text": text,
         "command": command,
@@ -268,20 +374,74 @@ def _make_btn(
         "fg": fg,
         "activebackground": abg,
         "activeforeground": afg,
-        "disabledforeground": _DIM,
-        "relief": "flat",
+        "disabledforeground": p["dim"],
+        "relief": "solid" if bthick else "flat",
         "bd": 0,
-        "highlightthickness": 1,
-        "highlightbackground": _ACCENT if primary else ("#7F1D1D" if danger else "#2A3B58"),
-        "padx": 11,
-        "pady": 5,
+        "highlightthickness": bthick,
+        "highlightbackground": border,
+        "highlightcolor": p["border_strong"],
+        "padx": padx,
+        "pady": pady,
         "cursor": "hand2",
         "font": font,
     }
     if image is not None:
         kw["image"] = image
         kw["compound"] = "left"
-    return tk.Button(parent, **kw)
+    btn = tk.Button(parent, **kw)
+    btn.bind("<Enter>", lambda _e, b=btn, h=abg: b.cget("state") != "disabled" and b.configure(bg=h))
+    btn.bind("<Leave>", lambda _e, b=btn, orig=bg: b.configure(bg=orig))
+    return btn
+
+
+def _build_micro_credit(parent: tk.Misc, palette: Dict[str, str], *, bg: Optional[str] = None) -> tk.Frame:
+    """Quiet micro-footer credit with separate clickable GitHub author and Telegram links."""
+    strip_bg = bg or palette["bg"]
+    row = tk.Frame(parent, bg=strip_bg)
+    inner = tk.Frame(row, bg=strip_bg)
+    inner.pack(anchor="center")
+
+    dim_font = ("Segoe UI", 8)
+    link_font = ("Segoe UI", 8, "underline")
+
+    tk.Label(inner, text="by ", bg=strip_bg, fg=palette["dim"], font=dim_font).pack(side="left")
+
+    def _link(label_text: str, url: str) -> tk.Label:
+        lbl = tk.Label(
+            inner,
+            text=label_text,
+            bg=strip_bg,
+            fg=palette["link_fg"],
+            font=link_font,
+            cursor="hand2",
+        )
+        lbl.bind("<Button-1>", lambda _e, u=url: webbrowser.open(u))
+        lbl.bind("<Enter>", lambda _e, w=lbl: w.configure(fg=palette["link_hover"]))
+        lbl.bind("<Leave>", lambda _e, w=lbl: w.configure(fg=palette["link_fg"]))
+        return lbl
+
+    _link("br1ckzzz", AUTHOR_GITHUB_URL).pack(side="left")
+    tk.Label(inner, text="  ·  ", bg=strip_bg, fg=palette["dim"], font=dim_font).pack(side="left")
+    _link("t.me/lunemi_dns", TELEGRAM_CHANNEL_URL).pack(side="left")
+    return row
+
+
+def _human_bytes_ru(n: int) -> str:
+    val = float(max(0, n))
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if abs(val) < 1024.0:
+            return f"{val:.1f} {unit}" if unit != "Б" else f"{int(val)} Б"
+        val /= 1024.0
+    return f"{val:.1f} ТБ"
+
+
+def _plural_sockets(n: int) -> str:
+    m10, m100 = n % 10, n % 100
+    if m10 == 1 and m100 != 11:
+        return f"{n} сокет"
+    if 2 <= m10 <= 4 and not (12 <= m100 <= 14):
+        return f"{n} сокета"
+    return f"{n} сокетов"
 
 
 class _WrapFrame(tk.Frame):
@@ -323,28 +483,46 @@ class _WrapFrame(tk.Frame):
 
 
 class _ScrollableFrame(tk.Frame):
-    """Vertical scrollable viewport adapted for dark cards without horizontal overflow."""
+    """Vertical scrollable viewport with auto-hiding scrollbar when content fits."""
 
     def __init__(self, master: tk.Misc, *, bg: str = _BG) -> None:
         super().__init__(master, bg=bg)
         self.canvas = tk.Canvas(self, bg=bg, bd=0, highlightthickness=0)
-        self.vbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview, style="Dark.Vertical.TScrollbar")
+        self.vbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview, style="FreeTG.Vertical.TScrollbar")
         self.inner = tk.Frame(self.canvas, bg=bg)
         self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self._vbar_visible = False
         self.canvas.configure(yscrollcommand=self.vbar.set)
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.vbar.pack(side="right", fill="y")
 
-        self.inner.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.inner.bind("<Configure>", self._sync_scroll)
         self.canvas.bind("<Configure>", self._on_canvas_resize)
         self.canvas.bind("<Enter>", lambda _e: self.canvas.bind_all("<MouseWheel>", self._on_mousewheel))
         self.canvas.bind("<Leave>", lambda _e: self.canvas.unbind_all("<MouseWheel>"))
 
+    def _sync_scroll(self, _event=None) -> None:
+        bbox = self.canvas.bbox("all")
+        if not bbox:
+            return
+        self.canvas.configure(scrollregion=bbox)
+        content_h = bbox[3] - bbox[1]
+        view_h = self.canvas.winfo_height()
+        need_bar = view_h > 20 and content_h > view_h + 2
+        if need_bar and not self._vbar_visible:
+            self.vbar.pack(side="right", fill="y", padx=(4, 0))
+            self._vbar_visible = True
+        elif not need_bar and self._vbar_visible:
+            self.vbar.pack_forget()
+            self._vbar_visible = False
+            self.canvas.yview_moveto(0.0)
+
     def _on_canvas_resize(self, event) -> None:
-        self.canvas.itemconfigure(self._win_id, width=max(100, event.width - 4))
+        self.canvas.itemconfigure(self._win_id, width=max(100, event.width))
+        self.after_idle(self._sync_scroll)
 
     def _on_mousewheel(self, event) -> None:
-        self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        if self._vbar_visible:
+            self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
 
 class ProxyController:
@@ -716,18 +894,24 @@ class ProxyController:
         if not running or srv is None:
             return {"running": False, "err": self._last_error}
         st = srv.carousel.stats
+        health = srv.carousel.get_pool_health()
         if desync_manager.is_external_winws_running():
             desync_label = "внешний zapret"
+            desync_detail = ""
         elif desync_manager.is_running():
             eng = desync_manager.active_engine or "zapret2"
             prof = desync_manager.active_profile or ""
-            desync_label = f"{eng} ({prof})" if prof else eng
+            desync_label = eng
+            desync_detail = prof
         elif getattr(srv.carousel, "prefer_port80_cf", False):
             desync_label = "CF Port 80"
+            desync_detail = ""
         elif srv.carousel.frag_tls:
             desync_label = "TLS-фраг"
+            desync_detail = ""
         else:
-            desync_label = "прямой"
+            desync_label = "CF Port 443"
+            desync_detail = ""
         return {
             "running": True,
             "mode": srv.carousel.active_mode.upper(),
@@ -737,8 +921,16 @@ class ProxyController:
             "reqs_failed": st.requests_failed,
             "tx": _human_bytes(st.bytes_tx),
             "rx": _human_bytes(st.bytes_rx),
+            "tx_ru": _human_bytes_ru(st.bytes_tx),
+            "rx_ru": _human_bytes_ru(st.bytes_rx),
             "idle": srv.carousel.active_idle_count(),
             "desync": desync_label,
+            "desync_detail": desync_detail,
+            "domains_healthy": health["domains_healthy"],
+            "domains_total": health["domains_total"],
+            "network_state": health["network_state"],
+            "last_rtt_ms": health["last_rtt_ms"],
+            "last_dc": health["last_dc"],
         }
 
 
@@ -941,73 +1133,221 @@ async def test_worker_connectivity_async(
         return f"✗ Ошибка проверки {target_label}: {exc}", frag_tls
 
 
+class HumanizedErrorDialog:
+    """Plain-language Russian error dialog with collapsible technical details."""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        err: Any,
+        *,
+        theme_pref: str = "auto",
+        window_title: str = f"{APP_NAME} — Ошибка",
+    ) -> None:
+        info: HumanizedError = err if isinstance(err, HumanizedError) else humanize_error(err)
+        p = get_theme_palette(theme_pref)
+        self._p = p
+        self._details_open = False
+
+        self.win = tk.Toplevel(master)
+        self.win.configure(bg=p["bg"])
+        self.win.minsize(360, 220)
+        self.win.geometry("460x270")
+        _apply_window_branding(self.win, title=window_title, dark=(p["name"] == "dark"))
+
+        outer = tk.Frame(self.win, bg=p["bg"])
+        outer.pack(fill="both", expand=True, padx=18, pady=16)
+
+        tk.Label(
+            outer, text=info.title, bg=p["bg"], fg=p["status_err"],
+            font=("Segoe UI", 11, "bold"), anchor="w", justify="left", wraplength=415,
+        ).pack(fill="x", pady=(0, 8))
+
+        tk.Label(
+            outer, text=info.reason, bg=p["bg"], fg=p["text"],
+            font=("Segoe UI", 9), anchor="w", justify="left", wraplength=415,
+        ).pack(fill="x", pady=(0, 8))
+
+        if info.action:
+            act_box = tk.Frame(outer, bg=p["surface"], highlightbackground=p["border"], highlightthickness=1)
+            act_box.pack(fill="x", pady=(0, 10))
+            tk.Label(
+                act_box, text=f"Что сделать: {info.action}", bg=p["surface"], fg=p["text"],
+                font=("Segoe UI", 9), anchor="w", justify="left", wraplength=395,
+            ).pack(fill="x", padx=10, pady=8)
+
+        self._tech_frame = tk.Frame(outer, bg=p["input_bg"], highlightbackground=p["border"], highlightthickness=1)
+        self._tech_lbl = tk.Label(
+            self._tech_frame, text=info.technical, bg=p["input_bg"], fg=p["muted"],
+            font=("Consolas", 8), anchor="w", justify="left", wraplength=395,
+        )
+        self._tech_lbl.pack(fill="x", padx=8, pady=6)
+
+        self._toggle_btn = tk.Button(
+            outer, text="▸ Технические детали", command=self._toggle_details,
+            bg=p["bg"], fg=p["muted"], activebackground=p["bg"], activeforeground=p["text"],
+            relief="flat", bd=0, anchor="w", cursor="hand2", font=("Segoe UI", 8, "bold"),
+        )
+        if info.technical:
+            self._toggle_btn.pack(anchor="w", pady=(0, 8))
+
+        footer = tk.Frame(outer, bg=p["bg"])
+        footer.pack(fill="x", side="bottom")
+        if info.technical:
+            copy_btn = _make_btn(footer, "Копировать детали", lambda: self._copy_tech(info.technical, copy_btn), palette=p, compact=True)
+            copy_btn.pack(side="left")
+        _make_btn(footer, "Понятно", self.win.destroy, palette=p, primary=True).pack(side="right")
+
+    def _toggle_details(self) -> None:
+        self._details_open = not self._details_open
+        if self._details_open:
+            self._tech_frame.pack(fill="x", pady=(0, 8), before=self._toggle_btn)
+            self._toggle_btn.configure(text="▾ Технические детали")
+        else:
+            self._tech_frame.pack_forget()
+            self._toggle_btn.configure(text="▸ Технические детали")
+
+    def _copy_tech(self, text: str, btn: tk.Button) -> None:
+        self.win.clipboard_clear()
+        self.win.clipboard_append(text)
+        self.win.update()
+        btn.configure(text="Скопировано ✓")
+
+
+class ErrorGuideDialog:
+    """Built-in troubleshooting guide with redacted log export and WinDivert cleanup."""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        cfg: Dict[str, Any],
+        *,
+        on_export_log: Optional[Callable[[], None]] = None,
+        on_cleanup_winws: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self._cfg = cfg
+        p = get_theme_palette(str(cfg.get("theme", "auto")))
+        _style_ttk(master, p)
+
+        self.win = tk.Toplevel(master)
+        self.win.configure(bg=p["bg"])
+        self.win.minsize(380, 420)
+        self.win.geometry("540x520")
+        _apply_window_branding(self.win, title=f"{APP_NAME} — Справочник ошибок", dark=(p["name"] == "dark"))
+        self._logo = _load_logo_photo(self.win, target_px=32)
+
+        outer = tk.Frame(self.win, bg=p["bg"])
+        outer.pack(fill="both", expand=True, padx=16, pady=(14, 10))
+
+        hdr = tk.Frame(outer, bg=p["bg"])
+        hdr.pack(fill="x", pady=(0, 10))
+        if self._logo is not None:
+            tk.Label(hdr, image=self._logo, bg=p["bg"]).pack(side="left", padx=(0, 10))
+        col = tk.Frame(hdr, bg=p["bg"])
+        col.pack(side="left", fill="x", expand=True)
+        tk.Label(col, text="Справочник ошибок и диагностика", bg=p["bg"], fg=p["text"], font=("Segoe UI", 12, "bold"), anchor="w").pack(fill="x")
+        tk.Label(col, text="Частые причины сбоев и быстрые решения без технических терминов", bg=p["bg"], fg=p["muted"], font=("Segoe UI", 8), anchor="w").pack(fill="x")
+
+        scroll = _ScrollableFrame(outer, bg=p["bg"])
+        scroll.pack(fill="both", expand=True)
+        body = scroll.inner
+
+        for idx, (title, cause, fix) in enumerate(ERROR_GUIDE_ENTRIES):
+            if idx > 0:
+                tk.Frame(body, bg=p["border"], height=1).pack(fill="x", pady=8)
+            box = tk.Frame(body, bg=p["surface"], highlightbackground=p["border"], highlightthickness=1)
+            box.pack(fill="x")
+            inn = tk.Frame(box, bg=p["surface"])
+            inn.pack(fill="x", padx=12, pady=9)
+            tk.Label(inn, text=title, bg=p["surface"], fg=p["text"], font=("Segoe UI", 9, "bold"), anchor="w", justify="left", wraplength=465).pack(fill="x")
+            tk.Label(inn, text=f"Причина: {cause}", bg=p["surface"], fg=p["muted"], font=("Segoe UI", 8), anchor="w", justify="left", wraplength=465).pack(fill="x", pady=(4, 2))
+            tk.Label(inn, text=f"Решение: {fix}", bg=p["surface"], fg=p["text"], font=("Segoe UI", 8), anchor="w", justify="left", wraplength=465).pack(fill="x")
+
+        tk.Frame(self.win, bg=p["border"], height=1).pack(fill="x")
+        foot = tk.Frame(self.win, bg=p["footer_bg"])
+        foot.pack(fill="x")
+        f_in = tk.Frame(foot, bg=p["footer_bg"])
+        f_in.pack(fill="x", padx=16, pady=10)
+        if on_export_log is not None:
+            _make_btn(f_in, "Лог без секретов", on_export_log, palette=p, compact=True).pack(side="left", padx=(0, 6))
+        if on_cleanup_winws is not None:
+            _make_btn(f_in, "Очистить WinDivert", on_cleanup_winws, palette=p, compact=True).pack(side="left")
+        _make_btn(f_in, "Закрыть", self.win.destroy, palette=p, primary=True).pack(side="right")
+
+
 class FirstRunDialog:
-    """Minimalist dark tkinter assistant with Automatic and Manual MTProto instructions."""
+    """Clean themed assistant with Automatic and Manual MTProto instructions."""
 
     def __init__(self, master: tk.Misc, cfg: Dict[str, Any]) -> None:
         self._cfg = cfg
         self.accepted = False
         self.dont_show_again = True
+        p = get_theme_palette(str(cfg.get("theme", "auto")))
+        _style_ttk(master, p)
 
         self.win = tk.Toplevel(master)
-        self.win.configure(bg=_BG)
+        self.win.configure(bg=p["bg"])
         self.win.minsize(380, 460)
-        self.win.geometry("500x540")
-        _apply_window_branding(self.win, title=f"{APP_NAME} v{__version__} — Подключение Telegram")
-        self._logo = _load_logo_photo(self.win)
+        self.win.geometry("510x540")
+        _apply_window_branding(
+            self.win,
+            title=f"{APP_NAME} v{__version__} — Подключение Telegram",
+            dark=(p["name"] == "dark"),
+        )
+        self._logo = _load_logo_photo(self.win, target_px=38)
 
-        outer = tk.Frame(self.win, bg=_BG)
-        outer.pack(fill="both", expand=True, padx=16, pady=14)
+        outer = tk.Frame(self.win, bg=p["bg"])
+        outer.pack(fill="both", expand=True, padx=18, pady=(14, 10))
 
         # Header
-        hdr = tk.Frame(outer, bg=_BG)
-        hdr.pack(fill="x", pady=(0, 10))
+        hdr = tk.Frame(outer, bg=p["bg"])
+        hdr.pack(fill="x", pady=(0, 12))
         if self._logo is not None:
-            tk.Label(hdr, image=self._logo, bg=_BG).pack(side="left", padx=(0, 12))
-        title_col = tk.Frame(hdr, bg=_BG)
+            tk.Label(hdr, image=self._logo, bg=p["bg"]).pack(side="left", padx=(0, 12))
+        title_col = tk.Frame(hdr, bg=p["bg"])
         title_col.pack(side="left", fill="x", expand=True)
+        row_t = tk.Frame(title_col, bg=p["bg"])
+        row_t.pack(fill="x")
+        tk.Label(row_t, text=APP_NAME, bg=p["bg"], fg=p["text"], font=("Segoe UI", 13, "bold")).pack(side="left")
+        tk.Label(row_t, text=f" v{__version__} ", bg=p["badge_bg"], fg=p["badge_fg"], font=("Consolas", 8)).pack(side="left", padx=(8, 0), pady=(2, 0))
+        worker_txt = self._cfg.get("worker_domain") or "Публичный пул Cloudflare (20 узлов)"
         tk.Label(
             title_col,
-            text=f"{APP_NAME} v{__version__}",
-            bg=_BG, fg="#F8FAFC", font=("Segoe UI", 14, "bold"), anchor="w",
-        ).pack(fill="x")
-        worker_txt = self._cfg.get("worker_domain") or "Публичный пул Cloudflare (20+ доменов)"
-        tk.Label(
-            title_col,
-            text=f"Прокси запущен • {worker_txt}",
-            bg=_BG, fg=_ACCENT_HOVER, font=("Segoe UI", 9, "bold"), anchor="w", wraplength=380, justify="left",
-        ).pack(fill="x")
+            text=f"● Прокси запущен · {worker_txt}",
+            bg=p["bg"], fg=p["status_ok"], font=("Segoe UI", 8), anchor="w", wraplength=380, justify="left",
+        ).pack(fill="x", pady=(2, 0))
 
-        # Tabs switcher
-        tab_bar = tk.Frame(outer, bg=_BG)
-        tab_bar.pack(fill="x")
-        card = tk.Frame(outer, bg=_CARD_BG, highlightbackground=_CARD_BORDER, highlightthickness=1)
+        # Segmented tab bar
+        tab_track = tk.Frame(outer, bg=p["seg_track"], highlightbackground=p["border"], highlightthickness=1)
+        tab_track.pack(fill="x", pady=(0, 10))
+        card = tk.Frame(outer, bg=p["surface"], highlightbackground=p["border"], highlightthickness=1)
         card.pack(fill="both", expand=True)
 
-        auto_page = tk.Frame(card, bg=_CARD_BG)
-        manual_page = tk.Frame(card, bg=_CARD_BG)
+        auto_page = tk.Frame(card, bg=p["surface"])
+        manual_page = tk.Frame(card, bg=p["surface"])
 
         self._tab_btns: List[tk.Button] = []
 
         def _select_tab(idx: int) -> None:
             for i, btn in enumerate(self._tab_btns):
                 if i == idx:
-                    btn.configure(bg=_ACCENT, fg=_ACCENT_TEXT)
+                    btn.configure(bg=p["seg_active_bg"], fg=p["seg_active_fg"], font=("Segoe UI", 9, "bold"))
                 else:
-                    btn.configure(bg=_INPUT_BG, fg=_MUTED)
+                    btn.configure(bg=p["seg_track"], fg=p["muted"], font=("Segoe UI", 9))
             if idx == 0:
                 manual_page.pack_forget()
-                auto_page.pack(fill="both", expand=True, padx=12, pady=12)
+                auto_page.pack(fill="both", expand=True, padx=14, pady=14)
             else:
                 auto_page.pack_forget()
-                manual_page.pack(fill="both", expand=True, padx=12, pady=12)
+                manual_page.pack(fill="both", expand=True, padx=14, pady=14)
 
         for i, lbl in enumerate(("Автоматически", "Вручную (пошагово)")):
             b = tk.Button(
-                tab_bar, text=lbl, command=lambda idx=i: _select_tab(idx),
-                relief="flat", bd=0, padx=14, pady=6, cursor="hand2", font=("Segoe UI", 9, "bold"),
+                tab_track, text=lbl, command=lambda idx=i: _select_tab(idx),
+                relief="flat", bd=0, padx=14, pady=6, cursor="hand2",
+                activebackground=p["seg_active_bg"], activeforeground=p["seg_active_fg"],
             )
-            b.pack(side="left", padx=(0, 4))
+            b.pack(side="left", fill="x", expand=True, padx=2, pady=2)
             self._tab_btns.append(b)
 
         link_host = get_link_host(str(cfg.get("host", "127.0.0.1")))
@@ -1024,38 +1364,38 @@ class FirstRunDialog:
             auto_page,
             text=(
                 "Быстрое подключение в 1 клик:\n"
-                "1. Нажмите зелёную кнопку ниже — откроется Telegram Desktop.\n"
+                "1. Нажмите кнопку ниже — откроется Telegram Desktop.\n"
                 "2. В окне Telegram нажмите «Включить» (Enable proxy)."
             ),
-            bg=_CARD_BG, fg="#CBD5E1", justify="left", anchor="w", wraplength=430, font=("Segoe UI", 10),
+            bg=p["surface"], fg=p["text"], justify="left", anchor="w", wraplength=430, font=("Segoe UI", 9),
         ).pack(fill="x", pady=(0, 12))
 
         _make_btn(
-            auto_page, "  Открыть в Telegram", lambda: _open_tg_link(self._cfg, root=self.win), primary=True
-        ).pack(fill="x", ipady=4, pady=(0, 14))
+            auto_page, "Открыть в Telegram", lambda: _open_tg_link(self._cfg, root=self.win), palette=p, primary=True
+        ).pack(fill="x", ipady=3, pady=(0, 14))
 
         tk.Label(
             auto_page,
             text="Если Telegram не открылся автоматически — скопируйте ссылку в «Избранное»:",
-            bg=_CARD_BG, fg=_MUTED, justify="left", anchor="w", wraplength=430, font=("Segoe UI", 9),
-        ).pack(fill="x", pady=(0, 4))
+            bg=p["surface"], fg=p["muted"], justify="left", anchor="w", wraplength=430, font=("Segoe UI", 8),
+        ).pack(fill="x", pady=(0, 5))
 
-        link_row = tk.Frame(auto_page, bg=_CARD_BG)
+        link_row = tk.Frame(auto_page, bg=p["surface"])
         link_row.pack(fill="x", pady=(0, 12))
         e_url = tk.Entry(
-            link_row, bg=_INPUT_BG, fg="#F8FAFC", readonlybackground=_INPUT_BG,
-            relief="flat", highlightthickness=1, highlightbackground=_INPUT_BORDER, font=("Segoe UI", 9),
+            link_row, bg=p["input_bg"], fg=p["text"], readonlybackground=p["input_bg"],
+            relief="flat", highlightthickness=1, highlightbackground=p["border"], font=("Consolas", 9),
         )
         e_url.insert(0, url)
         e_url.configure(state="readonly")
         e_url.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 6))
-        copy_u_btn = _make_btn(link_row, "Копировать", lambda: self._copy_text(url, copy_u_btn))
+        copy_u_btn = _make_btn(link_row, "Копировать", lambda: self._copy_text(url, copy_u_btn), palette=p)
         copy_u_btn.pack(side="right")
 
         tk.Label(
             auto_page,
-            text="После закрытия окна FreeTG остаётся в системном трее рядом с часами.",
-            bg=_CARD_BG, fg=_DIM, anchor="w", wraplength=430, font=("Segoe UI", 8),
+            text="После закрытия окна FreeTG остаётся работать в системном трее рядом с часами.",
+            bg=p["surface"], fg=p["dim"], anchor="w", wraplength=430, font=("Segoe UI", 8),
         ).pack(fill="x", pady=(8, 0))
 
         # Manual tab
@@ -1067,7 +1407,7 @@ class FirstRunDialog:
                 "2. Использовать собственный прокси → Добавить прокси → MTProto\n"
                 "3. Вставьте три поля ниже и нажмите «Сохранить»:"
             ),
-            bg=_CARD_BG, fg="#CBD5E1", justify="left", anchor="w", wraplength=430, font=("Segoe UI", 9),
+            bg=p["surface"], fg=p["text"], justify="left", anchor="w", wraplength=430, font=("Segoe UI", 9),
         ).pack(fill="x", pady=(0, 10))
 
         for field_title, value in (
@@ -1075,33 +1415,36 @@ class FirstRunDialog:
             ("Порт:", port),
             ("Ключ (dd...):", prefixed_secret),
         ):
-            tk.Label(manual_page, text=field_title, bg=_CARD_BG, fg=_MUTED, font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x")
-            row = tk.Frame(manual_page, bg=_CARD_BG)
+            tk.Label(manual_page, text=field_title, bg=p["surface"], fg=p["muted"], font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x")
+            row = tk.Frame(manual_page, bg=p["surface"])
             row.pack(fill="x", pady=(2, 8))
             ent = tk.Entry(
-                row, bg=_INPUT_BG, fg="#F8FAFC", readonlybackground=_INPUT_BG,
-                relief="flat", highlightthickness=1, highlightbackground=_INPUT_BORDER, font=("Segoe UI", 9),
+                row, bg=p["input_bg"], fg=p["text"], readonlybackground=p["input_bg"],
+                relief="flat", highlightthickness=1, highlightbackground=p["border"], font=("Consolas", 9),
             )
             ent.insert(0, value)
             ent.configure(state="readonly")
             ent.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 6))
-            cb_btn = _make_btn(row, "Копировать", lambda v=value: None)
+            cb_btn = _make_btn(row, "Копировать", lambda v=value: None, palette=p)
             cb_btn.configure(command=lambda v=value, b=cb_btn: self._copy_text(v, b))
             cb_btn.pack(side="right")
 
         _select_tab(0)
 
         # Footer
-        footer = _WrapFrame(outer, bg=_BG)
-        footer.pack(fill="x", pady=(10, 0))
+        tk.Frame(self.win, bg=p["border"], height=1).pack(fill="x")
+        foot = tk.Frame(self.win, bg=p["footer_bg"])
+        foot.pack(fill="x")
+        f_in = tk.Frame(foot, bg=p["footer_bg"])
+        f_in.pack(fill="x", padx=18, pady=(8, 6))
         self._dont_show_var = tk.BooleanVar(value=True)
-        chk = tk.Checkbutton(
-            footer, text="Больше не показывать при запуске", variable=self._dont_show_var,
-            bg=_BG, fg=_TEXT, selectcolor=_INPUT_BG, activebackground=_BG, activeforeground=_TEXT,
-            font=("Segoe UI", 9),
-        )
-        footer.add_widget(chk)
-        footer.add_widget(_make_btn(footer, "Готово", self._on_finish, primary=True))
+        tk.Checkbutton(
+            f_in, text="Больше не показывать при запуске", variable=self._dont_show_var,
+            bg=p["footer_bg"], fg=p["text"], selectcolor=p["check_bg"],
+            activebackground=p["footer_bg"], activeforeground=p["text"], font=("Segoe UI", 9),
+        ).pack(side="left")
+        _make_btn(f_in, "Готово", self._on_finish, palette=p, primary=True).pack(side="right")
+        _build_micro_credit(foot, p, bg=p["footer_bg"]).pack(fill="x", pady=(0, 7))
         self.win.protocol("WM_DELETE_WINDOW", self._on_finish)
 
     def _copy_text(self, text: str, btn: tk.Button) -> None:
@@ -1117,65 +1460,129 @@ class FirstRunDialog:
 
 
 class UpdateDialog:
-    """Modal notification showing available GitHub release details and download actions."""
+    """Modal notification showing GitHub release details with SHA-256 verified 1-click update."""
 
     def __init__(
         self,
         master: tk.Misc,
         info: UpdateInfo,
         *,
+        theme_pref: str = "auto",
         on_skip: Optional[Callable[[str], None]] = None,
+        on_before_restart: Optional[Callable[[], None]] = None,
     ) -> None:
         self._info = info
         self._on_skip = on_skip
+        self._on_before_restart = on_before_restart
+        self._downloading = False
+        p = get_theme_palette(theme_pref)
+        self._p = p
 
         self.win = tk.Toplevel(master)
-        self.win.configure(bg=_BG)
-        self.win.minsize(380, 300)
-        self.win.geometry("460x340")
-        _apply_window_branding(self.win, title=f"{APP_NAME} — Доступно обновление {info.tag}")
-        self._logo = _load_logo_photo(self.win)
+        self.win.configure(bg=p["bg"])
+        self.win.minsize(380, 320)
+        self.win.geometry("480x360")
+        _apply_window_branding(
+            self.win,
+            title=f"{APP_NAME} — Доступно обновление {info.tag}",
+            dark=(p["name"] == "dark"),
+        )
+        self._logo = _load_logo_photo(self.win, target_px=36)
 
-        outer = tk.Frame(self.win, bg=_BG)
-        outer.pack(fill="both", expand=True, padx=16, pady=14)
+        outer = tk.Frame(self.win, bg=p["bg"])
+        outer.pack(fill="both", expand=True, padx=18, pady=14)
 
-        hdr = tk.Frame(outer, bg=_BG)
-        hdr.pack(fill="x", pady=(0, 10))
+        hdr = tk.Frame(outer, bg=p["bg"])
+        hdr.pack(fill="x", pady=(0, 12))
         if self._logo is not None:
-            tk.Label(hdr, image=self._logo, bg=_BG).pack(side="left", padx=(0, 12))
-        col = tk.Frame(hdr, bg=_BG)
+            tk.Label(hdr, image=self._logo, bg=p["bg"]).pack(side="left", padx=(0, 12))
+        col = tk.Frame(hdr, bg=p["bg"])
         col.pack(side="left", fill="x", expand=True)
         tk.Label(
-            col,
-            text=f"Доступна новая версия {info.tag}",
-            bg=_BG, fg="#F8FAFC", font=("Segoe UI", 12, "bold"), anchor="w",
+            col, text=f"Доступна новая версия {info.tag}",
+            bg=p["bg"], fg=p["text"], font=("Segoe UI", 12, "bold"), anchor="w",
         ).pack(fill="x")
+        sha_note = " · проверка SHA-256" if info.checksums_url else ""
         tk.Label(
-            col,
-            text=f"Текущая версия: v{__version__}",
-            bg=_BG, fg=_ACCENT_HOVER, font=("Segoe UI", 9), anchor="w",
-        ).pack(fill="x")
+            col, text=f"Установлена v{__version__}{sha_note}",
+            bg=p["bg"], fg=p["muted"], font=("Segoe UI", 8), anchor="w",
+        ).pack(fill="x", pady=(2, 0))
 
-        card = tk.Frame(outer, bg=_CARD_BG, highlightbackground=_CARD_BORDER, highlightthickness=1)
-        card.pack(fill="both", expand=True, pady=(0, 12))
+        card = tk.Frame(outer, bg=p["surface"], highlightbackground=p["border"], highlightthickness=1)
+        card.pack(fill="both", expand=True, pady=(0, 10))
         tk.Label(
-            card,
-            text=info.notes_summary,
-            bg=_CARD_BG, fg="#CBD5E1", justify="left", anchor="nw", wraplength=400,
-            font=("Segoe UI", 9),
+            card, text=info.notes_summary, bg=p["surface"], fg=p["text"],
+            justify="left", anchor="nw", wraplength=420, font=("Segoe UI", 9),
         ).pack(fill="both", expand=True, padx=12, pady=10)
 
-        footer = _WrapFrame(outer, bg=_BG)
+        self._status_lbl = tk.Label(outer, text="", bg=p["bg"], fg=p["muted"], font=("Segoe UI", 8), anchor="w")
+
+        footer = _WrapFrame(outer, bg=p["bg"])
         footer.pack(fill="x")
-        footer.add_widget(
-            _make_btn(footer, "Открыть релиз", lambda: webbrowser.open(info.html_url), primary=True)
-        )
-        if info.download_url and info.download_url != info.html_url:
-            footer.add_widget(
-                _make_btn(footer, "Скачать FreeTG.exe", lambda: webbrowser.open(info.download_url))
-            )
-        footer.add_widget(_make_btn(footer, "Пропустить версию", self._handle_skip))
-        footer.add_widget(_make_btn(footer, "Позже", self.win.destroy))
+        has_exe_asset = bool(info.download_url and info.download_url != info.html_url)
+        if has_exe_asset and sys.platform == "win32":
+            btn_text = "Обновить в 1 клик" if IS_FROZEN else "Скачать FreeTG.exe"
+            self._upd_btn = _make_btn(footer, btn_text, self._handle_one_click_update, palette=p, primary=True)
+            footer.add_widget(self._upd_btn)
+            footer.add_widget(_make_btn(footer, "Открыть релиз", lambda: webbrowser.open(info.html_url), palette=p))
+        else:
+            self._upd_btn = _make_btn(footer, "Открыть релиз", lambda: webbrowser.open(info.html_url), palette=p, primary=True)
+            footer.add_widget(self._upd_btn)
+        footer.add_widget(_make_btn(footer, "Пропустить", self._handle_skip, palette=p, ghost=True))
+        footer.add_widget(_make_btn(footer, "Позже", self.win.destroy, palette=p, ghost=True))
+
+    def _handle_one_click_update(self) -> None:
+        if self._downloading:
+            return
+        self._downloading = True
+        self._upd_btn.configure(state="disabled", text="Загрузка...")
+        self._status_lbl.configure(fg=self._p["muted"], text="Скачивание FreeTG.exe и проверка SHA-256...")
+        self._status_lbl.pack(fill="x", pady=(0, 8))
+
+        def _worker() -> None:
+            dest_dir = Path(sys.executable).resolve().parent if IS_FROZEN else APP_DIR / "updates"
+            path, err = download_and_verify_update(self._info, dest_dir)
+            if self.win.winfo_exists():
+                self.win.after(0, lambda: self._on_downloaded(path, err))
+
+        threading.Thread(target=_worker, daemon=True, name="freetg-self-upd").start()
+
+    def _on_downloaded(self, new_path: Optional[Path], err: Optional[str]) -> None:
+        self._downloading = False
+        if not self.win.winfo_exists():
+            return
+        if err or new_path is None:
+            self._upd_btn.configure(state="normal", text="Повторить")
+            self._status_lbl.configure(fg=self._p["status_err"], text=humanize_error(err).title)
+            HumanizedErrorDialog(self.win, err or "Ошибка обновления", theme_pref=self._p["name"])
+            return
+
+        if IS_FROZEN and sys.platform == "win32":
+            current_exe = Path(sys.executable).resolve()
+            ok, rep_err = schedule_windows_self_replace(new_path, current_exe)
+            if not ok:
+                self._upd_btn.configure(state="normal", text="Повторить")
+                HumanizedErrorDialog(self.win, rep_err or "Не удалось заменить файл", theme_pref=self._p["name"])
+                return
+            self._status_lbl.configure(fg=self._p["status_ok"], text="SHA-256 подтверждён. Перезапуск FreeTG...")
+            if self._on_before_restart is not None:
+                self.win.after(250, self._on_before_restart)
+            else:
+                self.win.destroy()
+        else:
+            final_path = new_path.with_name(f"FreeTG-{self._info.version}.exe")
+            try:
+                if final_path.exists():
+                    final_path.unlink()
+                new_path.rename(final_path)
+            except OSError:
+                final_path = new_path
+            self._upd_btn.configure(state="normal", text="Скачать FreeTG.exe")
+            self._status_lbl.configure(fg=self._p["status_ok"], text=f"Сохранено и проверено (SHA-256): {final_path.name}")
+            try:
+                os.startfile(str(final_path.parent))
+            except Exception:
+                pass
 
     def _handle_skip(self) -> None:
         if self._on_skip is not None:
@@ -1184,23 +1591,28 @@ class UpdateDialog:
 
 
 class SettingsDialog:
-    """Minimalist dark responsive Settings dialog using pure tkinter."""
+    """Clean Graphite Precision / Daylight Swiss Settings & Control dialog."""
 
     _BYPASS_ITEMS: List[Tuple[str, str]] = [
-        ("auto", "Автоподбор (443 → Port 80 → TLS → zapret2)"),
+        ("auto", "Автоподбор (443 → Port 80 → zapret2)"),
         ("port80", "CF Port 80 (без TLS и без драйверов)"),
         ("windivert", "Встроенный zapret2 (winws2 + Lua)"),
         ("tls_frag", "Фрагментация TLS ClientHello (порт 443)"),
         ("direct", "Прямой / Роутер или внешний zapret (443)"),
     ]
     _PROFILE_ITEMS: List[Tuple[str, str]] = [
-        ("auto", "Авто (перебор стратегий)"),
+        ("auto", "Авто (по порядку)"),
         *((k, f"Профиль {i}: {ZAPRET2_PROFILE_LABELS.get(k, k)}") for i, k in enumerate(ZAPRET2_PROFILE_ORDER, 1)),
     ]
     _MODE_ITEMS: List[Tuple[str, str]] = [
         ("auto", "Авто (V1 / V2)"),
         ("v1", "V1 — WebSocket стриминг"),
         ("v2", "V2 — Карусельный синк"),
+    ]
+    _THEME_ITEMS: List[Tuple[str, str]] = [
+        ("auto", "Авто"),
+        ("dark", "Тёмная"),
+        ("light", "Светлая"),
     ]
 
     def __init__(
@@ -1213,6 +1625,7 @@ class SettingsDialog:
         on_toggle_server: Optional[Callable[[], None]] = None,
         on_full_exit: Optional[Callable[[], None]] = None,
         on_open_guide: Optional[Callable[[], None]] = None,
+        on_theme_changed: Optional[Callable[[str], None]] = None,
         available_update: Optional[UpdateInfo] = None,
         on_open_update: Optional[Callable[[UpdateInfo], None]] = None,
         on_update_found: Optional[Callable[[UpdateInfo], None]] = None,
@@ -1223,12 +1636,16 @@ class SettingsDialog:
         self._on_toggle_server = on_toggle_server
         self._on_full_exit = on_full_exit
         self._on_open_guide = on_open_guide
+        self._on_theme_changed = on_theme_changed
         self._available_update = available_update
         self._on_open_update = on_open_update
         self._on_update_found = on_update_found
         self._testing = False
         self._checking_updates = False
         self._adv_open = False
+        self._test_message = ""
+        self._test_color_key = "muted"
+        self._worker_has_placeholder = False
 
         self._bypass_items = list(self._BYPASS_ITEMS)
         if has_bundled_engine("zapret1"):
@@ -1236,199 +1653,339 @@ class SettingsDialog:
                 3, ("windivert1", "Встроенный zapret1 (winws.exe — для теста A/B)")
             )
 
-        self.win = tk.Toplevel(master)
-        self.win.configure(bg=_BG)
-        self.win.minsize(380, 440)
-        self.win.geometry("510x580")
-        _apply_window_branding(self.win, title=f"{APP_NAME} — Настройки")
-        self._logo = _load_logo_photo(self.win)
+        self._theme_pref = str(self._cfg.get("theme", "auto")).lower()
+        if self._theme_pref not in ("auto", "dark", "light"):
+            self._theme_pref = "auto"
 
-        outer = tk.Frame(self.win, bg=_BG)
-        outer.pack(fill="both", expand=True, padx=16, pady=12)
-
-        # Header + Status
-        hdr = tk.Frame(outer, bg=_BG)
-        hdr.pack(fill="x", pady=(0, 8))
-        if self._logo is not None:
-            tk.Label(hdr, image=self._logo, bg=_BG).pack(side="left", padx=(0, 10))
-        hdr_col = tk.Frame(hdr, bg=_BG)
-        hdr_col.pack(side="left", fill="x", expand=True)
-        tk.Label(
-            hdr_col, text=f"{APP_NAME} v{__version__}", bg=_BG, fg="#F8FAFC",
-            font=("Segoe UI", 13, "bold"), anchor="w",
-        ).pack(fill="x")
-        self._status_lbl = tk.Label(
-            hdr_col, text="", bg=_BG, fg=_ACCENT_HOVER, font=("Segoe UI", 9), anchor="w",
-            wraplength=390, justify="left",
-        )
-        self._status_lbl.pack(fill="x")
-
-        # Update banner (hidden unless a newer GitHub release is available)
-        self._upd_banner = tk.Frame(
-            outer, bg="#064E3B", highlightbackground=_ACCENT, highlightthickness=1
-        )
-        self._upd_banner_lbl = tk.Label(
-            self._upd_banner, text="", bg="#064E3B", fg="#ECFDF5", font=("Segoe UI", 9, "bold"), anchor="w"
-        )
-        self._upd_banner_lbl.pack(side="left", fill="x", expand=True, padx=(10, 6), pady=6)
-        _make_btn(
-            self._upd_banner, "Подробнее", self._open_update_banner, primary=True
-        ).pack(side="right", padx=6, pady=4)
-        if self._available_update is not None:
-            self._show_update_banner(self._available_update)
-
-        # Scroll body
-        self._scroll = _ScrollableFrame(outer, bg=_BG)
-        self._scroll.pack(fill="both", expand=True)
-        body = self._scroll.inner
-
-        # Card 1: MTProto
-        c1 = self._make_card(body, "Подключение MTProto")
-        self._lbl(c1, "Локальный адрес и порт:")
-        addr_row = tk.Frame(c1, bg=_CARD_BG)
-        addr_row.pack(fill="x", pady=(2, 8))
+        # Persistent form state across live theme switches
         self.host_var = tk.StringVar(value=str(self._cfg.get("host", "127.0.0.1")))
         self.port_var = tk.StringVar(value=str(self._cfg.get("port", 1080)))
-        self._entry(addr_row, self.host_var).pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
-        tk.Spinbox(
-            addr_row, from_=1, to=65535, textvariable=self.port_var, width=8,
-            bg=_INPUT_BG, fg="#F8FAFC", buttonbackground=_BTN_BG, relief="flat",
-            highlightthickness=1, highlightbackground=_INPUT_BORDER, font=("Segoe UI", 9),
-        ).pack(side="right", ipady=4)
-
-        self._lbl(c1, "Ключ доступа (Secret):")
         self.secret_var = tk.StringVar(value=str(self._cfg.get("secret", DEFAULT_CONFIG["secret"])))
-        self._entry(c1, self.secret_var).pack(fill="x", ipady=4, pady=(2, 8))
-
-        mt_btns = _WrapFrame(c1, bg=_CARD_BG)
-        mt_btns.pack(fill="x")
-        mt_btns.add_widget(
-            _make_btn(mt_btns, "Открыть в Telegram", lambda: _open_tg_link(self._current_preview_config(), root=self.win))
-        )
-        mt_btns.add_widget(_make_btn(mt_btns, "Обновить ключ", lambda: self.secret_var.set(os.urandom(16).hex())))
-
-        # Card 2: Cloudflare & Bypass
-        c2 = self._make_card(body, "Cloudflare и обход ТСПУ")
-        self._lbl(c2, "Свой Worker (опционально — пустое поле = публичный пул CF):")
         self.domain_var = tk.StringVar(value=str(self._cfg.get("worker_domain", "")))
-        self._entry(c2, self.domain_var).pack(fill="x", ipady=4, pady=(2, 6))
-
-        dom_btns = _WrapFrame(c2, bg=_CARD_BG)
-        dom_btns.pack(fill="x", pady=(0, 8))
-        self.test_btn = _make_btn(dom_btns, "Тест соединения", self._run_connectivity_test)
-        dom_btns.add_widget(self.test_btn)
-        dom_btns.add_widget(_make_btn(dom_btns, "Публичный пул (Авто)", lambda: self.domain_var.set("")))
-
-        self._test_result_lbl = tk.Label(
-            c2, text="", bg=_CARD_BG, fg=_MUTED, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=420
-        )
-
-        self._lbl(c2, "Способ обхода:")
-        self._bypass_combo = self._make_combo(c2, self._bypass_items, str(self._cfg.get("bypass_mode", "auto")).lower())
-        self._bypass_combo.pack(fill="x", pady=(2, 8))
-
-        self._lbl(c2, "Профиль zapret2 (Lua):")
-        self._profile_combo = self._make_combo(c2, self._PROFILE_ITEMS, str(self._cfg.get("desync_profile", "auto")).lower())
-        self._profile_combo.pack(fill="x", pady=(2, 8))
-
+        self._bypass_val = str(self._cfg.get("bypass_mode", "auto")).lower()
+        self._profile_val = str(self._cfg.get("desync_profile", "auto")).lower()
+        self._mode_val = str(self._cfg.get("mode", "auto")).lower()
+        self.pool_var = tk.StringVar(value=str(self._cfg.get("pool_size", 3)))
         self.auto_tune_var = tk.BooleanVar(value=bool(self._cfg.get("auto_tune", True)))
         self.autostart_var = tk.BooleanVar(value=bool(self._cfg.get("autostart", False)))
-        self._check(c2, "Автоподбор обхода (443 → Port 80 → TLS → zapret2)", self.auto_tune_var).pack(anchor="w", pady=2)
-        self._check(c2, "Запускать вместе с Windows", self.autostart_var).pack(anchor="w", pady=2)
-
-        self._adv_toggle_btn = tk.Button(
-            c2, text="Дополнительно ▸", command=self._toggle_advanced,
-            bg=_CARD_BG, fg=_MUTED, activebackground=_CARD_BG, activeforeground=_ACCENT_HOVER,
-            relief="flat", bd=0, anchor="w", cursor="hand2", font=("Segoe UI", 9, "bold"),
-        )
-        self._adv_toggle_btn.pack(anchor="w", pady=(6, 0))
-
-        self._adv_frame = tk.Frame(c2, bg=_CARD_BG)
-        self._lbl(self._adv_frame, "Режим работы (для своего Worker):")
-        self._mode_combo = self._make_combo(self._adv_frame, self._MODE_ITEMS, str(self._cfg.get("mode", "auto")).lower())
-        self._mode_combo.pack(fill="x", pady=(2, 6))
-
-        pool_row = tk.Frame(self._adv_frame, bg=_CARD_BG)
-        pool_row.pack(fill="x", pady=(0, 6))
-        tk.Label(pool_row, text="Пул сокетов на DC:", bg=_CARD_BG, fg=_MUTED, font=("Segoe UI", 9)).pack(side="left")
-        self.pool_var = tk.StringVar(value=str(self._cfg.get("pool_size", 3)))
-        tk.Spinbox(
-            pool_row, from_=0, to=10, textvariable=self.pool_var, width=6,
-            bg=_INPUT_BG, fg="#F8FAFC", buttonbackground=_BTN_BG, relief="flat",
-            highlightthickness=1, highlightbackground=_INPUT_BORDER, font=("Segoe UI", 9),
-        ).pack(side="right", ipady=2)
-
         self.frag_var = tk.BooleanVar(value=bool(self._cfg.get("frag_tls", False)))
         self.builtin_desync_var = tk.BooleanVar(value=bool(self._cfg.get("builtin_desync", True)))
         self.check_updates_var = tk.BooleanVar(value=bool(self._cfg.get("check_updates", True)))
         self.verbose_var = tk.BooleanVar(value=bool(self._cfg.get("verbose", False)))
-        self._check(self._adv_frame, "Фрагментация TLS ClientHello", self.frag_var).pack(anchor="w", pady=2)
-        self._check(self._adv_frame, "Встроенный zapret2 (если 443 и Port 80 закрыты)", self.builtin_desync_var).pack(anchor="w", pady=2)
-        self._check(self._adv_frame, "Проверять обновления на GitHub", self.check_updates_var).pack(anchor="w", pady=2)
-
-        log_row = _WrapFrame(self._adv_frame, bg=_CARD_BG)
-        log_row.pack(fill="x", pady=(4, 0))
-        log_row.add_widget(self._check(log_row, "Подробный лог", self.verbose_var))
         self.log_mb_var = tk.StringVar(value=str(self._cfg.get("log_max_mb", 5)))
-        mb_wrap = tk.Frame(log_row, bg=_CARD_BG)
-        tk.Spinbox(
-            mb_wrap, from_=1, to=100, textvariable=self.log_mb_var, width=5,
-            bg=_INPUT_BG, fg="#F8FAFC", buttonbackground=_BTN_BG, relief="flat",
-            highlightthickness=1, highlightbackground=_INPUT_BORDER, font=("Segoe UI", 9),
-        ).pack(side="left", ipady=2)
-        tk.Label(mb_wrap, text=" МБ", bg=_CARD_BG, fg=_MUTED, font=("Segoe UI", 9)).pack(side="left")
-        log_row.add_widget(mb_wrap)
-        log_row.add_widget(_make_btn(log_row, "Открыть логи", self._open_logs))
-        self.check_upd_btn = _make_btn(log_row, "Проверить обновления", self._handle_check_updates)
-        log_row.add_widget(self.check_upd_btn)
 
-        # Responsive footer
-        footer = _WrapFrame(outer, bg=_BG)
-        footer.pack(fill="x", pady=(10, 0))
-        self.toggle_srv_btn = _make_btn(footer, "Остановить сервер", self._handle_toggle_server)
-        footer.add_widget(self.toggle_srv_btn)
-        footer.add_widget(_make_btn(footer, "Инструкция", self._open_guide))
-        footer.add_widget(_make_btn(footer, "Выгрузить", self._handle_full_exit, danger=True))
-        footer.add_widget(_make_btn(footer, "Отмена", self.win.destroy))
-        footer.add_widget(_make_btn(footer, "Сохранить", self._on_save, primary=True))
+        self.win = tk.Toplevel(master)
+        self.win.minsize(380, 440)
+        self.win.geometry("560x600")
+        self._logo = _load_logo_photo(self.win, target_px=38)
 
+        self._build_ui()
         self._refresh_status()
         self._schedule_refresh()
 
-    @staticmethod
-    def _make_card(parent: tk.Misc, title: str) -> tk.Frame:
-        wrap = tk.Frame(parent, bg=_BG)
-        wrap.pack(fill="x", pady=(0, 10))
-        tk.Label(wrap, text=title, bg=_BG, fg=_ACCENT_HOVER, font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x", pady=(0, 3))
-        card = tk.Frame(wrap, bg=_CARD_BG, highlightbackground=_CARD_BORDER, highlightthickness=1)
-        card.pack(fill="x")
-        inner = tk.Frame(card, bg=_CARD_BG)
-        inner.pack(fill="x", padx=12, pady=10)
-        return inner
+    def _capture_combo_values(self) -> None:
+        if hasattr(self, "_bypass_combo") and self._bypass_combo.winfo_exists():
+            self._bypass_val = self._combo_value(self._bypass_combo)
+        if hasattr(self, "_profile_combo") and self._profile_combo.winfo_exists():
+            self._profile_val = self._combo_value(self._profile_combo)
+        if hasattr(self, "_mode_combo") and self._mode_combo.winfo_exists():
+            self._mode_val = self._combo_value(self._mode_combo)
+        if self._worker_has_placeholder:
+            self.domain_var.set("")
+            self._worker_has_placeholder = False
 
-    @staticmethod
-    def _lbl(parent: tk.Misc, text: str) -> None:
-        tk.Label(parent, text=text, bg=_CARD_BG, fg=_MUTED, font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x")
-
-    @staticmethod
-    def _entry(parent: tk.Misc, var: tk.StringVar) -> tk.Entry:
-        return tk.Entry(
-            parent, textvariable=var, bg=_INPUT_BG, fg="#F8FAFC", insertbackground="#F8FAFC",
-            relief="flat", highlightthickness=1, highlightbackground=_INPUT_BORDER, font=("Segoe UI", 9),
+    def _build_ui(self) -> None:
+        p = get_theme_palette(self._theme_pref)
+        self._p = p
+        _style_ttk(self.win, p)
+        self.win.configure(bg=p["bg"])
+        _apply_window_branding(
+            self.win,
+            title=f"{APP_NAME} — Управление и настройки",
+            dark=(p["name"] == "dark"),
         )
 
-    @staticmethod
-    def _check(parent: tk.Misc, text: str, var: tk.BooleanVar) -> tk.Checkbutton:
+        for child in list(self.win.winfo_children()):
+            child.destroy()
+
+        outer = tk.Frame(self.win, bg=p["bg"])
+        outer.pack(fill="both", expand=True, padx=18, pady=(14, 0))
+
+        # 1. Compact Header Bar
+        hdr = tk.Frame(outer, bg=p["bg"])
+        hdr.pack(fill="x", pady=(0, 12))
+        if self._logo is not None:
+            tk.Label(hdr, image=self._logo, bg=p["bg"]).pack(side="left", padx=(0, 11))
+
+        hdr_left = tk.Frame(hdr, bg=p["bg"])
+        hdr_left.pack(side="left", fill="x", expand=True)
+
+        title_row = tk.Frame(hdr_left, bg=p["bg"])
+        title_row.pack(fill="x")
+        tk.Label(title_row, text=APP_NAME, bg=p["bg"], fg=p["text"], font=("Segoe UI", 13, "bold")).pack(side="left")
+        tk.Label(
+            title_row, text=f" v{__version__} ", bg=p["badge_bg"], fg=p["badge_fg"],
+            font=("Consolas", 8),
+        ).pack(side="left", padx=(7, 0), pady=(2, 0))
+
+        status_row = tk.Frame(hdr_left, bg=p["bg"])
+        status_row.pack(fill="x", pady=(2, 0))
+        self._status_dot = tk.Label(status_row, text="●", bg=p["bg"], fg=p["status_ok"], font=("Segoe UI", 8))
+        self._status_dot.pack(side="left")
+        self._status_lbl = tk.Label(
+            status_row, text="", bg=p["bg"], fg=p["muted"], font=("Segoe UI", 8), anchor="w",
+        )
+        self._status_lbl.pack(side="left", padx=(4, 0))
+
+        hdr_btns = tk.Frame(hdr, bg=p["bg"])
+        hdr_btns.pack(side="right", anchor="center")
+        _make_btn(
+            hdr_btns, "Открыть в TG",
+            lambda: _open_tg_link(self._current_preview_config(), root=self.win),
+            palette=p, compact=True,
+        ).pack(side="left", padx=(0, 6))
+        self.toggle_srv_btn = _make_btn(hdr_btns, "Остановить", self._handle_toggle_server, palette=p, compact=True)
+        self.toggle_srv_btn.pack(side="left")
+
+        # Optional update banner
+        self._upd_banner = tk.Frame(outer, bg=p["banner_bg"], highlightbackground=p["banner_border"], highlightthickness=1)
+        self._upd_banner_lbl = tk.Label(
+            self._upd_banner, text="", bg=p["banner_bg"], fg=p["banner_fg"], font=("Segoe UI", 8, "bold"), anchor="w"
+        )
+        self._upd_banner_lbl.pack(side="left", fill="x", expand=True, padx=(10, 6), pady=6)
+        _make_btn(self._upd_banner, "Обновить", self._open_update_banner, palette=p, primary=True, compact=True).pack(side="right", padx=6, pady=4)
+
+        # 2. Unified 3-Column Live Telemetry Bar
+        tele = tk.Frame(outer, bg=p["surface"], highlightbackground=p["border"], highlightthickness=1)
+        tele.pack(fill="x", pady=(0, 12))
+        self._tele_cells: Dict[str, Tuple[tk.Label, tk.Label]] = {}
+        specs = (
+            ("route", "МАРШРУТ", "—", "ожидание"),
+            ("traffic", "ТРАФИК", "↓ 0 Б  ↑ 0 Б", "0 сокетов"),
+            ("pool", "ПУЛ CF", "20 / 20 узлов", "сеть стабильна"),
+        )
+        for idx, (key, cap, val, sub) in enumerate(specs):
+            if idx > 0:
+                tk.Frame(tele, bg=p["border"], width=1).pack(side="left", fill="y", pady=8)
+            cell = tk.Frame(tele, bg=p["surface"])
+            cell.pack(side="left", fill="both", expand=True, padx=10, pady=9)
+            tk.Label(cell, text=cap, bg=p["surface"], fg=p["muted"], font=("Segoe UI", 7, "bold")).pack(anchor="center")
+            v_lbl = tk.Label(cell, text=val, bg=p["surface"], fg=p["text"], font=("Consolas", 9, "bold"))
+            v_lbl.pack(anchor="center", pady=(3, 1))
+            s_lbl = tk.Label(cell, text=sub, bg=p["surface"], fg=p["dim"], font=("Segoe UI", 8))
+            s_lbl.pack(anchor="center")
+            self._tele_cells[key] = (v_lbl, s_lbl)
+
+        # Scrollable main form body
+        self._scroll = _ScrollableFrame(outer, bg=p["bg"])
+        self._scroll.pack(fill="both", expand=True)
+        body = self._scroll.inner
+
+        if self._available_update is not None:
+            self._show_update_banner(self._available_update)
+
+        # 3. Section: MTProto Connection
+        self._section_header(body, "ПОДКЛЮЧЕНИЕ MTPROTO", top_pad=2)
+
+        row_ip = tk.Frame(body, bg=p["bg"])
+        row_ip.pack(fill="x", pady=(0, 7))
+        self._field_lbl(row_ip, "IP и порт").pack(side="left")
+        ip_box, _ = self._entry_box(row_ip, self.host_var, mono=True)
+        ip_box.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        tk.Spinbox(
+            row_ip, from_=1, to=65535, textvariable=self.port_var, width=7,
+            bg=p["input_bg"], fg=p["text"], buttonbackground=p["btn_bg"],
+            insertbackground=p["text"], relief="flat",
+            highlightthickness=1, highlightbackground=p["border"], highlightcolor=p["border_strong"],
+            font=("Consolas", 9),
+        ).pack(side="left", ipady=4, padx=(0, 6))
+        self._copy_tg_btn = _make_btn(row_ip, "Копировать tg://", self._copy_tg_link, palette=p, compact=True)
+        self._copy_tg_btn.pack(side="right")
+
+        row_sec = tk.Frame(body, bg=p["bg"])
+        row_sec.pack(fill="x", pady=(0, 10))
+        self._field_lbl(row_sec, "Секрет").pack(side="left")
+        sec_box, _ = self._entry_box(row_sec, self.secret_var, mono=True)
+        sec_box.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        _make_btn(row_sec, "Обновить", lambda: self.secret_var.set(os.urandom(16).hex()), palette=p, compact=True).pack(side="right")
+
+        # 4. Section: Bypass & Routing
+        self._section_header(body, "ОБХОД И МАРШРУТ", top_pad=4)
+
+        row_bp = tk.Frame(body, bg=p["bg"])
+        row_bp.pack(fill="x", pady=(0, 7))
+        self._field_lbl(row_bp, "Способ обхода").pack(side="left")
+        self._bypass_combo = self._make_combo(row_bp, self._bypass_items, self._bypass_val)
+        self._bypass_combo.pack(side="left", fill="x", expand=True)
+
+        row_pr = tk.Frame(body, bg=p["bg"])
+        row_pr.pack(fill="x", pady=(0, 7))
+        self._field_lbl(row_pr, "Профиль zapret2").pack(side="left")
+        self._profile_combo = self._make_combo(row_pr, self._PROFILE_ITEMS, self._profile_val)
+        self._profile_combo.pack(side="left", fill="x", expand=True)
+
+        row_wk = tk.Frame(body, bg=p["bg"])
+        row_wk.pack(fill="x", pady=(0, 8))
+        wk_box, self._worker_entry = self._entry_box(row_wk, self.domain_var, mono=False)
+        wk_box.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self._setup_worker_placeholder()
+        self.test_btn = _make_btn(row_wk, "Тест", self._run_connectivity_test, palette=p, compact=True)
+        self.test_btn.pack(side="right")
+
+        self._test_result_lbl = tk.Label(
+            body, text=self._test_message, bg=p["bg"], fg=p.get(self._test_color_key, p["muted"]),
+            font=("Segoe UI", 8), anchor="w", justify="left", wraplength=500,
+        )
+        if self._test_message:
+            self._test_result_lbl.pack(fill="x", pady=(0, 6))
+
+        # Checkboxes row
+        chk_row = tk.Frame(body, bg=p["bg"])
+        chk_row.pack(fill="x", pady=(0, 8))
+        self._check(chk_row, "Автоподбор обхода", self.auto_tune_var).pack(side="left", padx=(0, 16))
+        self._check(chk_row, "Запускать с Windows", self.autostart_var).pack(side="left")
+
+        # Utility row: Theme segmented toggle + visible Update Check button
+        util_row = tk.Frame(body, bg=p["bg"])
+        util_row.pack(fill="x", pady=(0, 8))
+        tk.Label(util_row, text="Тема", bg=p["bg"], fg=p["muted"], font=("Segoe UI", 9), width=7, anchor="w").pack(side="left")
+
+        seg_track = tk.Frame(util_row, bg=p["seg_track"], highlightbackground=p["border"], highlightthickness=1)
+        seg_track.pack(side="left")
+        self._theme_btns: Dict[str, tk.Button] = {}
+        for key, lbl in self._THEME_ITEMS:
+            is_act = key == self._theme_pref
+            tb = tk.Button(
+                seg_track,
+                text=lbl,
+                command=lambda k=key: self._select_theme(k),
+                bg=p["seg_active_bg"] if is_act else p["seg_track"],
+                fg=p["seg_active_fg"] if is_act else p["muted"],
+                activebackground=p["seg_active_bg"],
+                activeforeground=p["seg_active_fg"],
+                relief="flat",
+                bd=0,
+                padx=10,
+                pady=3,
+                cursor="hand2",
+                font=("Segoe UI", 8, "bold" if is_act else "normal"),
+            )
+            tb.pack(side="left", padx=1, pady=1)
+            self._theme_btns[key] = tb
+
+        upd_label = f"Обновить {self._available_update.tag}" if self._available_update else "Проверить обновления"
+        self.check_upd_btn = _make_btn(
+            util_row,
+            upd_label,
+            self._open_update_banner if self._available_update else self._handle_check_updates,
+            palette=p,
+            primary=bool(self._available_update),
+            compact=True,
+        )
+        self.check_upd_btn.pack(side="right")
+
+        # Collapsible Advanced section
+        self._adv_toggle_btn = tk.Button(
+            body,
+            text="▾ Дополнительно · Лог без секретов · Справочник ошибок" if self._adv_open else "▸ Дополнительно · Лог без секретов · Справочник ошибок",
+            command=self._toggle_advanced,
+            bg=p["bg"], fg=p["muted"], activebackground=p["bg"], activeforeground=p["text"],
+            relief="flat", bd=0, anchor="w", cursor="hand2", font=("Segoe UI", 8, "bold"),
+        )
+        self._adv_toggle_btn.pack(anchor="w", pady=(2, 4))
+
+        self._adv_frame = tk.Frame(body, bg=p["surface"], highlightbackground=p["border"], highlightthickness=1)
+        adv_in = tk.Frame(self._adv_frame, bg=p["surface"])
+        adv_in.pack(fill="x", padx=12, pady=10)
+
+        m_row = tk.Frame(adv_in, bg=p["surface"])
+        m_row.pack(fill="x", pady=(0, 6))
+        tk.Label(m_row, text="Режим (Worker):", bg=p["surface"], fg=p["muted"], font=("Segoe UI", 8), width=15, anchor="w").pack(side="left")
+        self._mode_combo = self._make_combo(m_row, self._MODE_ITEMS, self._mode_val)
+        self._mode_combo.pack(side="left", fill="x", expand=True)
+
+        pool_row = tk.Frame(adv_in, bg=p["surface"])
+        pool_row.pack(fill="x", pady=(0, 6))
+        tk.Label(pool_row, text="Пул сокетов на DC:", bg=p["surface"], fg=p["muted"], font=("Segoe UI", 8)).pack(side="left")
+        tk.Spinbox(
+            pool_row, from_=0, to=10, textvariable=self.pool_var, width=5,
+            bg=p["input_bg"], fg=p["text"], buttonbackground=p["btn_bg"], relief="flat",
+            highlightthickness=1, highlightbackground=p["border"], font=("Consolas", 9),
+        ).pack(side="right", ipady=2)
+
+        self._check(adv_in, "Фрагментация TLS ClientHello", self.frag_var, bg=p["surface"]).pack(anchor="w", pady=1)
+        self._check(adv_in, "Встроенный zapret2 (если 443 и Port 80 закрыты)", self.builtin_desync_var, bg=p["surface"]).pack(anchor="w", pady=1)
+        self._check(adv_in, "Фоновая проверка обновлений (раз в 6 ч)", self.check_updates_var, bg=p["surface"]).pack(anchor="w", pady=1)
+
+        log_row = _WrapFrame(adv_in, bg=p["surface"])
+        log_row.pack(fill="x", pady=(6, 0))
+        log_row.add_widget(self._check(log_row, "Подробный лог", self.verbose_var, bg=p["surface"]))
+        mb_wrap = tk.Frame(log_row, bg=p["surface"])
+        tk.Spinbox(
+            mb_wrap, from_=1, to=100, textvariable=self.log_mb_var, width=4,
+            bg=p["input_bg"], fg=p["text"], buttonbackground=p["btn_bg"], relief="flat",
+            highlightthickness=1, highlightbackground=p["border"], font=("Consolas", 9),
+        ).pack(side="left", ipady=2)
+        tk.Label(mb_wrap, text=" МБ", bg=p["surface"], fg=p["muted"], font=("Segoe UI", 8)).pack(side="left")
+        log_row.add_widget(mb_wrap)
+        log_row.add_widget(_make_btn(log_row, "Открыть лог", self._open_logs, palette=p, compact=True))
+        log_row.add_widget(_make_btn(log_row, "Лог без секретов", self._export_clean_log, palette=p, compact=True))
+        log_row.add_widget(_make_btn(log_row, "Очистить WinDivert", self._handle_cleanup_winws, palette=p, compact=True))
+
+        if self._adv_open:
+            self._adv_frame.pack(fill="x", pady=(2, 8))
+
+        # 5. Bottom Action Bar + Subtle Micro-Credit
+        tk.Frame(self.win, bg=p["border"], height=1).pack(fill="x")
+        foot = tk.Frame(self.win, bg=p["footer_bg"])
+        foot.pack(fill="x")
+
+        f_in = tk.Frame(foot, bg=p["footer_bg"])
+        f_in.pack(fill="x", padx=18, pady=(10, 6))
+        _make_btn(f_in, "Справочник", self._open_error_guide, palette=p, ghost=True, compact=True).pack(side="left")
+        tk.Label(f_in, text="·", bg=p["footer_bg"], fg=p["dim"], font=("Segoe UI", 9)).pack(side="left", padx=2)
+        _make_btn(f_in, "Выгрузить", self._handle_full_exit, palette=p, danger=True, ghost=True, compact=True).pack(side="left")
+
+        _make_btn(f_in, "Сохранить", self._on_save, palette=p, primary=True).pack(side="right", padx=(6, 0))
+        _make_btn(f_in, "Отмена", self.win.destroy, palette=p).pack(side="right")
+
+        _build_micro_credit(foot, p, bg=p["footer_bg"]).pack(fill="x", pady=(0, 8))
+
+    def _section_header(self, parent: tk.Misc, title: str, *, top_pad: int = 4) -> None:
+        p = self._p
+        wrap = tk.Frame(parent, bg=p["bg"])
+        wrap.pack(fill="x", pady=(top_pad, 7))
+        tk.Label(wrap, text=title, bg=p["bg"], fg=p["dim"], font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 8))
+        tk.Frame(wrap, bg=p["border"], height=1).pack(side="left", fill="x", expand=True)
+
+    def _field_lbl(self, parent: tk.Misc, text: str) -> tk.Label:
+        return tk.Label(parent, text=text, bg=self._p["bg"], fg=self._p["muted"], font=("Segoe UI", 9), width=14, anchor="w")
+
+    def _entry_box(self, parent: tk.Misc, var: tk.StringVar, *, mono: bool = False) -> Tuple[tk.Frame, tk.Entry]:
+        p = self._p
+        box = tk.Frame(parent, bg=p["input_bg"], highlightbackground=p["border"], highlightthickness=1)
+        ent = tk.Entry(
+            box, textvariable=var, bg=p["input_bg"], fg=p["text"], insertbackground=p["text"],
+            relief="flat", bd=0, highlightthickness=0,
+            font=("Consolas", 9) if mono else ("Segoe UI", 9),
+        )
+        ent.pack(fill="both", expand=True, padx=7, pady=5)
+        ent.bind("<FocusIn>", lambda _e, b=box: b.configure(highlightbackground=p["border_strong"]), add="+")
+        ent.bind("<FocusOut>", lambda _e, b=box: b.configure(highlightbackground=p["border"]), add="+")
+        return box, ent
+
+    def _check(self, parent: tk.Misc, text: str, var: tk.BooleanVar, *, bg: Optional[str] = None) -> tk.Checkbutton:
+        p = self._p
+        cbg = bg or p["bg"]
         return tk.Checkbutton(
-            parent, text=text, variable=var, bg=parent.cget("bg"), fg=_TEXT,
-            selectcolor=_INPUT_BG, activebackground=parent.cget("bg"), activeforeground=_TEXT,
+            parent, text=text, variable=var, bg=cbg, fg=p["text"],
+            selectcolor=p["check_bg"], activebackground=cbg, activeforeground=p["text"],
             font=("Segoe UI", 9),
         )
 
-    @staticmethod
-    def _make_combo(parent: tk.Misc, items: List[Tuple[str, str]], cur_val: str) -> ttk.Combobox:
+    def _make_combo(self, parent: tk.Misc, items: List[Tuple[str, str]], cur_val: str) -> ttk.Combobox:
         labels = [lbl for _, lbl in items]
-        cb = ttk.Combobox(parent, values=labels, state="readonly", style="Dark.TCombobox", font=("Segoe UI", 9))
+        cb = ttk.Combobox(parent, values=labels, state="readonly", style="FreeTG.TCombobox", font=("Segoe UI", 9))
         idx = next((i for i, (k, _) in enumerate(items) if k == cur_val), 0)
         cb.current(idx)
         cb._data_keys = [k for k, _ in items]  # type: ignore[attr-defined]
@@ -1442,14 +1999,64 @@ class SettingsDialog:
             return keys[idx]
         return keys[0] if keys else "auto"
 
+    def _setup_worker_placeholder(self) -> None:
+        val = self.domain_var.get().strip()
+        if not val:
+            self._worker_has_placeholder = True
+            self.domain_var.set(_WORKER_PLACEHOLDER)
+            self._worker_entry.configure(fg=self._p["placeholder"])
+        else:
+            self._worker_has_placeholder = False
+            self._worker_entry.configure(fg=self._p["text"])
+
+        def _on_focus_in(_e=None) -> None:
+            if self._worker_has_placeholder:
+                self._worker_has_placeholder = False
+                self.domain_var.set("")
+                self._worker_entry.configure(fg=self._p["text"])
+
+        def _on_focus_out(_e=None) -> None:
+            if not self.domain_var.get().strip():
+                self._worker_has_placeholder = True
+                self.domain_var.set(_WORKER_PLACEHOLDER)
+                self._worker_entry.configure(fg=self._p["placeholder"])
+
+        self._worker_entry.bind("<FocusIn>", _on_focus_in)
+        self._worker_entry.bind("<FocusOut>", _on_focus_out)
+
+    def _get_worker_domain_raw(self) -> str:
+        if self._worker_has_placeholder:
+            return ""
+        raw = self.domain_var.get().strip()
+        return "" if raw == _WORKER_PLACEHOLDER else raw
+
+    def _select_theme(self, pref: str) -> None:
+        if pref not in ("auto", "dark", "light") or pref == self._theme_pref:
+            return
+        self._capture_combo_values()
+        self._theme_pref = pref
+        self._cfg["theme"] = pref
+        if self._on_theme_changed is not None:
+            self._on_theme_changed(pref)
+        self._build_ui()
+        self._refresh_status()
+
+    def _copy_tg_link(self) -> None:
+        url = tg_proxy_url(self._current_preview_config())
+        self.win.clipboard_clear()
+        self.win.clipboard_append(url)
+        self.win.update()
+        self._copy_tg_btn.configure(text="Скопировано ✓")
+        self.win.after(1800, lambda: self.win.winfo_exists() and self._copy_tg_btn.configure(text="Копировать tg://"))
+
     def _toggle_advanced(self) -> None:
         self._adv_open = not self._adv_open
         if self._adv_open:
-            self._adv_frame.pack(fill="x", pady=(6, 0))
-            self._adv_toggle_btn.configure(text="Дополнительно ▾")
+            self._adv_frame.pack(fill="x", pady=(2, 8))
+            self._adv_toggle_btn.configure(text="▾ Дополнительно · Лог без секретов · Справочник ошибок")
         else:
             self._adv_frame.pack_forget()
-            self._adv_toggle_btn.configure(text="Дополнительно ▸")
+            self._adv_toggle_btn.configure(text="▸ Дополнительно · Лог без секретов · Справочник ошибок")
 
     def _schedule_refresh(self) -> None:
         if self.win.winfo_exists():
@@ -1459,20 +2066,53 @@ class SettingsDialog:
     def _refresh_status(self) -> None:
         if not self.win.winfo_exists():
             return
+        p = self._p
         st = self._controller.get_status_snapshot()
+        host = get_link_host(str(self._cfg.get("host", "127.0.0.1")))
+        port = int(self._cfg.get("port", 1080))
+
         if st.get("running"):
-            self._status_lbl.configure(
-                fg=_ACCENT_HOVER,
-                text=(
-                    f"● Работает ({st['mode']}, {st.get('desync', 'прямой')}) • "
-                    f"Подкл: {st['active_conns']} • ↑ {st['tx']} / ↓ {st['rx']}"
-                ),
-            )
-            self.toggle_srv_btn.configure(text="Остановить сервер")
+            self._status_dot.configure(fg=p["status_ok"])
+            self._status_lbl.configure(fg=p["muted"], text=f"Работает · {host}:{port}")
+            self.toggle_srv_btn.configure(text="Остановить")
+
+            route_v, route_s = self._tele_cells["route"]
+            route_v.configure(text=st.get("desync", "CF Port 443"))
+            dc = st.get("last_dc")
+            rtt = st.get("last_rtt_ms")
+            if dc and rtt:
+                route_s.configure(text=f"DC{dc} · {rtt} мс", fg=p["dim"])
+            elif st.get("desync_detail"):
+                route_s.configure(text=st["desync_detail"], fg=p["dim"])
+            else:
+                route_s.configure(text=f"режим {st.get('mode', 'V1')}", fg=p["dim"])
+
+            traf_v, traf_s = self._tele_cells["traffic"]
+            traf_v.configure(text=f"↓ {st.get('rx_ru', '0 Б')}  ↑ {st.get('tx_ru', '0 Б')}")
+            conns = int(st.get("active_conns", 0))
+            traf_s.configure(text=_plural_sockets(conns), fg=p["dim"])
+
+            pool_v, pool_s = self._tele_cells["pool"]
+            dh = int(st.get("domains_healthy", 20))
+            dt = int(st.get("domains_total", 20))
+            pool_v.configure(text=f"{dh} / {dt} узлов")
+            ns = st.get("network_state", True)
+            if ns is None:
+                pool_s.configure(text="нет локальной сети", fg=p["status_warn"])
+            elif ns is False:
+                pool_s.configure(text="деградация пула", fg=p["status_err"])
+            else:
+                pool_s.configure(text="сеть стабильна", fg=p["dim"])
         else:
-            err = st.get("err") or "остановлен"
-            self._status_lbl.configure(fg="#F87171", text=f"● Остановлен ({err})")
-            self.toggle_srv_btn.configure(text="Запустить сервер")
+            err = st.get("err")
+            self._status_dot.configure(fg=p["status_err"])
+            short_err = humanize_error(err).title if err else "Остановлен"
+            self._status_lbl.configure(fg=p["status_err"], text=short_err)
+            self.toggle_srv_btn.configure(text="Запустить")
+            self._tele_cells["route"][0].configure(text="Остановлен")
+            self._tele_cells["route"][1].configure(text="—", fg=p["dim"])
+            self._tele_cells["traffic"][1].configure(text="0 сокетов", fg=p["dim"])
+            self._tele_cells["pool"][1].configure(text="на паузе", fg=p["dim"])
 
     def _handle_toggle_server(self) -> None:
         if self._on_toggle_server is not None:
@@ -1492,6 +2132,45 @@ class SettingsDialog:
         else:
             FirstRunDialog(self.win, self._current_preview_config())
 
+    def _open_error_guide(self) -> None:
+        ErrorGuideDialog(
+            self.win,
+            self._current_preview_config(),
+            on_export_log=self._export_clean_log,
+            on_cleanup_winws=self._handle_cleanup_winws,
+        )
+
+    def _handle_cleanup_winws(self) -> None:
+        ok, msg = cleanup_stale_winws()
+        if ok:
+            messagebox.showinfo(APP_NAME, msg, parent=self.win)
+        else:
+            HumanizedErrorDialog(self.win, msg, theme_pref=self._theme_pref)
+
+    def _export_clean_log(self) -> None:
+        if not LOG_FILE.exists():
+            messagebox.showinfo(APP_NAME, "Файл логов ещё не создан.", parent=self.win)
+            return
+        redacted = export_redacted_log(LOG_FILE, self._current_preview_config())
+        out_path = filedialog.asksaveasfilename(
+            parent=self.win,
+            title="Сохранить лог без секретов",
+            defaultextension=".log",
+            initialfile=f"freetg-{__version__}-redacted.log",
+            filetypes=[("Log files", "*.log"), ("Text files", "*.txt")],
+        )
+        if not out_path:
+            return
+        try:
+            Path(out_path).write_text(redacted, encoding="utf-8")
+            messagebox.showinfo(
+                APP_NAME,
+                f"Лог без секретов сохранён:\n{out_path}\n\nКлюч MTProto, личный Worker и имя пользователя Windows скрыты.",
+                parent=self.win,
+            )
+        except OSError as exc:
+            HumanizedErrorDialog(self.win, exc, theme_pref=self._theme_pref)
+
     def _handle_full_exit(self) -> None:
         self.win.destroy()
         if self._on_full_exit is not None:
@@ -1499,8 +2178,21 @@ class SettingsDialog:
 
     def _show_update_banner(self, info: UpdateInfo) -> None:
         self._available_update = info
-        self._upd_banner_lbl.configure(text=f"★ Доступно обновление FreeTG {info.tag}")
-        self._upd_banner.pack(fill="x", pady=(0, 8), before=self._scroll)
+        self._upd_banner_lbl.configure(text=f"Доступно обновление FreeTG {info.tag}")
+        if not self._upd_banner.winfo_ismapped():
+            self._upd_banner.pack(fill="x", pady=(0, 10), before=self._scroll)
+        if hasattr(self, "check_upd_btn") and self.check_upd_btn.winfo_exists():
+            p = self._p
+            self.check_upd_btn.configure(
+                text=f"Обновить {info.tag}",
+                command=self._open_update_banner,
+                bg=p["primary_bg"],
+                fg=p["primary_fg"],
+                activebackground=p["primary_hover"],
+                activeforeground=p["primary_fg"],
+                highlightbackground=p["primary_border"],
+                font=("Segoe UI", 9, "bold"),
+            )
 
     def _open_update_banner(self) -> None:
         if self._available_update is None:
@@ -1508,7 +2200,7 @@ class SettingsDialog:
         if self._on_open_update is not None:
             self._on_open_update(self._available_update)
         else:
-            UpdateDialog(self.win, self._available_update)
+            UpdateDialog(self.win, self._available_update, theme_pref=self._theme_pref)
 
     def _handle_check_updates(self) -> None:
         if self._checking_updates:
@@ -1529,10 +2221,10 @@ class SettingsDialog:
             return
         self.check_upd_btn.configure(state="normal", text="Проверить обновления")
         if err:
-            messagebox.showwarning(APP_NAME, f"Не удалось проверить обновления:\n{err}", parent=self.win)
+            HumanizedErrorDialog(self.win, f"Не удалось проверить обновления: {err}", theme_pref=self._theme_pref)
             return
         if info is None:
-            messagebox.showinfo(APP_NAME, f"Установлена актуальная версия (v{__version__}).", parent=self.win)
+            messagebox.showinfo(APP_NAME, f"Установлена актуальная версия FreeTG (v{__version__}).", parent=self.win)
             return
         self._show_update_banner(info)
         if self._on_update_found is not None:
@@ -1540,7 +2232,7 @@ class SettingsDialog:
         if self._on_open_update is not None:
             self._on_open_update(info)
         else:
-            UpdateDialog(self.win, info)
+            UpdateDialog(self.win, info, theme_pref=self._theme_pref)
 
     def _open_logs(self) -> None:
         if LOG_FILE.exists():
@@ -1548,7 +2240,7 @@ class SettingsDialog:
                 os.startfile(str(LOG_FILE))
                 return
             except Exception as exc:
-                messagebox.showerror(APP_NAME, f"Не удалось открыть лог:\n{exc}", parent=self.win)
+                HumanizedErrorDialog(self.win, exc, theme_pref=self._theme_pref)
         else:
             messagebox.showinfo(APP_NAME, "Файл логов ещё не создан.", parent=self.win)
 
@@ -1560,25 +2252,28 @@ class SettingsDialog:
         except ValueError:
             c["port"] = int(self._cfg.get("port", 1080))
         c["secret"] = self.secret_var.get().strip() or DEFAULT_CONFIG["secret"]
-        c["worker_domain"] = sanitize_worker_domain(self.domain_var.get())
+        c["worker_domain"] = sanitize_worker_domain(self._get_worker_domain_raw())
+        c["theme"] = self._theme_pref
         return c
 
     def _run_connectivity_test(self) -> None:
         if self._testing:
             return
-        raw_domain = self.domain_var.get().strip()
+        raw_domain = self._get_worker_domain_raw()
         domain = sanitize_worker_domain(raw_domain)
         if raw_domain and not domain:
             messagebox.showwarning(
                 APP_NAME,
-                "Укажите корректный домен Cloudflare Worker (или оставьте пустым для авто-пула).",
+                "Укажите корректный домен Cloudflare Worker (или оставьте поле пустым для публичного пула).",
                 parent=self.win,
             )
             return
         self._testing = True
-        self.test_btn.configure(state="disabled", text="Проверка...")
-        self._test_result_lbl.configure(fg=_MUTED, text="Проверка >22 КБ через Cloudflare...")
-        self._test_result_lbl.pack(fill="x", pady=(0, 8))
+        self.test_btn.configure(state="disabled", text="...")
+        self._test_message = "Проверка >22 КБ через Cloudflare..."
+        self._test_color_key = "muted"
+        self._test_result_lbl.configure(fg=self._p["muted"], text=self._test_message)
+        self._test_result_lbl.pack(fill="x", pady=(0, 6))
 
         bmode = self._combo_value(self._bypass_combo)
         dprof = self._combo_value(self._profile_combo)
@@ -1604,7 +2299,7 @@ class SettingsDialog:
                     )
                 )
             except Exception as exc:
-                msg, eff_frag = f"✗ Ошибка: {exc}", frag
+                msg, eff_frag = f"✗ Ошибка: {humanize_error(exc).title}", frag
             finally:
                 loop.close()
             if self.win.winfo_exists():
@@ -1616,19 +2311,20 @@ class SettingsDialog:
         self._testing = False
         if not self.win.winfo_exists():
             return
-        self.test_btn.configure(state="normal", text="Тест соединения")
+        self.test_btn.configure(state="normal", text="Тест")
         if effective_frag and not self.frag_var.get():
             self.frag_var.set(True)
-        color = _ACCENT_HOVER if message.startswith("✓") else ("#FBBF24" if message.startswith("~") else "#F87171")
-        self._test_result_lbl.configure(fg=color, text=message)
-        self._test_result_lbl.pack(fill="x", pady=(0, 8))
+        self._test_message = message
+        self._test_color_key = "status_ok" if message.startswith("✓") else ("status_warn" if message.startswith("~") else "status_err")
+        self._test_result_lbl.configure(fg=self._p[self._test_color_key], text=message)
+        self._test_result_lbl.pack(fill="x", pady=(0, 6))
 
     def _on_save(self) -> None:
         host = self.host_var.get().strip()
         try:
             socket.inet_aton(host)
         except OSError:
-            messagebox.showerror(APP_NAME, "Некорректный IPv4-адрес для локального прокси.", parent=self.win)
+            HumanizedErrorDialog(self.win, "Некорректный IPv4-адрес локального прокси (например, 127.0.0.1).", theme_pref=self._theme_pref)
             return
 
         try:
@@ -1636,16 +2332,16 @@ class SettingsDialog:
             if not (1 <= port <= 65535):
                 raise ValueError
         except ValueError:
-            messagebox.showerror(APP_NAME, "Порт должен быть от 1 до 65535.", parent=self.win)
+            HumanizedErrorDialog(self.win, "Порт должен быть числом от 1 до 65535.", theme_pref=self._theme_pref)
             return
 
         try:
             secret = normalize_secret(self.secret_var.get()).hex()
         except ValueError as exc:
-            messagebox.showerror(APP_NAME, str(exc), parent=self.win)
+            HumanizedErrorDialog(self.win, exc, theme_pref=self._theme_pref)
             return
 
-        raw_domain = self.domain_var.get().strip()
+        raw_domain = self._get_worker_domain_raw()
         worker_domain = sanitize_worker_domain(raw_domain)
         if raw_domain and not worker_domain:
             messagebox.showwarning(
@@ -1692,12 +2388,13 @@ class SettingsDialog:
             "autostart": bool(self.autostart_var.get()),
             "check_updates": bool(self.check_updates_var.get()),
             "skipped_update_tag": str(self._cfg.get("skipped_update_tag", "")),
+            "theme": self._theme_pref,
         }
 
         if bool(new_cfg["autostart"]) != bool(self._cfg.get("autostart", False)) or new_cfg["autostart"]:
             ok, err = set_autostart_enabled(bool(new_cfg["autostart"]))
             if not ok:
-                messagebox.showwarning(APP_NAME, f"Не удалось обновить автозапуск в реестре:\n{err}", parent=self.win)
+                HumanizedErrorDialog(self.win, f"Не удалось обновить автозапуск: {err}", theme_pref=self._theme_pref)
 
         restart_needed = any(new_cfg.get(k) != self._cfg.get(k) for k in _PROXY_RESTART_KEYS)
         save_config(new_cfg)
@@ -1715,11 +2412,13 @@ class FreeTGTrayApplication:
         self.controller = ProxyController()
         self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._exiting = False
+        self._notified_update_tag: str = ""
 
+        p = get_theme_palette(str(cfg.get("theme", "auto")))
         self.root = tk.Tk()
         self.root.withdraw()
-        self.root.configure(bg=_BG)
-        _style_ttk(self.root)
+        self.root.configure(bg=p["bg"])
+        _style_ttk(self.root, p)
 
         self._settings_dlg: Optional[SettingsDialog] = None
         self._first_run_dlg: Optional[FirstRunDialog] = None
@@ -1732,7 +2431,20 @@ class FreeTGTrayApplication:
             self._tooltip_text(),
             on_activate=lambda: self._post(self._open_settings),
             menu_builder=self._build_tray_menu,
+            on_system_shutdown=self._handle_os_shutdown,
         )
+
+    def _handle_os_shutdown(self) -> None:
+        """Synchronous fast cleanup on Windows WM_QUERYENDSESSION / WM_ENDSESSION."""
+        log.info("OS shutdown detected (WM_QUERYENDSESSION); unloading winws2/WinDivert")
+        try:
+            desync_manager.stop()
+        except Exception:
+            pass
+        try:
+            self.controller.stop(timeout=1.0, stop_desync=True)
+        except Exception:
+            pass
 
     def _post(self, fn: Callable[[], None]) -> None:
         self._ui_queue.put(fn)
@@ -1772,13 +2484,14 @@ class FreeTGTrayApplication:
         ]
         if self._available_update is not None:
             upd = self._available_update
-            items.append((f"★ Обновление доступно ({upd.tag})...", lambda u=upd: self._post(lambda: self._open_update_dialog(u)), False))
+            items.append((f"Обновление {upd.tag}...", lambda u=upd: self._post(lambda: self._open_update_dialog(u)), False))
         items.extend([
             (None, None, False),
             ("Остановить сервер" if running else "Запустить сервер", lambda: self._post(self._on_toggle_server_clicked), False),
             ("Перезапустить прокси", lambda: self._post(self._on_restart_clicked), False),
             ("Настройки...", lambda: self._post(self._open_settings), False),
             ("Инструкция подключения", lambda: self._post(lambda: self._open_first_run(force=True)), False),
+            ("Справочник ошибок", lambda: self._post(self._open_error_guide), False),
             ("Проверить обновления", lambda: self._post(lambda: self._start_update_check(manual=True)), False),
             ("Открыть логи", lambda: self._post(self._on_open_logs), False),
             (None, None, False),
@@ -1799,9 +2512,17 @@ class FreeTGTrayApplication:
                 os.startfile(str(LOG_FILE))
                 return
             except Exception as exc:
-                show_native_info(f"Не удалось открыть лог:\n{exc}", f"{APP_NAME} — Ошибка", error=True)
+                show_native_info(humanize_error(exc).format_plain(include_technical=True), f"{APP_NAME} — Ошибка", error=True)
         else:
             show_native_info("Файл логов ещё не создан.", APP_NAME)
+
+    def _open_error_guide(self) -> None:
+        parent = (
+            self._settings_dlg.win
+            if (self._settings_dlg is not None and self._settings_dlg.win.winfo_exists())
+            else self.root
+        )
+        ErrorGuideDialog(parent, self.cfg)
 
     def _on_toggle_server_clicked(self) -> None:
         if self.controller.is_running():
@@ -1817,7 +2538,7 @@ class FreeTGTrayApplication:
     def _start_server_background(self) -> None:
         ok, err = self.controller.start(
             self.cfg,
-            on_error=lambda msg: self._post(lambda: show_native_info(msg, f"{APP_NAME} — Ошибка", error=True)),
+            on_error=lambda msg: self._post(lambda: show_native_info(humanize_error(msg).format_plain(include_technical=True), f"{APP_NAME} — Ошибка", error=True)),
         )
         self._post(lambda: self._on_restart_finished(ok, err or ""))
 
@@ -1827,7 +2548,7 @@ class FreeTGTrayApplication:
     def _restart_background(self) -> None:
         ok, err = self.controller.restart(
             self.cfg,
-            on_error=lambda msg: self._post(lambda: show_native_info(msg, f"{APP_NAME} — Ошибка", error=True)),
+            on_error=lambda msg: self._post(lambda: show_native_info(humanize_error(msg).format_plain(include_technical=True), f"{APP_NAME} — Ошибка", error=True)),
         )
         self._post(lambda: self._on_restart_finished(ok, err or ""))
 
@@ -1855,6 +2576,13 @@ class FreeTGTrayApplication:
         self._update_tooltip()
         self.tray.show_notification(APP_NAME, msg)
 
+    def _on_theme_changed(self, theme_pref: str) -> None:
+        self.cfg["theme"] = theme_pref
+        save_config(self.cfg)
+        p = get_theme_palette(theme_pref)
+        self.root.configure(bg=p["bg"])
+        _style_ttk(self.root, p)
+
     def _open_settings(self) -> None:
         if self._settings_dlg is not None and self._settings_dlg.win.winfo_exists():
             self._settings_dlg.win.deiconify()
@@ -1870,6 +2598,7 @@ class FreeTGTrayApplication:
             on_toggle_server=self._on_toggle_server_clicked,
             on_full_exit=self._on_exit,
             on_open_guide=lambda: self._open_first_run(force=True),
+            on_theme_changed=self._on_theme_changed,
             available_update=self._available_update,
             on_open_update=self._open_update_dialog,
             on_update_found=self._set_available_update,
@@ -1895,8 +2624,21 @@ class FreeTGTrayApplication:
             if (self._settings_dlg is not None and self._settings_dlg.win.winfo_exists())
             else self.root
         )
-        self._update_dlg = UpdateDialog(parent, info, on_skip=self._skip_update_version)
+        self._update_dlg = UpdateDialog(
+            parent,
+            info,
+            theme_pref=str(self.cfg.get("theme", "auto")),
+            on_skip=self._skip_update_version,
+            on_before_restart=self._on_exit,
+        )
         self._update_dlg.win.lift()
+
+    def _schedule_periodic_update_check(self) -> None:
+        if self._exiting:
+            return
+        if self.cfg.get("check_updates", True):
+            self._start_update_check(manual=False)
+        self.root.after(AUTO_UPDATE_INTERVAL_MS, self._schedule_periodic_update_check)
 
     def _start_update_check(self, *, manual: bool = False) -> None:
         def _worker() -> None:
@@ -1910,7 +2652,11 @@ class FreeTGTrayApplication:
     ) -> None:
         if err:
             if manual:
-                show_native_info(f"Не удалось проверить обновления:\n{err}", APP_NAME, error=True)
+                show_native_info(
+                    humanize_error(f"Не удалось проверить обновления: {err}").format_plain(include_technical=True),
+                    APP_NAME,
+                    error=True,
+                )
             return
         if info is None:
             if manual:
@@ -1923,10 +2669,11 @@ class FreeTGTrayApplication:
             self._settings_dlg._show_update_banner(info)
         if manual:
             self._open_update_dialog(info)
-        else:
+        elif self._notified_update_tag != info.tag:
+            self._notified_update_tag = info.tag
             self.tray.show_notification(
                 APP_NAME,
-                f"Доступно обновление FreeTG {info.tag} (установлена v{__version__}). Откройте «Обновление» в меню трея.",
+                f"Доступно обновление FreeTG {info.tag} (установлена v{__version__}). Откройте «Обновление» в трее.",
             )
 
     def _on_settings_applied(self, new_cfg: Dict[str, Any], restart_needed: bool) -> None:
@@ -1983,7 +2730,7 @@ class FreeTGTrayApplication:
         self.tray.start()
         ok, err = self.controller.start(
             self.cfg,
-            on_error=lambda msg: self._post(lambda: show_native_info(msg, f"{APP_NAME} — Ошибка", error=True)),
+            on_error=lambda msg: self._post(lambda: show_native_info(humanize_error(msg).format_plain(include_technical=True), f"{APP_NAME} — Ошибка", error=True)),
         )
         self._update_tooltip()
 
@@ -2006,7 +2753,7 @@ class FreeTGTrayApplication:
             self.root.after(200, self._open_settings)
 
         if self.cfg.get("check_updates", True):
-            self.root.after(4000, lambda: self._start_update_check(manual=False))
+            self.root.after(AUTO_UPDATE_INITIAL_DELAY_MS, self._schedule_periodic_update_check)
 
         self.root.after(100, self._pump_ui_queue)
         self.root.mainloop()
