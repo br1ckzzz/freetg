@@ -51,11 +51,13 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 .\dist\FreeTG.exe).Hash.ToLowerInvariant()
           "$hash  FreeTG.exe`n" | Set-Content -Encoding ascii -NoNewline .\dist\SHA256SUMS.txt
           Get-Content .\dist\SHA256SUMS.txt
+          $pyVer = (python -c "import freetg; print(freetg.__version__)").Trim()
+          python scripts/release_notes.py $pyVer .\dist\RELEASE_NOTES.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: dist/RELEASE_NOTES.md
           files: |
             dist/FreeTG.exe
             dist/SHA256SUMS.txt
