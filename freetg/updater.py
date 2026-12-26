@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -238,66 +239,145 @@ def download_and_verify_update(
     return target_path, None
 
 
+def cleanup_stale_update_artifacts(exe_path: Optional[Path] = None) -> None:
+    """Remove leftover .old / .new / temporary updater scripts after a successful update."""
+    dirs_to_scan = []
+    if exe_path is not None:
+        dirs_to_scan.append(exe_path.resolve().parent)
+    elif getattr(sys, "frozen", False) and sys.executable:
+        dirs_to_scan.append(Path(sys.executable).resolve().parent)
+
+    for folder in dirs_to_scan:
+        if not folder.is_dir():
+            continue
+        for pattern in ("*.exe.old", "FreeTG-*.exe.new"):
+            for item in folder.glob(pattern):
+                try:
+                    item.unlink()
+                except OSError:
+                    pass
+
+    tmp_dir = Path(tempfile.gettempdir())
+    for pattern in ("freetg_update_*.cmd", "freetg_update_*.ps1"):
+        for item in tmp_dir.glob(pattern):
+            try:
+                # Only remove stale updater scripts older than 60s so an active one isn't touched
+                if (os.path.getmtime(item) + 60.0) < time.time():
+                    item.unlink()
+            except OSError:
+                pass
+
+
+def _ps_single_quote(val: str) -> str:
+    return "'" + val.replace("'", "''") + "'"
+
+
 def schedule_windows_self_replace(
     new_exe: Path,
     current_exe: Path,
     *,
     parent_pid: Optional[int] = None,
+    relaunch: bool = True,
 ) -> Tuple[bool, Optional[str]]:
-    """Spawn a detached Windows helper that swaps FreeTG.exe after current PID exits."""
+    """Spawn an invisible PowerShell helper that swaps FreeTG.exe after exit and removes old files."""
     if sys.platform != "win32":
         return False, "Автозамена бинарного файла поддерживается только на Windows."
     if not new_exe.is_file():
         return False, "Новый файл обновления не найден."
 
-    pid = int(parent_pid or os.getpid())
+    cur_pid = int(parent_pid or os.getpid())
+    # In PyInstaller --onefile, os.getppid() is the bootloader process holding FreeTG.exe open
+    wait_pids = [cur_pid]
+    if parent_pid is None and getattr(sys, "frozen", False):
+        ppid = os.getppid()
+        if ppid and ppid != cur_pid:
+            wait_pids.append(int(ppid))
+
     bak_exe = current_exe.with_suffix(".exe.old")
-    bat_path = Path(tempfile.gettempdir()) / f"freetg_update_{pid}.cmd"
-    # Use chcp 65001 + UTF-8 so Cyrillic and arbitrary Unicode folder names work cleanly in cmd.exe
+    ps1_path = Path(tempfile.gettempdir()) / f"freetg_update_{cur_pid}.ps1"
+    pids_literal = ", ".join(str(p) for p in wait_pids)
+    relaunch_block = (
+        '  Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)\r\n'
+        if relaunch
+        else ""
+    )
+
     script = (
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        "setlocal\r\n"
-        f'set "PID={pid}"\r\n'
-        f'set "SRC={new_exe}"\r\n'
-        f'set "DST={current_exe}"\r\n'
-        f'set "BAK={bak_exe}"\r\n'
-        "set /a WAITS=0\r\n"
-        ":waitloop\r\n"
-        'tasklist /FI "PID eq %PID%" 2>nul | find "%PID%" >nul\r\n'
-        "if not errorlevel 1 (\r\n"
-        "  set /a WAITS+=1\r\n"
-        "  if %WAITS% LSS 40 (\r\n"
-        "    ping -n 2 127.0.0.1 >nul\r\n"
-        "    goto waitloop\r\n"
-        "  )\r\n"
-        ")\r\n"
-        "set /a TRIES=0\r\n"
-        ":swaploop\r\n"
-        'if exist "%BAK%" del /f /q "%BAK%" >nul 2>&1\r\n'
-        'if exist "%DST%" move /y "%DST%" "%BAK%" >nul 2>&1\r\n'
-        'move /y "%SRC%" "%DST%" >nul 2>&1\r\n'
-        'if not exist "%DST%" (\r\n'
-        "  set /a TRIES+=1\r\n"
-        "  if %TRIES% LSS 6 (\r\n"
-        "    ping -n 2 127.0.0.1 >nul\r\n"
-        "    goto swaploop\r\n"
-        "  )\r\n"
-        ")\r\n"
-        'if exist "%DST%" (\r\n'
-        '  start "" "%DST%"\r\n'
-        '  if exist "%BAK%" del /f /q "%BAK%" >nul 2>&1\r\n'
-        ") else (\r\n"
-        '  if exist "%BAK%" move /y "%BAK%" "%DST%" >nul 2>&1\r\n'
-        ")\r\n"
-        'del /f /q "%~f0" >nul 2>&1\r\n'
+        "$ErrorActionPreference = 'SilentlyContinue'\r\n"
+        f"$pids = @({pids_literal})\r\n"
+        f"$src = {_ps_single_quote(str(new_exe.resolve()))}\r\n"
+        f"$dst = {_ps_single_quote(str(current_exe.resolve()))}\r\n"
+        f"$bak = {_ps_single_quote(str(bak_exe.resolve()))}\r\n"
+        "\r\n"
+        "for ($w = 0; $w -lt 60; $w++) {\r\n"
+        "  $alive = $false\r\n"
+        "  foreach ($id in $pids) {\r\n"
+        "    if (Get-Process -Id $id -ErrorAction SilentlyContinue) { $alive = $true; break }\r\n"
+        "  }\r\n"
+        "  if (-not $alive) { break }\r\n"
+        "  Start-Sleep -Milliseconds 300\r\n"
+        "}\r\n"
+        "Start-Sleep -Milliseconds 250\r\n"
+        "\r\n"
+        "$swapped = $false\r\n"
+        "for ($t = 0; $t -lt 20; $t++) {\r\n"
+        "  if (Test-Path -LiteralPath $bak) {\r\n"
+        "    Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue\r\n"
+        "  }\r\n"
+        "  if (Test-Path -LiteralPath $dst) {\r\n"
+        "    try {\r\n"
+        "      Move-Item -LiteralPath $dst -Destination $bak -Force -ErrorAction Stop\r\n"
+        "    } catch {\r\n"
+        "      Start-Sleep -Milliseconds 400\r\n"
+        "      continue\r\n"
+        "    }\r\n"
+        "  }\r\n"
+        "  try {\r\n"
+        "    Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\r\n"
+        "    $swapped = $true\r\n"
+        "    break\r\n"
+        "  } catch {\r\n"
+        "    if ((Test-Path -LiteralPath $bak) -and (-not (Test-Path -LiteralPath $dst))) {\r\n"
+        "      Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue\r\n"
+        "    }\r\n"
+        "    Start-Sleep -Milliseconds 400\r\n"
+        "  }\r\n"
+        "}\r\n"
+        "\r\n"
+        "if ($swapped -and (Test-Path -LiteralPath $dst)) {\r\n"
+        "  for ($d = 0; $d -lt 10; $d++) {\r\n"
+        "    if (-not (Test-Path -LiteralPath $bak)) { break }\r\n"
+        "    Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue\r\n"
+        "    Start-Sleep -Milliseconds 250\r\n"
+        "  }\r\n"
+        f"{relaunch_block}"
+        "} elseif ((Test-Path -LiteralPath $bak) -and (-not (Test-Path -LiteralPath $dst))) {\r\n"
+        "  Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue\r\n"
+        "}\r\n"
+        "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n"
     )
     try:
-        bat_path.write_text(script, encoding="utf-8")
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        # Write UTF-8 with BOM so Windows PowerShell 5.1 reads Cyrillic/Unicode paths cleanly
+        with ps1_path.open("w", encoding="utf-8-sig", newline="") as fh:
+            fh.write(script)
+        # IMPORTANT: Do NOT combine CREATE_NO_WINDOW with DETACHED_PROCESS (Windows ignores
+        # CREATE_NO_WINDOW and spawns a visible Windows Terminal console when both are set).
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
         subprocess.Popen(
-            ["cmd.exe", "/c", str(bat_path)],
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle", "Hidden",
+                "-ExecutionPolicy", "Bypass",
+                "-File", str(ps1_path),
+            ],
             creationflags=flags,
+            startupinfo=si,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             close_fds=True,

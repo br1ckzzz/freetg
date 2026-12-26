@@ -2,11 +2,11 @@
 
 <img src="./assets/logo.png" width="96" alt="FreeTG Logo" />
 
-# FreeTG `v0.7.0`
+# FreeTG `v0.7.1`
 
 **Минималистичный локальный MTProto / WebSocket прокси для Telegram Desktop**
 
-[![Release](https://img.shields.io/badge/release-v0.7.0-1F75CB?style=flat-square)](https://github.com/br1ckzzz/freetg/releases)
+[![Release](https://img.shields.io/badge/release-v0.7.1-1F75CB?style=flat-square)](https://github.com/br1ckzzz/freetg/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1F9D55?style=flat-square)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)](https://www.python.org/)
 [![Platform: Windows / CLI Linux & macOS](https://img.shields.io/badge/Windows_GUI-Linux_%2F_macOS_CLI-5C6270?style=flat-square)](#быстрый-старт)
@@ -73,7 +73,7 @@
 3. **Проверка целостности сайдкаров:** перед запуском встроенного `zapret2`/`zapret1` проверяются закреплённые SHA-256 хэши всех 10 файлов `assets/winws/`.
 4. **Сетевые обращения программы:**
    - Локальный порт (`127.0.0.1:1080`) принимает подключения только с вашего компьютера.
-   - При старте выполняется один анонимный `GET`-запрос (`User-Agent: FreeTG/0.7.0`) к публичному списку доменов [`cfproxy-domains.txt`](https://raw.githubusercontent.com/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt).
+   - При старте выполняется один анонимный `GET`-запрос (`User-Agent: FreeTG/0.7.1`) к публичному списку доменов [`cfproxy-domains.txt`](https://raw.githubusercontent.com/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt).
    - Опционально (отключается в разделе «Дополнительно») выполняется анонимный `GET`-запрос к [`releases/latest`](https://api.github.com/repos/br1ckzzz/freetg/releases/latest) для проверки обновлений.
 5. **Локальные файлы:** `config.json`, `proxy.log` и опциональная запись автозапуска в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` хранятся только на вашем ПК.
 

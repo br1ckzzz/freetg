@@ -2,6 +2,14 @@
 
 Все заметные изменения проекта **FreeTG** документируются в этом файле.
 
+## [0.7.1] — 2026-12-26
+
+### Исправлено
+- **Надёжное и полностью невидимое автообновление на Windows (`freetg/updater.py`, `freetg/tray_app.py`):**
+  - Заменена схема `cmd.exe` + `tasklist | find` (которая в Windows 11 открывала чёрное окно Windows Terminal и зависала на пайпе из-за конфликта флагов `CREATE_NO_WINDOW | DETACHED_PROCESS`) на полностью скрытый PowerShell-скрипт (`UTF-8 BOM`, `SW_HIDE`, `stdin/stdout/stderr=DEVNULL`).
+  - Автоапдейтер теперь корректно дожидается выхода обоих процессов PyInstaller `--onefile` (и дочернего Python, и родительского bootloader), выполняет до 20 попыток замены `FreeTG.exe`, сразу удаляет `FreeTG.exe.old` и перезапускает новую версию.
+  - Добавлена автоочистка `cleanup_stale_update_artifacts()` при старте `FreeTG.exe` — гарантированно удаляет оставшиеся `*.exe.old`, `FreeTG-*.exe.new` и старые временные скрипты обновления из `%TEMP%`.
+
 ## [0.7.0] — 2026-12-26
 
 ### Добавлено

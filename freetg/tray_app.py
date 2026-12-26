@@ -69,6 +69,7 @@ from .updater import (
     AUTO_UPDATE_INTERVAL_MS,
     UpdateInfo,
     check_for_update_sync,
+    cleanup_stale_update_artifacts,
     download_and_verify_update,
     schedule_windows_self_replace,
 )
@@ -3406,6 +3407,7 @@ def run_tray_main(*, autostart_boot: bool = False) -> int:
         return 0
 
     try:
+        cleanup_stale_update_artifacts()
         cfg = load_config()
         setup_logging(
             bool(cfg.get("verbose", False)),

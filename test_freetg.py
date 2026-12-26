@@ -111,7 +111,7 @@ class CryptoUnitTests(unittest.TestCase):
                 self.assertEqual(parsed.proto_tag, tag)
 
     def test_public_pool_defaults_and_domain_parsing(self):
-        self.assertEqual(__version__, "0.7.0")
+        self.assertEqual(__version__, "0.7.1")
         self.assertEqual(DEFAULT_WORKER_DOMAIN, "")
         self.assertEqual(parse_worker_domains(""), [])
         self.assertEqual(
@@ -533,6 +533,54 @@ class CryptoUnitTests(unittest.TestCase):
                 cfg_file.write_text("{broken json", encoding="utf-8")
                 restored = app_config.load_config()
                 self.assertEqual(restored["secret"], "11223344556677889900aabbccddeeff")
+
+    def test_windows_self_replace_cyrillic_path_and_cleanup(self):
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+        from freetg.updater import cleanup_stale_update_artifacts, schedule_windows_self_replace
+
+        if sys.platform != "win32":
+            return
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cyril_dir = Path(tmp) / "Тест Обновления"
+            cyril_dir.mkdir(parents=True, exist_ok=True)
+            old_exe = cyril_dir / "FreeTG.exe"
+            new_exe = cyril_dir / "FreeTG-0.7.1.exe.new"
+            old_exe.write_bytes(b"OLD_BINARY_V060")
+            new_exe.write_bytes(b"NEW_BINARY_V071")
+
+            # Spawn a short-lived dummy process so the updater genuinely waits for PID exit
+            dummy = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(0.4)"],
+                creationflags=0x08000000,
+            )
+            ok, err = schedule_windows_self_replace(
+                new_exe, old_exe, parent_pid=dummy.pid, relaunch=False
+            )
+            self.assertTrue(ok, err)
+            dummy.wait(timeout=5.0)
+
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline:
+                if old_exe.exists() and old_exe.read_bytes() == b"NEW_BINARY_V071" and not new_exe.exists() and not old_exe.with_suffix(".exe.old").exists():
+                    break
+                time.sleep(0.2)
+
+            self.assertEqual(old_exe.read_bytes(), b"NEW_BINARY_V071")
+            self.assertFalse(new_exe.exists(), "New staging file was not moved")
+            self.assertFalse(old_exe.with_suffix(".exe.old").exists(), "Old backup .exe.old was not deleted")
+
+            # Verify startup artifact cleaner removes leftover .old / .new files
+            leftover_old = cyril_dir / "FreeTG.exe.old"
+            leftover_new = cyril_dir / "FreeTG-0.7.0.exe.new"
+            leftover_old.write_bytes(b"x")
+            leftover_new.write_bytes(b"y")
+            cleanup_stale_update_artifacts(old_exe)
+            self.assertFalse(leftover_old.exists())
+            self.assertFalse(leftover_new.exists())
 
     def test_updater_version_comparison_and_payload(self):
         self.assertGreater(parse_version("v0.3.0"), parse_version("0.3.0-z2lite"))
