@@ -6,8 +6,9 @@ import ctypes
 import ctypes.wintypes as wintypes
 import sys
 import threading
+import time
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 MenuItem = Tuple[Optional[str], Optional[Callable[[], None]], bool]
 
@@ -15,6 +16,7 @@ if sys.platform == "win32":
     _user32 = ctypes.windll.user32
     _shell32 = ctypes.windll.shell32
     _kernel32 = ctypes.windll.kernel32
+    _gdi32 = ctypes.windll.gdi32
     try:
         _dwmapi = ctypes.windll.dwmapi
     except Exception:
@@ -29,6 +31,9 @@ if sys.platform == "win32":
     _WM_QUERYENDSESSION = 0x0011
     _WM_ENDSESSION = 0x0016
     _WM_COMMAND = 0x0111
+    _WM_POWERBROADCAST = 0x0218
+    _PBT_APMRESUMESUSPEND = 0x0007
+    _PBT_APMRESUMEAUTOMATIC = 0x0012
     _WM_LBUTTONUP = 0x0202
     _WM_LBUTTONDBLCLK = 0x0203
     _WM_RBUTTONUP = 0x0205
@@ -36,6 +41,33 @@ if sys.platform == "win32":
     _WM_APP = 0x8000
     _WM_TRAY = _WM_APP + 17
     _WM_TRAY_CMD = _WM_APP + 18
+
+    _STATUS_COLORS_BGR: Dict[str, int] = {
+        "ok": 0x008ECF3E,      # #3ECF8E (green)
+        "warn": 0x0008B3EA,    # #EAB308 (amber)
+        "err": 0x006C6CE0,     # #E06C6C (red)
+        "update": 0x00F6823B,  # #3B82F6 (blue)
+    }
+
+    class _ICONINFO(ctypes.Structure):
+        _fields_ = [
+            ("fIcon", wintypes.BOOL),
+            ("xHotspot", wintypes.DWORD),
+            ("yHotspot", wintypes.DWORD),
+            ("hbmMask", wintypes.HBITMAP),
+            ("hbmColor", wintypes.HBITMAP),
+        ]
+
+    class _BITMAP(ctypes.Structure):
+        _fields_ = [
+            ("bmType", ctypes.c_long),
+            ("bmWidth", ctypes.c_long),
+            ("bmHeight", ctypes.c_long),
+            ("bmWidthBytes", ctypes.c_long),
+            ("bmPlanes", wintypes.WORD),
+            ("bmBitsPixel", wintypes.WORD),
+            ("bmBits", ctypes.c_void_p),
+        ]
 
     _IMAGE_ICON = 1
     _LR_LOADFROMFILE = 0x00000010
@@ -129,6 +161,27 @@ if sys.platform == "win32":
     _user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
     _user32.LoadIconW.restype = wintypes.HICON
     _user32.DestroyIcon.argtypes = [wintypes.HICON]
+    _user32.GetIconInfo.argtypes = [wintypes.HICON, ctypes.POINTER(_ICONINFO)]
+    _user32.GetIconInfo.restype = wintypes.BOOL
+    _user32.CreateIconIndirect.argtypes = [ctypes.POINTER(_ICONINFO)]
+    _user32.CreateIconIndirect.restype = wintypes.HICON
+    _user32.GetDC.argtypes = [wintypes.HWND]
+    _user32.GetDC.restype = wintypes.HDC
+    _user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    _gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    _gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    _gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    _gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    _gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    _gdi32.GetObjectW.argtypes = [wintypes.HGDIOBJ, ctypes.c_int, ctypes.c_void_p]
+    _gdi32.GetObjectW.restype = ctypes.c_int
+    _gdi32.CreateSolidBrush.argtypes = [wintypes.COLORREF]
+    _gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
+    _gdi32.CreatePen.argtypes = [ctypes.c_int, ctypes.c_int, wintypes.COLORREF]
+    _gdi32.CreatePen.restype = wintypes.HPEN
+    _gdi32.Ellipse.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    _gdi32.Ellipse.restype = wintypes.BOOL
     _user32.CreatePopupMenu.restype = wintypes.HMENU
     _user32.DestroyMenu.argtypes = [wintypes.HMENU]
     _user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT, wintypes.LPCWSTR]
@@ -202,6 +255,78 @@ def _load_hicon(icon_path: Optional[Path]) -> Tuple[int, bool]:
     return int(h_def or 0), False
 
 
+def _create_badged_hicon(base_hicon: int, status: str) -> Optional[int]:
+    """Return a new HICON with a crisp status dot at bottom-right, or None on failure."""
+    if sys.platform != "win32" or not base_hicon:
+        return None
+    color_bgr = _STATUS_COLORS_BGR.get(status)
+    if color_bgr is None:
+        return None
+    info = _ICONINFO()
+    if not _user32.GetIconInfo(wintypes.HICON(base_hicon), ctypes.byref(info)):
+        return None
+    screen_dc = _user32.GetDC(None)
+    color_dc = None
+    mask_dc = None
+    try:
+        if not info.hbmColor or not info.hbmMask:
+            return None
+        bm = _BITMAP()
+        if not _gdi32.GetObjectW(info.hbmColor, ctypes.sizeof(_BITMAP), ctypes.byref(bm)):
+            return None
+        w, h = int(bm.bmWidth), int(bm.bmHeight)
+        if w < 12 or h < 12:
+            return None
+
+        r = max(3, int(round(min(w, h) * 0.24)))
+        x2, y2 = w - 1, h - 1
+        x1, y1 = max(0, x2 - 2 * r), max(0, y2 - 2 * r)
+
+        # Draw dark halo + colored dot on color bitmap
+        color_dc = _gdi32.CreateCompatibleDC(screen_dc)
+        old_cbmp = _gdi32.SelectObject(color_dc, info.hbmColor)
+        pen_border = _gdi32.CreatePen(0, 1, 0x00171514)  # dark outline
+        brush_dot = _gdi32.CreateSolidBrush(color_bgr)
+        old_pen = _gdi32.SelectObject(color_dc, pen_border)
+        old_brush = _gdi32.SelectObject(color_dc, brush_dot)
+        _gdi32.Ellipse(color_dc, x1, y1, x2, y2)
+        _gdi32.SelectObject(color_dc, old_pen)
+        _gdi32.SelectObject(color_dc, old_brush)
+        _gdi32.SelectObject(color_dc, old_cbmp)
+        _gdi32.DeleteObject(pen_border)
+        _gdi32.DeleteObject(brush_dot)
+
+        # Mark badge area opaque (black=0) on mask bitmap
+        mask_dc = _gdi32.CreateCompatibleDC(screen_dc)
+        old_mbmp = _gdi32.SelectObject(mask_dc, info.hbmMask)
+        pen_black = _gdi32.CreatePen(0, 1, 0x00000000)
+        brush_black = _gdi32.CreateSolidBrush(0x00000000)
+        old_mp = _gdi32.SelectObject(mask_dc, pen_black)
+        old_mb = _gdi32.SelectObject(mask_dc, brush_black)
+        _gdi32.Ellipse(mask_dc, x1, y1, x2, y2)
+        _gdi32.SelectObject(mask_dc, old_mp)
+        _gdi32.SelectObject(mask_dc, old_mb)
+        _gdi32.SelectObject(mask_dc, old_mbmp)
+        _gdi32.DeleteObject(pen_black)
+        _gdi32.DeleteObject(brush_black)
+
+        new_hicon = _user32.CreateIconIndirect(ctypes.byref(info))
+        return int(new_hicon) if new_hicon else None
+    except Exception:
+        return None
+    finally:
+        if color_dc:
+            _gdi32.DeleteDC(color_dc)
+        if mask_dc:
+            _gdi32.DeleteDC(mask_dc)
+        if screen_dc:
+            _user32.ReleaseDC(None, screen_dc)
+        if info.hbmColor:
+            _gdi32.DeleteObject(info.hbmColor)
+        if info.hbmMask:
+            _gdi32.DeleteObject(info.hbmMask)
+
+
 class Win32TrayIcon:
     """System tray icon running its own hidden message window on a background thread."""
 
@@ -213,16 +338,23 @@ class Win32TrayIcon:
         on_activate: Optional[Callable[[], None]] = None,
         menu_builder: Optional[Callable[[], List[MenuItem]]] = None,
         on_system_shutdown: Optional[Callable[[], None]] = None,
+        on_system_resume: Optional[Callable[[], None]] = None,
     ) -> None:
         self._icon_path = icon_path
         self._tooltip = (tooltip or "FreeTG")[:127]
         self._on_activate = on_activate
         self._menu_builder = menu_builder
         self._on_system_shutdown = on_system_shutdown
+        self._on_system_resume = on_system_resume
         self._shutdown_handled = False
+        self._last_resume_ts: float = 0.0
         self._hwnd: int = 0
+        self._base_hicon: int = 0
         self._hicon: int = 0
-        self._owns_icon: bool = False
+        self._owns_base_icon: bool = False
+        self._status_icons: Dict[str, int] = {}
+        self._status: str = "idle"
+        self._pending_status: Optional[str] = None
         self._ready = threading.Event()
         self._stopped = threading.Event()
         self._pending_tip: Optional[str] = None
@@ -251,6 +383,16 @@ class Win32TrayIcon:
             self._pending_balloon = ((title or "FreeTG")[:63], (message or "")[:255])
         if sys.platform == "win32" and self._hwnd:
             _user32.PostMessageW(self._hwnd, _WM_TRAY_CMD, 2, 0)
+
+    def set_status(self, status: str) -> None:
+        """Update colored status indicator dot on the tray icon ('idle'|'ok'|'warn'|'err'|'update')."""
+        st = (status or "idle").strip().lower()
+        with self._lock:
+            if st == self._status and self._pending_status is None:
+                return
+            self._pending_status = st
+        if sys.platform == "win32" and self._hwnd:
+            _user32.PostMessageW(self._hwnd, _WM_TRAY_CMD, 3, 0)
 
     def stop(self) -> None:
         self._stopped.set()
@@ -288,6 +430,28 @@ class Win32TrayIcon:
         nid.szInfoTitle = title[:63]
         nid.szInfo = msg[:255]
         nid.dwInfoFlags = _NIIF_NONE
+        _shell32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid))
+
+    def _modify_icon(self, status: str) -> None:
+        self._status = status
+        if status == "idle" or status not in _STATUS_COLORS_BGR:
+            target = self._base_hicon
+        else:
+            cached = self._status_icons.get(status)
+            if not cached:
+                cached = _create_badged_hicon(self._base_hicon, status) or 0
+                if cached:
+                    self._status_icons[status] = cached
+            target = cached or self._base_hicon
+        self._hicon = target
+        if not self._hwnd or not target:
+            return
+        nid = _NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+        nid.hWnd = self._hwnd
+        nid.uID = 1
+        nid.uFlags = _NIF_ICON
+        nid.hIcon = target
         _shell32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid))
 
     def _remove_nid(self) -> None:
@@ -347,7 +511,8 @@ class Win32TrayIcon:
     def _run_loop(self) -> None:
         hinst = _kernel32.GetModuleHandleW(None)
         taskbar_msg = _user32.RegisterWindowMessageW("TaskbarCreated")
-        self._hicon, self._owns_icon = _load_hicon(self._icon_path)
+        self._base_hicon, self._owns_base_icon = _load_hicon(self._icon_path)
+        self._hicon = self._base_hicon
 
         def _fire_shutdown() -> None:
             if self._shutdown_handled:
@@ -356,6 +521,17 @@ class Win32TrayIcon:
             if self._on_system_shutdown is not None:
                 try:
                     self._on_system_shutdown()
+                except Exception:
+                    pass
+
+        def _fire_resume() -> None:
+            now = time.monotonic()
+            if (now - self._last_resume_ts) < 3.0:
+                return
+            self._last_resume_ts = now
+            if self._on_system_resume is not None:
+                try:
+                    self._on_system_resume()
                 except Exception:
                     pass
 
@@ -368,6 +544,10 @@ class Win32TrayIcon:
                     _fire_shutdown()
                     self._remove_nid()
                 return 0
+            if msg == _WM_POWERBROADCAST:
+                if wparam in (_PBT_APMRESUMEAUTOMATIC, _PBT_APMRESUMESUSPEND):
+                    _fire_resume()
+                return 1
             if msg == _WM_TRAY:
                 ev = lparam & 0xFFFF
                 if ev in (_WM_LBUTTONUP, _WM_LBUTTONDBLCLK):
@@ -389,6 +569,12 @@ class Win32TrayIcon:
                         self._pending_balloon = None
                     if bal is not None:
                         self._modify_balloon(bal[0], bal[1])
+                elif wparam == 3:
+                    with self._lock:
+                        st = self._pending_status
+                        self._pending_status = None
+                    if st is not None:
+                        self._modify_icon(st)
                 return 0
             if taskbar_msg and msg == taskbar_msg:
                 self._add_nid()
@@ -433,7 +619,15 @@ class Win32TrayIcon:
                 _user32.TranslateMessage(ctypes.byref(msg))
                 _user32.DispatchMessageW(ctypes.byref(msg))
             self._remove_nid()
-        if self._owns_icon and self._hicon:
-            _user32.DestroyIcon(self._hicon)
-            self._hicon = 0
+        for h in list(self._status_icons.values()):
+            if h:
+                try:
+                    _user32.DestroyIcon(h)
+                except Exception:
+                    pass
+        self._status_icons.clear()
+        if self._owns_base_icon and self._base_hicon:
+            _user32.DestroyIcon(self._base_hicon)
+            self._base_hicon = 0
+        self._hicon = 0
         self._hwnd = 0

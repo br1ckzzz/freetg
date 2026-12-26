@@ -20,7 +20,7 @@ import time
 import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 from . import __version__
 
@@ -99,6 +99,11 @@ _PUBLIC_DOMAINS_TTL = 6 * 3600.0
 _PUBLIC_DOMAINS_FETCHING = False
 
 
+def get_public_cf_domains() -> List[str]:
+    """Return the current list of public Cloudflare proxy domains (cached or fallback)."""
+    return list(_PUBLIC_DOMAINS_CACHE) if _PUBLIC_DOMAINS_CACHE else list(CF_FALLBACK_DOMAINS)
+
+
 def _decode_cfproxy_entry(entry: str) -> str:
     """Decode Flowseal's Caesar-shifted .com -> .co.uk entry or normalize a plain hostname."""
     s = (entry or "").strip().lower()
@@ -160,6 +165,11 @@ async def refresh_public_cf_domains() -> List[str]:
         log.debug("Public CF domain pool refresh skipped: %r", exc)
     finally:
         _PUBLIC_DOMAINS_FETCHING = False
+
+
+def get_public_cf_domains() -> List[str]:
+    """Return the current list of public Cloudflare proxy domains (cached or fallback)."""
+    return list(_PUBLIC_DOMAINS_CACHE) if _PUBLIC_DOMAINS_CACHE else list(CF_FALLBACK_DOMAINS)
     return list(_PUBLIC_DOMAINS_CACHE)
 
 _OP_CONT = 0x0
@@ -528,6 +538,8 @@ class _BaseWsSocket:
         self.closed = False
         self._ws_prebuf = bytearray(leftover)
         self._ws_frag = bytearray()
+        self._ping_sent_at: Optional[float] = None
+        self.on_pong_rtt: Optional[Callable[[float], None]] = None
 
     async def _readexactly_ws(self, n: int, timeout: float) -> bytes:
         while len(self._ws_prebuf) < n:
@@ -578,6 +590,15 @@ class _BaseWsSocket:
                     pass
                 continue
             if opcode == _OP_PONG:
+                if self._ping_sent_at is not None:
+                    rtt = max(0.001, time.monotonic() - self._ping_sent_at)
+                    self._ping_sent_at = None
+                    cb = self.on_pong_rtt
+                    if cb is not None:
+                        try:
+                            cb(rtt)
+                        except Exception:
+                            pass
                 continue
             if opcode in (_OP_CONT, _OP_TEXT, _OP_BINARY):
                 if fin and not self._ws_frag:
@@ -616,6 +637,7 @@ class _BaseWsSocket:
 
     async def send_ping(self) -> None:
         if not self.closed:
+            self._ping_sent_at = time.monotonic()
             self.writer.write(_build_ws_frame(_OP_PING, os.urandom(8)))
             await asyncio.wait_for(self.writer.drain(), timeout=IO_TIMEOUT)
 
@@ -1080,7 +1102,7 @@ class DcCarouselPool:
         self.worker_domain = parsed_workers[0] if parsed_workers else ""
         self.requested_mode = mode
         self.active_mode = "v1" if mode == "v1" else ("v2" if mode == "v2" else "v1")
-        self.pool_size = max(1, pool_size)
+        self.pool_size = max(0, int(pool_size))
         self.frag_tls = frag_tls
         self.prefer_port80_cf = prefer_port80_cf
         self.allow_port80_fallback = allow_port80_fallback
@@ -1131,17 +1153,19 @@ class DcCarouselPool:
         refresh_task.add_done_callback(self._refill_tasks.discard)
 
         if self.has_custom_worker:
-            try:
-                loop = asyncio.get_running_loop()
-                infos = await loop.getaddrinfo(self.worker_domain, 443, family=_socket.AF_INET)
-                resolved = [info[4][0] for info in infos]
-                known = {ip for ip, _ in self._endpoints}
-                for ip in resolved:
-                    if ip not in known:
-                        for port in CF_HTTPS_PORTS:
-                            self._endpoints.append((ip, port))
-            except Exception as exc:
-                log.debug("DNS resolution for %s skipped: %r", self.worker_domain, exc)
+            loop = asyncio.get_running_loop()
+            known = {ip for ip, _ in self._endpoints}
+            for w_dom in self.worker_domains:
+                try:
+                    infos = await loop.getaddrinfo(w_dom, 443, family=_socket.AF_INET)
+                    for info in infos:
+                        ip = info[4][0]
+                        if ip not in known:
+                            known.add(ip)
+                            for port in CF_HTTPS_PORTS:
+                                self._endpoints.append((ip, port))
+                except Exception as exc:
+                    log.debug("DNS resolution for %s skipped: %r", w_dom, exc)
 
         if self.auto_tls_frag and not self.frag_tls and not self.prefer_port80_cf:
             probe_eps = list(self._endpoints[:3])
@@ -1174,9 +1198,10 @@ class DcCarouselPool:
             self.active_mode = self.requested_mode
             log.info("Configured Worker mode: %s", self.active_mode.upper())
 
-        # Pre-warm streaming WebSockets for primary DCs (DC2, DC4, DC203)
-        for dc in (2, 4, 203):
-            self._schedule_stream_refill(dc, False)
+        # Pre-warm streaming WebSockets for primary DCs only when pool_size > 0
+        if self.pool_size > 0:
+            for dc in (2, 4, 203):
+                self._schedule_stream_refill(dc, False)
 
     async def _check_tls_reachable(
         self, *, frag_tls: bool, endpoints: Optional[List[Tuple[str, int]]] = None
@@ -1313,6 +1338,19 @@ class DcCarouselPool:
         if dc is not None:
             self._last_dc = dc
 
+    def record_live_rtt(self, rtt: float, *, dc: Optional[int] = None) -> None:
+        """Update live telemetry RTT from an active WebSocket PING/PONG exchange."""
+        self._network_state = True
+        self._last_rtt_ms = max(1, int(round(rtt * 1000)))
+        if dc is not None:
+            self._last_dc = dc
+
+    def clear_all_cooldowns(self) -> None:
+        """Reset transient endpoint/domain cooldowns (e.g. after OS resume from sleep)."""
+        self._endpoint_cooldown.clear()
+        self._cf_domain_cooldown.clear()
+        self._network_state = True
+
     def get_pool_health(self) -> Dict[str, Any]:
         """Return live pool and network-state summary for UI telemetry."""
         now = time.monotonic()
@@ -1321,6 +1359,9 @@ class DcCarouselPool:
         domains_healthy = sum(1 for d in domains if now >= self._cf_domain_cooldown.get(d, 0.0))
         eps_total = len(self._endpoints)
         eps_healthy = sum(1 for ep in self._endpoints if now >= self._endpoint_cooldown.get(ep, 0.0))
+        workers_total = len(self.worker_domains)
+        workers_healthy = sum(1 for w in self.worker_domains if now >= self._worker_cooldown.get(w.lower(), 0.0))
+        workers_429 = max(0, workers_total - workers_healthy)
         net_state = self._network_state
         if net_state is True and domains_healthy == 0 and eps_healthy == 0:
             net_state = False
@@ -1329,6 +1370,10 @@ class DcCarouselPool:
             "domains_total": domains_total,
             "endpoints_healthy": eps_healthy,
             "endpoints_total": eps_total,
+            "has_custom_worker": self.has_custom_worker,
+            "workers_healthy": workers_healthy,
+            "workers_total": workers_total,
+            "workers_429": workers_429,
             "network_state": net_state,
             "last_rtt_ms": self._last_rtt_ms,
             "last_dc": self._last_dc,
@@ -1358,7 +1403,8 @@ class DcCarouselPool:
         ]
 
     async def _connect_socket(self, dc: int, is_test_dc: bool,
-                              exclude: Optional[Set[Tuple[str, int]]] = None) -> EphemeralWorkerSocket:
+                              exclude: Optional[Set[Tuple[str, int]]] = None,
+                              prefer_ep: Optional[Tuple[str, int]] = None) -> EphemeralWorkerSocket:
         if not self.has_custom_worker:
             raise ConnectionError("No custom Worker configured for stateless /api fallback")
         dst_ip = self.resolve_dc_ip(dc, is_test_dc)
@@ -1372,7 +1418,10 @@ class DcCarouselPool:
             if not avail_workers:
                 raise WorkerRateLimitError("All custom Cloudflare Workers are in HTTP 429 cooldown")
             w_dom = avail_workers[attempt % len(avail_workers)]
-            ep = self._pick_endpoint(exclude=tried)
+            if attempt == 0 and prefer_ep is not None and prefer_ep not in tried:
+                ep = prefer_ep
+            else:
+                ep = self._pick_endpoint(exclude=tried)
             tried.add(ep)
             t0 = time.monotonic()
             try:
@@ -1404,7 +1453,7 @@ class DcCarouselPool:
         raise last_exc or ConnectionError("All Cloudflare endpoints failed")
 
     def _schedule_refill(self, dc: int, is_test_dc: bool) -> None:
-        if self._closed:
+        if self._closed or self.pool_size <= 0:
             return
         key = (dc, is_test_dc)
         if key in self._refilling:
@@ -1440,8 +1489,9 @@ class DcCarouselPool:
         self._stream_idle.clear()
         if close_tasks:
             await asyncio.gather(*close_tasks, return_exceptions=True)
-        for dc in (2, 4, 203):
-            self._schedule_stream_refill(dc, False)
+        if self.pool_size > 0:
+            for dc in (2, 4, 203):
+                self._schedule_stream_refill(dc, False)
 
     def mark_domain_failed(self, host: str) -> None:
         """Put a public CF domain on cooldown after HTTP rejection or silent upstream drop."""
@@ -1656,13 +1706,13 @@ class DcCarouselPool:
         raise last_exc or ConnectionError(f"All streaming endpoints failed for DC{dc}")
 
     def _schedule_stream_refill(self, dc: int, is_test_dc: bool) -> None:
-        if self._closed:
+        if self._closed or self.pool_size <= 0:
             return
         key = (dc, is_test_dc)
         if key in self._stream_refilling:
             return
         bucket = self._stream_idle.setdefault(key, deque())
-        target = max(1, self.pool_size)
+        target = self.pool_size
         if len(bucket) >= target:
             return
         self._stream_refilling.add(key)
@@ -1699,9 +1749,17 @@ class DcCarouselPool:
         return await self._connect_stream_socket(dc, is_test_dc)
 
     async def _acquire_socket(self, dc: int, is_test_dc: bool,
-                              exclude: Optional[Set[Tuple[str, int]]] = None) -> EphemeralWorkerSocket:
+                              exclude: Optional[Set[Tuple[str, int]]] = None,
+                              prefer_ep: Optional[Tuple[str, int]] = None) -> EphemeralWorkerSocket:
         key = (dc, is_test_dc)
         bucket = self._idle.setdefault(key, deque())
+        if prefer_ep is not None:
+            for i, cand in enumerate(list(bucket)):
+                if cand.endpoint == prefer_ep and cand.can_reuse():
+                    bucket.remove(cand)
+                    self._schedule_refill(dc, is_test_dc)
+                    return cand
+            return await self._connect_socket(dc, is_test_dc, exclude=exclude, prefer_ep=prefer_ep)
         while bucket:
             sock = bucket.popleft()
             if sock.can_reuse() and (not exclude or sock.endpoint not in exclude):
@@ -1724,14 +1782,21 @@ class DcCarouselPool:
         self._schedule_refill(dc, is_test_dc)
 
     async def _fetch_remaining_slices(
-        self, dc: int, is_test_dc: bool, slice_id: str, total_len: int, initial_chunk: bytes
+        self,
+        dc: int,
+        is_test_dc: bool,
+        slice_id: str,
+        total_len: int,
+        initial_chunk: bytes,
+        *,
+        prefer_ep: Optional[Tuple[str, int]] = None,
     ) -> bytes:
-        """Fetch remaining 6KB slices across separate fresh carousel sockets."""
+        """Fetch remaining 6KB slices pinning to the same CF edge POP to prevent isolate misses."""
         parts: Dict[int, bytes] = {0: initial_chunk}
         offsets = list(range(len(initial_chunk), total_len, 6144))
 
         async def _fetch_one(off: int) -> None:
-            sock = await self._acquire_socket(dc, is_test_dc)
+            sock = await self._acquire_socket(dc, is_test_dc, prefer_ep=prefer_ep)
             try:
                 chunk = await sock.get_v2_slice(slice_id, off, 6144)
                 parts[off] = chunk
@@ -1762,9 +1827,10 @@ class DcCarouselPool:
                     if status == 206 and "x-slice-id" in headers:
                         slice_id = headers["x-slice-id"]
                         total_len = int(headers["x-total-len"])
+                        origin_ep = sock.endpoint
                         self._release_or_retire(sock, dc, is_test_dc)
                         full_body = await self._fetch_remaining_slices(
-                            dc, is_test_dc, slice_id, total_len, body
+                            dc, is_test_dc, slice_id, total_len, body, prefer_ep=origin_ep
                         )
                         self.stats.bytes_rx += len(full_body)
                         self.stats.requests_ok += 1

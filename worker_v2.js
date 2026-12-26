@@ -22,7 +22,11 @@ function gcSlices() {
 
 function isAllowedTelegramHost(dst) {
   if (!dst) return false;
-  return /^(149\.154\.|91\.105\.|91\.108\.|95\.161\.)\d{1,3}\.\d{1,3}$/.test(dst);
+  const m = /^(149\.154|91\.105|91\.108|95\.161)\.(\d{1,3})\.(\d{1,3})$/.exec(dst);
+  if (!m) return false;
+  const o3 = Number(m[2]);
+  const o4 = Number(m[3]);
+  return o3 >= 0 && o3 <= 255 && o4 >= 0 && o4 <= 255;
 }
 
 function toBytes(data) {

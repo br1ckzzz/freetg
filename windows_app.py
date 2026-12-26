@@ -107,7 +107,7 @@ def main() -> int:
         return run_selftest()
     if "--cleanup" in sys.argv or "--recover" in sys.argv:
         return run_cleanup()
-    return run_tray_main()
+    return run_tray_main(autostart_boot=("--autostart" in sys.argv))
 
 
 if __name__ == "__main__":

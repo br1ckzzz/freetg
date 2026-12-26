@@ -171,7 +171,7 @@ def redact_log_text(
             clean = s[2:] if s.lower().startswith("dd") and len(s) == 34 else s
             for token in (s, f"dd{clean}", clean):
                 if token:
-                    out = out.replace(token, "<REDACTED_SECRET>")
+                    out = re.sub(re.escape(token), "<REDACTED_SECRET>", out, flags=re.IGNORECASE)
 
     for dom in worker_domains:
         d = (dom or "").strip()

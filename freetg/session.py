@@ -96,6 +96,7 @@ class ClientSession:
                     return
 
             relay_init, tg_enc, tg_dec = generate_relay_init(self.hs.proto_tag, self.hs.dc_idx)
+            ws.on_pong_rtt = lambda rtt, dc=self.hs.dc_id: self.carousel.record_live_rtt(rtt, dc=dc)
             splitter = MsgSplitter(self.hs.proto_tag) if ws.is_cf_direct else None
             boot_plain = bytes(pending_plain)
             boot_tg = tg_enc.update(boot_plain)
@@ -185,6 +186,7 @@ class ClientSession:
                     if not received_downstream:
                         received_downstream = True
                         pending_plain.clear()
+                    self.carousel.stats.requests_ok += 1
                     self.carousel.stats.bytes_rx += len(data)
                     plain = tg_dec.update(data)
                     out = self.hs.encryptor.update(plain)

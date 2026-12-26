@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import ipaddress
 import logging
 import os
 import queue
@@ -27,8 +28,12 @@ from .app_config import (
     FIRST_RUN_MARKER,
     IS_FROZEN,
     LOG_FILE,
+    detect_local_lan_ip,
     ensure_dirs,
+    find_free_port,
     get_link_host,
+    get_port_owner_process,
+    is_port_available,
     load_config,
     resolve_theme,
     resource_path,
@@ -57,6 +62,7 @@ from .desync import (
     has_bundled_engine,
 )
 from .errors import ERROR_GUIDE_ENTRIES, HumanizedError, export_redacted_log, humanize_error
+from .qr import encode_qr_matrix
 from .server import FreeTGProxyServer, _human_bytes
 from .updater import (
     AUTO_UPDATE_INITIAL_DELAY_MS,
@@ -173,6 +179,7 @@ _PROXY_RESTART_KEYS = frozenset({
     "pool_size",
     "frag_tls",
     "builtin_desync",
+    "tg_web_bypass",
     "auto_tune",
 })
 
@@ -221,7 +228,9 @@ def show_native_info(text: str, title: str = APP_NAME, error: bool = False) -> N
 
 
 def _format_listen_error(host: str, port: int, exc: Exception) -> str:
-    return humanize_error(f"{host}:{port} — {exc}").format_plain(include_technical=True)
+    owner = get_port_owner_process(port)
+    owner_hint = f" (занят процессом {owner[1]}, PID {owner[0]})" if owner else ""
+    return humanize_error(f"{host}:{port}{owner_hint} — {exc}").format_plain(include_technical=True)
 
 
 def _open_tg_link(
@@ -497,10 +506,27 @@ class _ScrollableFrame(tk.Frame):
 
         self.inner.bind("<Configure>", self._sync_scroll)
         self.canvas.bind("<Configure>", self._on_canvas_resize)
-        self.canvas.bind("<Enter>", lambda _e: self.canvas.bind_all("<MouseWheel>", self._on_mousewheel))
-        self.canvas.bind("<Leave>", lambda _e: self.canvas.unbind_all("<MouseWheel>"))
+        self._wheel_bound = False
+        self.canvas.bind("<Enter>", self._bind_wheel)
+        self.canvas.bind("<Leave>", self._unbind_wheel)
+        self.bind("<Destroy>", self._unbind_wheel, add="+")
+
+    def _bind_wheel(self, _event=None) -> None:
+        if not self._wheel_bound and self.canvas.winfo_exists():
+            self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+            self._wheel_bound = True
+
+    def _unbind_wheel(self, _event=None) -> None:
+        if self._wheel_bound:
+            self._wheel_bound = False
+            try:
+                self.canvas.unbind_all("<MouseWheel>")
+            except tk.TclError:
+                pass
 
     def _sync_scroll(self, _event=None) -> None:
+        if not self.canvas.winfo_exists():
+            return
         bbox = self.canvas.bbox("all")
         if not bbox:
             return
@@ -517,10 +543,15 @@ class _ScrollableFrame(tk.Frame):
             self.canvas.yview_moveto(0.0)
 
     def _on_canvas_resize(self, event) -> None:
+        if not self.canvas.winfo_exists():
+            return
         self.canvas.itemconfigure(self._win_id, width=max(100, event.width))
         self.after_idle(self._sync_scroll)
 
     def _on_mousewheel(self, event) -> None:
+        if not self.canvas.winfo_exists():
+            self._unbind_wheel()
+            return
         if self._vbar_visible:
             self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
@@ -537,6 +568,7 @@ class ProxyController:
         self._server: Optional[FreeTGProxyServer] = None
         self._last_error: Optional[str] = None
         self._autotune_thread: Optional[threading.Thread] = None
+        self._autotune_cancel = threading.Event()
         self._watch_stop = threading.Event()
         self._watch_thread: Optional[threading.Thread] = None
         self._watch_cfg: Dict[str, Any] = {}
@@ -577,12 +609,16 @@ class ProxyController:
 
         bypass_mode = str(cfg.get("bypass_mode", "auto")).lower()
         desync_profile = str(cfg.get("desync_profile", "auto")).lower()
+        include_tg_web = bool(cfg.get("tg_web_bypass", False))
         if bypass_mode in ("windivert", "windivert1"):
             eng = "zapret1" if bypass_mode == "windivert1" else "zapret2"
             prof = ZAPRET2_PROFILE_ORDER[0] if desync_profile == "auto" else desync_profile
             if cfg.get("builtin_desync", True) and not desync_manager.is_external_winws_running():
                 ok_w, err_w = desync_manager.start(
-                    str(cfg.get("worker_domain", "")), profile=prof, engine=eng
+                    str(cfg.get("worker_domain", "")),
+                    profile=prof,
+                    engine=eng,
+                    include_tg_web=include_tg_web,
                 )
                 if not ok_w and err_w:
                     log.warning("Failed to start forced %s bypass: %s", eng, err_w)
@@ -671,6 +707,7 @@ class ProxyController:
             self._stop_unlocked(timeout=timeout, stop_desync=stop_desync)
 
     def _stop_unlocked(self, timeout: float = 5.0, *, stop_desync: bool = True) -> None:
+        self._autotune_cancel.set()
         self.stop_zapret_watcher()
         with self._lock:
             loop = self._loop
@@ -707,10 +744,24 @@ class ProxyController:
             time.sleep(0.25)
             return self._start_unlocked(cfg, on_error=on_error)
 
+    def handle_system_resume(self) -> None:
+        """Reset transient cooldowns and flush stale idle sockets immediately after OS wake-up."""
+        with self._lock:
+            srv = self._server
+            loop = self._loop
+        if srv is None or loop is None or loop.is_closed():
+            return
+        log.info("OS resume detected (WM_POWERBROADCAST); flushing stale idle sockets & cooldowns")
+        try:
+            loop.call_soon_threadsafe(srv.carousel.clear_all_cooldowns)
+            asyncio.run_coroutine_threadsafe(srv.carousel.flush_stream_idle(), loop)
+        except RuntimeError:
+            pass
+
     def run_auto_tune_async(
         self,
         cfg: Dict[str, Any],
-        on_notice: Optional[Callable[[Dict[str, Any], str], None]] = None,
+        on_notice: Optional[Callable[[str], None]] = None,
     ) -> None:
         """Router-safe 4-stage probe: Direct 443 -> CF Port 80 -> TLS frag 443 -> zapret2 profiles."""
         if str(cfg.get("bypass_mode", "auto")).lower() != "auto":
@@ -720,11 +771,15 @@ class ProxyController:
         if self._autotune_thread is not None and self._autotune_thread.is_alive():
             return
 
+        cancel_ev = threading.Event()
+        self._autotune_cancel = cancel_ev
+        include_tg_web = bool(cfg.get("tg_web_bypass", False))
+
         def _tune() -> None:
             with self._lock:
                 srv = self._server
                 loop = self._loop
-            if srv is None or loop is None:
+            if srv is None or loop is None or cancel_ev.is_set():
                 return
 
             notes: List[str] = []
@@ -733,7 +788,7 @@ class ProxyController:
                 probe_pool = DcCarouselPool(
                     worker_domain=srv.config.worker_domain,
                     mode=srv.config.mode,
-                    pool_size=1,
+                    pool_size=0,
                     frag_tls=use_frag,
                     prefer_port80_cf=prefer_port80,
                     allow_port80_fallback=False,
@@ -755,10 +810,15 @@ class ProxyController:
                     await probe_pool.close()
 
             def _apply_live_flags(*, frag: bool, port80: bool) -> None:
+                if cancel_ev.is_set():
+                    return
+                with self._lock:
+                    if self._server is not srv:
+                        return
                 srv.carousel.frag_tls = frag
                 srv.carousel.prefer_port80_cf = port80
                 try:
-                    loop.call_soon_threadsafe(srv.carousel._endpoint_cooldown.clear)
+                    loop.call_soon_threadsafe(srv.carousel.clear_all_cooldowns)
                     asyncio.run_coroutine_threadsafe(srv.carousel.flush_stream_idle(), loop)
                 except RuntimeError:
                     pass
@@ -766,13 +826,16 @@ class ProxyController:
             probe_loop = asyncio.new_event_loop()
             asyncio.set_event_loop(probe_loop)
             try:
+                if cancel_ev.is_set():
+                    return
                 # 1. Direct Port 443 (works out-of-the-box with router zapret1/zapret2 or open CF)
                 init_frag = bool(srv.carousel.frag_tls)
                 ok443, sent_b, err443 = probe_loop.run_until_complete(
                     _probe_once(use_frag=init_frag, prefer_port80=False)
                 )
-                if ok443:
-                    log.info("Auto-tune check passed on Port 443: %dB + DC203 OK", sent_b)
+                if ok443 or cancel_ev.is_set():
+                    if ok443:
+                        log.info("Auto-tune check passed on Port 443: %dB + DC203 OK", sent_b)
                     return
 
                 # 2. CF Port 80 (driverless, safe alongside external/router zapret)
@@ -780,6 +843,8 @@ class ProxyController:
                 ok80, sent80, err80 = probe_loop.run_until_complete(
                     _probe_once(use_frag=False, prefer_port80=True)
                 )
+                if cancel_ev.is_set():
+                    return
                 if ok80:
                     _apply_live_flags(frag=False, port80=True)
                     notes.append("включён режим CF Port 80 (без драйверов)")
@@ -790,6 +855,8 @@ class ProxyController:
                     ok_frag, sent_frag, err_frag = probe_loop.run_until_complete(
                         _probe_once(use_frag=True, prefer_port80=False)
                     )
+                    if cancel_ev.is_set():
+                        return
                     if ok_frag:
                         _apply_live_flags(frag=True, port80=False)
                         notes.append("включена TLS-фрагментация (порт 443)")
@@ -810,8 +877,13 @@ class ProxyController:
                         winws2_worked = False
                         last_w_err: Optional[str] = None
                         for prof in profiles:
+                            if cancel_ev.is_set():
+                                return
                             ok_w, err_w = desync_manager.start(
-                                srv.config.worker_domain, profile=prof, engine="zapret2"
+                                srv.config.worker_domain,
+                                profile=prof,
+                                engine="zapret2",
+                                include_tg_web=include_tg_web,
                             )
                             if not ok_w:
                                 last_w_err = err_w
@@ -819,6 +891,8 @@ class ProxyController:
                             re_ok, re_sent, re_err = probe_loop.run_until_complete(
                                 _probe_once(use_frag=False, prefer_port80=False)
                             )
+                            if cancel_ev.is_set():
+                                return
                             if re_ok:
                                 winws2_worked = True
                                 label = ZAPRET2_PROFILE_LABELS.get(prof, prof)
@@ -827,7 +901,7 @@ class ProxyController:
                                 log.info("Auto-tune activated zapret2 profile %s (%dB OK)", prof, re_sent)
                                 break
                             log.warning("zapret2 profile %s did not pass: %s", prof, re_err)
-                        if not winws2_worked:
+                        if not winws2_worked and not cancel_ev.is_set():
                             desync_manager.stop()
                             if last_w_err:
                                 notes.append(f"zapret2 не запущен: {last_w_err}")
@@ -838,8 +912,8 @@ class ProxyController:
             finally:
                 probe_loop.close()
 
-            if on_notice and notes:
-                on_notice(dict(cfg), "Автоподбор обхода: " + "; ".join(notes))
+            if on_notice and notes and not cancel_ev.is_set():
+                on_notice("Автоподбор обхода: " + "; ".join(notes))
 
         self._autotune_thread = threading.Thread(target=_tune, daemon=True, name="freetg-autotune")
         self._autotune_thread.start()
@@ -850,7 +924,7 @@ class ProxyController:
     def start_zapret_watcher(
         self,
         cfg: Dict[str, Any],
-        on_notice: Optional[Callable[[Dict[str, Any], str], None]] = None,
+        on_notice: Optional[Callable[[str], None]] = None,
     ) -> None:
         """Monitor external winws/winws2 so built-in zapret2 yields cleanly without WinDivert conflicts."""
         self.stop_zapret_watcher()
@@ -866,8 +940,7 @@ class ProxyController:
                     was_external = True
                     if on_notice:
                         on_notice(
-                            dict(self._watch_cfg),
-                            "Обнаружен внешний zapret/zapret2 — встроенный модуль остановлен без сброса драйвера",
+                            "Обнаружен внешний zapret/zapret2 — встроенный модуль остановлен без сброса драйвера"
                         )
                     continue
                 now_external = desync_manager.is_external_winws_running()
@@ -928,6 +1001,10 @@ class ProxyController:
             "desync_detail": desync_detail,
             "domains_healthy": health["domains_healthy"],
             "domains_total": health["domains_total"],
+            "has_custom_worker": health["has_custom_worker"],
+            "workers_healthy": health["workers_healthy"],
+            "workers_total": health["workers_total"],
+            "workers_429": health["workers_429"],
             "network_state": health["network_state"],
             "last_rtt_ms": health["last_rtt_ms"],
             "last_dc": health["last_dc"],
@@ -969,6 +1046,7 @@ async def test_worker_connectivity_async(
     bypass_mode: str = "auto",
     desync_profile: str = "auto",
     builtin_desync: bool = True,
+    tg_web_bypass: bool = False,
     auto_tune: bool = True,
     controller: Optional[ProxyController] = None,
 ) -> Tuple[str, bool]:
@@ -976,6 +1054,8 @@ async def test_worker_connectivity_async(
     bmode = (bypass_mode or "auto").lower()
     dprof = (desync_profile or "auto").lower()
     target_label = domain if domain else "публичный пул CF (20 доменов)"
+    prev_desync_state = desync_manager.snapshot_state()
+    desync_touched = False
 
     async def _run_suite(
         use_frag: bool, prefer_port80: bool = False
@@ -983,7 +1063,7 @@ async def test_worker_connectivity_async(
         pool = DcCarouselPool(
             worker_domain=domain,
             mode=mode,
-            pool_size=1,
+            pool_size=0,
             frag_tls=use_frag,
             prefer_port80_cf=prefer_port80,
             allow_port80_fallback=False,
@@ -1035,10 +1115,16 @@ async def test_worker_connectivity_async(
             )
             winws_note = ", CF Port 80 (без драйвера)"
         elif bmode == "tls_frag":
+            if prev_desync_state is not None:
+                desync_manager.stop()
+                desync_touched = True
             deep_ok, ok_dcs, fail_lines, mode_label, effective_frag, _, deep_err = await _run_suite(
                 True, prefer_port80=False
             )
         elif bmode == "direct":
+            if prev_desync_state is not None:
+                desync_manager.stop()
+                desync_touched = True
             deep_ok, ok_dcs, fail_lines, mode_label, effective_frag, _, deep_err = await _run_suite(
                 False, prefer_port80=False
             )
@@ -1055,7 +1141,10 @@ async def test_worker_connectivity_async(
                 deep_ok = False
                 ok_dcs, fail_lines, mode_label, effective_frag, deep_err = [], [], mode.upper(), False, None
                 for prof in profiles:
-                    ok_w, err_w = desync_manager.start(domain, profile=prof, engine=eng)
+                    desync_touched = True
+                    ok_w, err_w = desync_manager.start(
+                        domain, profile=prof, engine=eng, include_tg_web=tg_web_bypass
+                    )
                     if not ok_w:
                         return f"✗ {target_label}: {eng} не запущен — {err_w}", False
                     deep_ok, ok_dcs, fail_lines, mode_label, effective_frag, _, deep_err = await _run_suite(
@@ -1064,8 +1153,6 @@ async def test_worker_connectivity_async(
                     winws_note = f", {eng} ({prof})" if eng == "zapret2" else ", zapret1 (winws.exe)"
                     if deep_ok:
                         break
-                if not deep_ok:
-                    desync_manager.stop()
             else:
                 if desync_manager.is_external_winws_running():
                     winws_note = ", внешний zapret (встроенный отключён)"
@@ -1091,7 +1178,10 @@ async def test_worker_connectivity_async(
                     elif builtin_desync and auto_tune:
                         profiles = list(ZAPRET2_PROFILE_ORDER) if dprof == "auto" else [dprof]
                         for prof in profiles:
-                            ok_w, err_w = desync_manager.start(domain, profile=prof, engine="zapret2")
+                            desync_touched = True
+                            ok_w, err_w = desync_manager.start(
+                                domain, profile=prof, engine="zapret2", include_tg_web=tg_web_bypass
+                            )
                             if not ok_w:
                                 if err_w:
                                     fail_lines.append(f"zapret2: {err_w}")
@@ -1101,8 +1191,6 @@ async def test_worker_connectivity_async(
                                 deep_ok, ok_dcs, fail_lines, mode_label, effective_frag, _, deep_err = z2_res
                                 winws_note = f", zapret2 ({prof})"
                                 break
-                        if not deep_ok:
-                            desync_manager.stop()
             elif desync_manager.is_external_winws_running():
                 winws_note = ", внешний zapret"
             elif desync_manager.is_running():
@@ -1131,6 +1219,9 @@ async def test_worker_connectivity_async(
         return f"✗ {target_label} не проходит проверку:\n" + "\n".join(fail_lines) + env_warn, effective_frag
     except Exception as exc:
         return f"✗ Ошибка проверки {target_label}: {exc}", frag_tls
+    finally:
+        if desync_touched:
+            desync_manager.restore_state(prev_desync_state)
 
 
 class HumanizedErrorDialog:
@@ -1276,19 +1367,30 @@ class ErrorGuideDialog:
 
 
 class FirstRunDialog:
-    """Clean themed assistant with Automatic and Manual MTProto instructions."""
+    """Clean themed assistant with first-run port selector, Auto 1-click, and Manual MTProto setup."""
 
-    def __init__(self, master: tk.Misc, cfg: Dict[str, Any]) -> None:
-        self._cfg = cfg
+    def __init__(
+        self,
+        master: tk.Misc,
+        cfg: Dict[str, Any],
+        *,
+        controller: Optional[ProxyController] = None,
+        on_port_changed: Optional[Callable[[int], Tuple[bool, Optional[str]]]] = None,
+        port_notice: str = "",
+    ) -> None:
+        self._cfg = deepcopy(cfg)
+        self._controller = controller
+        self._on_port_changed = on_port_changed
         self.accepted = False
         self.dont_show_again = True
         p = get_theme_palette(str(cfg.get("theme", "auto")))
+        self._p = p
         _style_ttk(master, p)
 
         self.win = tk.Toplevel(master)
         self.win.configure(bg=p["bg"])
-        self.win.minsize(380, 460)
-        self.win.geometry("510x540")
+        self.win.minsize(400, 520)
+        self.win.geometry("528x605")
         _apply_window_branding(
             self.win,
             title=f"{APP_NAME} v{__version__} — Подключение Telegram",
@@ -1301,7 +1403,7 @@ class FirstRunDialog:
 
         # Header
         hdr = tk.Frame(outer, bg=p["bg"])
-        hdr.pack(fill="x", pady=(0, 12))
+        hdr.pack(fill="x", pady=(0, 10))
         if self._logo is not None:
             tk.Label(hdr, image=self._logo, bg=p["bg"]).pack(side="left", padx=(0, 12))
         title_col = tk.Frame(hdr, bg=p["bg"])
@@ -1310,12 +1412,63 @@ class FirstRunDialog:
         row_t.pack(fill="x")
         tk.Label(row_t, text=APP_NAME, bg=p["bg"], fg=p["text"], font=("Segoe UI", 13, "bold")).pack(side="left")
         tk.Label(row_t, text=f" v{__version__} ", bg=p["badge_bg"], fg=p["badge_fg"], font=("Consolas", 8)).pack(side="left", padx=(8, 0), pady=(2, 0))
-        worker_txt = self._cfg.get("worker_domain") or "Публичный пул Cloudflare (20 узлов)"
-        tk.Label(
+        self._hdr_status_lbl = tk.Label(
             title_col,
-            text=f"● Прокси запущен · {worker_txt}",
-            bg=p["bg"], fg=p["status_ok"], font=("Segoe UI", 8), anchor="w", wraplength=380, justify="left",
-        ).pack(fill="x", pady=(2, 0))
+            text="",
+            bg=p["bg"], fg=p["status_ok"], font=("Segoe UI", 8), anchor="w", wraplength=400, justify="left",
+        )
+        self._hdr_status_lbl.pack(fill="x", pady=(2, 0))
+
+        # Optional notice when default port 1080 was busy on first run
+        if port_notice:
+            notice_box = tk.Frame(outer, bg=p["surface"], highlightbackground=p["status_warn"], highlightthickness=1)
+            notice_box.pack(fill="x", pady=(0, 9))
+            tk.Label(
+                notice_box, text=f"⚠ {port_notice}", bg=p["surface"], fg=p["status_warn"],
+                font=("Segoe UI", 8), anchor="w", justify="left", wraplength=465,
+            ).pack(fill="x", padx=10, pady=6)
+
+        # Compact Port Picker Card (user request: choose port right on first run)
+        port_card = tk.Frame(outer, bg=p["surface"], highlightbackground=p["border"], highlightthickness=1)
+        port_card.pack(fill="x", pady=(0, 10))
+        p_in = tk.Frame(port_card, bg=p["surface"])
+        p_in.pack(fill="x", padx=12, pady=9)
+
+        p_top = tk.Frame(p_in, bg=p["surface"])
+        p_top.pack(fill="x")
+        tk.Label(p_top, text="Локальный порт:", bg=p["surface"], fg=p["muted"], font=("Segoe UI", 9, "bold")).pack(side="left")
+
+        self._port_var = tk.StringVar(value=str(self._cfg.get("port", 1080)))
+        self._port_spin = tk.Spinbox(
+            p_top, from_=1, to=65535, textvariable=self._port_var, width=7,
+            bg=p["input_bg"], fg=p["text"], buttonbackground=p["btn_bg"],
+            insertbackground=p["text"], relief="flat",
+            highlightthickness=1, highlightbackground=p["border"], highlightcolor=p["border_strong"],
+            font=("Consolas", 9),
+        )
+        self._port_spin.pack(side="left", ipady=3, padx=(8, 6))
+        self._port_var.trace_add("write", lambda *_a: self._check_port_indicator())
+
+        self._apply_port_btn = _make_btn(p_top, "Применить", self._apply_selected_port, palette=p, compact=True)
+        self._apply_port_btn.pack(side="left", padx=(0, 6))
+        _make_btn(p_top, "Свободный", self._pick_auto_port, palette=p, compact=True).pack(side="left")
+
+        p_bot = tk.Frame(p_in, bg=p["surface"])
+        p_bot.pack(fill="x", pady=(6, 0))
+        self._port_state_lbl = tk.Label(p_bot, text="", bg=p["surface"], fg=p["muted"], font=("Segoe UI", 8), anchor="w")
+        self._port_state_lbl.pack(side="left")
+
+        presets_wrap = tk.Frame(p_bot, bg=p["surface"])
+        presets_wrap.pack(side="right")
+        tk.Label(presets_wrap, text="Быстро:", bg=p["surface"], fg=p["dim"], font=("Segoe UI", 8)).pack(side="left", padx=(0, 4))
+        for preset in (1080, 1088, 8443):
+            b = tk.Button(
+                presets_wrap, text=str(preset), command=lambda v=preset: self._set_and_apply_port(v),
+                bg=p["btn_bg"], fg=p["muted"], activebackground=p["btn_hover"], activeforeground=p["text"],
+                relief="solid", bd=0, highlightthickness=1, highlightbackground=p["border"],
+                padx=6, pady=1, cursor="hand2", font=("Consolas", 8),
+            )
+            b.pack(side="left", padx=(3, 0))
 
         # Segmented tab bar
         tab_track = tk.Frame(outer, bg=p["seg_track"], highlightbackground=p["border"], highlightthickness=1)
@@ -1350,53 +1503,42 @@ class FirstRunDialog:
             b.pack(side="left", fill="x", expand=True, padx=2, pady=2)
             self._tab_btns.append(b)
 
-        link_host = get_link_host(str(cfg.get("host", "127.0.0.1")))
-        port = str(cfg.get("port", 1080))
-        try:
-            clean_secret = normalize_secret(str(cfg.get("secret", ""))).hex()
-        except Exception:
-            clean_secret = str(cfg.get("secret", ""))
-        prefixed_secret = f"dd{clean_secret}"
-        url = tg_proxy_url(cfg)
-
         # Auto tab
         tk.Label(
             auto_page,
             text=(
                 "Быстрое подключение в 1 клик:\n"
-                "1. Нажмите кнопку ниже — откроется Telegram Desktop.\n"
-                "2. В окне Telegram нажмите «Включить» (Enable proxy)."
+                "1. При необходимости выберите порт выше (если 1080 занят VPN/прокси).\n"
+                "2. Нажмите кнопку ниже и подтвердите «Включить» в Telegram Desktop."
             ),
-            bg=p["surface"], fg=p["text"], justify="left", anchor="w", wraplength=430, font=("Segoe UI", 9),
+            bg=p["surface"], fg=p["text"], justify="left", anchor="w", wraplength=445, font=("Segoe UI", 9),
         ).pack(fill="x", pady=(0, 12))
 
         _make_btn(
-            auto_page, "Открыть в Telegram", lambda: _open_tg_link(self._cfg, root=self.win), palette=p, primary=True
-        ).pack(fill="x", ipady=3, pady=(0, 14))
+            auto_page, "Открыть в Telegram", self._open_in_telegram, palette=p, primary=True
+        ).pack(fill="x", ipady=3, pady=(0, 12))
 
         tk.Label(
             auto_page,
             text="Если Telegram не открылся автоматически — скопируйте ссылку в «Избранное»:",
-            bg=p["surface"], fg=p["muted"], justify="left", anchor="w", wraplength=430, font=("Segoe UI", 8),
+            bg=p["surface"], fg=p["muted"], justify="left", anchor="w", wraplength=445, font=("Segoe UI", 8),
         ).pack(fill="x", pady=(0, 5))
 
         link_row = tk.Frame(auto_page, bg=p["surface"])
-        link_row.pack(fill="x", pady=(0, 12))
-        e_url = tk.Entry(
+        link_row.pack(fill="x", pady=(0, 10))
+        self._url_entry = tk.Entry(
             link_row, bg=p["input_bg"], fg=p["text"], readonlybackground=p["input_bg"],
             relief="flat", highlightthickness=1, highlightbackground=p["border"], font=("Consolas", 9),
         )
-        e_url.insert(0, url)
-        e_url.configure(state="readonly")
-        e_url.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 6))
-        copy_u_btn = _make_btn(link_row, "Копировать", lambda: self._copy_text(url, copy_u_btn), palette=p)
-        copy_u_btn.pack(side="right")
+        self._url_entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 6))
+        self._copy_u_btn = _make_btn(link_row, "Копировать", lambda: self._copy_text(tg_proxy_url(self._cfg), self._copy_u_btn), palette=p)
+        self._copy_u_btn.pack(side="right")
 
         tk.Label(
             auto_page,
             text="После закрытия окна FreeTG остаётся работать в системном трее рядом с часами.",
-            bg=p["surface"], fg=p["dim"], anchor="w", wraplength=430, font=("Segoe UI", 8),
-        ).pack(fill="x", pady=(8, 0))
+            bg=p["surface"], fg=p["dim"], anchor="w", wraplength=445, font=("Segoe UI", 8),
+        ).pack(fill="x", pady=(6, 0))
 
         # Manual tab
         tk.Label(
@@ -1407,13 +1549,14 @@ class FirstRunDialog:
                 "2. Использовать собственный прокси → Добавить прокси → MTProto\n"
                 "3. Вставьте три поля ниже и нажмите «Сохранить»:"
             ),
-            bg=p["surface"], fg=p["text"], justify="left", anchor="w", wraplength=430, font=("Segoe UI", 9),
+            bg=p["surface"], fg=p["text"], justify="left", anchor="w", wraplength=445, font=("Segoe UI", 9),
         ).pack(fill="x", pady=(0, 10))
 
-        for field_title, value in (
-            ("Сервер:", link_host),
-            ("Порт:", port),
-            ("Ключ (dd...):", prefixed_secret),
+        self._manual_entries: Dict[str, tk.Entry] = {}
+        for key, field_title in (
+            ("host", "Сервер:"),
+            ("port", "Порт:"),
+            ("secret", "Ключ (dd...):"),
         ):
             tk.Label(manual_page, text=field_title, bg=p["surface"], fg=p["muted"], font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x")
             row = tk.Frame(manual_page, bg=p["surface"])
@@ -1422,13 +1565,14 @@ class FirstRunDialog:
                 row, bg=p["input_bg"], fg=p["text"], readonlybackground=p["input_bg"],
                 relief="flat", highlightthickness=1, highlightbackground=p["border"], font=("Consolas", 9),
             )
-            ent.insert(0, value)
-            ent.configure(state="readonly")
             ent.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 6))
-            cb_btn = _make_btn(row, "Копировать", lambda v=value: None, palette=p)
-            cb_btn.configure(command=lambda v=value, b=cb_btn: self._copy_text(v, b))
+            self._manual_entries[key] = ent
+            cb_btn = _make_btn(row, "Копировать", lambda: None, palette=p)
+            cb_btn.configure(command=lambda e=ent, b=cb_btn: self._copy_text(e.get(), b))
             cb_btn.pack(side="right")
 
+        self._sync_connection_fields()
+        self._check_port_indicator()
         _select_tab(0)
 
         # Footer
@@ -1447,6 +1591,121 @@ class FirstRunDialog:
         _build_micro_credit(foot, p, bg=p["footer_bg"]).pack(fill="x", pady=(0, 7))
         self.win.protocol("WM_DELETE_WINDOW", self._on_finish)
 
+    @staticmethod
+    def _set_readonly_entry(ent: tk.Entry, value: str) -> None:
+        ent.configure(state="normal")
+        ent.delete(0, tk.END)
+        ent.insert(0, value)
+        ent.configure(state="readonly")
+
+    def _sync_connection_fields(self) -> None:
+        p = self._p
+        link_host = get_link_host(str(self._cfg.get("host", "127.0.0.1")))
+        port = int(self._cfg.get("port", 1080))
+        try:
+            clean_secret = normalize_secret(str(self._cfg.get("secret", ""))).hex()
+        except Exception:
+            clean_secret = str(self._cfg.get("secret", ""))
+        prefixed_secret = f"dd{clean_secret}"
+        url = tg_proxy_url(self._cfg)
+
+        self._set_readonly_entry(self._url_entry, url)
+        self._set_readonly_entry(self._manual_entries["host"], link_host)
+        self._set_readonly_entry(self._manual_entries["port"], str(port))
+        self._set_readonly_entry(self._manual_entries["secret"], prefixed_secret)
+
+        worker_txt = self._cfg.get("worker_domain") or "Публичный пул Cloudflare"
+        running = True if self._controller is None else self._controller.is_running()
+        if running:
+            self._hdr_status_lbl.configure(
+                text=f"● Прокси запущен на {link_host}:{port} · {worker_txt}",
+                fg=p["status_ok"],
+            )
+        else:
+            self._hdr_status_lbl.configure(
+                text=f"● Прокси остановлен · выберите свободный порт и нажмите «Применить»",
+                fg=p["status_err"],
+            )
+
+    def _check_port_indicator(self) -> None:
+        p = self._p
+        raw = self._port_var.get().strip()
+        try:
+            val = int(raw)
+            if not (1 <= val <= 65535):
+                raise ValueError
+        except ValueError:
+            self._port_state_lbl.configure(text="Введите порт от 1 до 65535", fg=p["status_err"])
+            return
+
+        active_port = int(self._cfg.get("port", 1080))
+        running = True if self._controller is None else self._controller.is_running()
+        if val == active_port and running:
+            self._port_state_lbl.configure(text=f"● Порт {val} активен (текущий)", fg=p["status_ok"])
+            return
+
+        host = str(self._cfg.get("host", "127.0.0.1")).strip() or "127.0.0.1"
+        if is_port_available(host, val):
+            self._port_state_lbl.configure(text=f"● Порт {val} свободен", fg=p["status_ok"])
+        else:
+            owner = get_port_owner_process(val)
+            who = f" ({owner[1]})" if owner else ""
+            self._port_state_lbl.configure(text=f"⚠ Порт {val} занят{who}", fg=p["status_err"])
+
+    def _pick_auto_port(self) -> None:
+        host = str(self._cfg.get("host", "127.0.0.1")).strip() or "127.0.0.1"
+        cur = int(self._cfg.get("port", 1080))
+        candidates = [p for p in (1088, 1081, 8443, 1443, 10808, 2080) if p != cur]
+        free_p = find_free_port(host, preferred=candidates)
+        self._set_and_apply_port(free_p)
+
+    def _set_and_apply_port(self, port: int) -> None:
+        self._port_var.set(str(port))
+        self._apply_selected_port()
+
+    def _apply_selected_port(self) -> bool:
+        try:
+            new_port = int(self._port_var.get().strip())
+            if not (1 <= new_port <= 65535):
+                raise ValueError
+        except ValueError:
+            HumanizedErrorDialog(self.win, "Порт должен быть числом от 1 до 65535.", theme_pref=self._p["name"])
+            return False
+
+        cur_port = int(self._cfg.get("port", 1080))
+        running = True if self._controller is None else self._controller.is_running()
+        if new_port == cur_port and running:
+            self._check_port_indicator()
+            return True
+
+        if self._on_port_changed is not None:
+            self._apply_port_btn.configure(state="disabled", text="...")
+            self.win.update_idletasks()
+            try:
+                ok, err = self._on_port_changed(new_port)
+            finally:
+                if self.win.winfo_exists():
+                    self._apply_port_btn.configure(state="normal", text="Применить")
+            if not ok:
+                HumanizedErrorDialog(self.win, err or f"Не удалось запустить прокси на порту {new_port}", theme_pref=self._p["name"])
+                self._check_port_indicator()
+                return False
+
+        self._cfg["port"] = new_port
+        self._sync_connection_fields()
+        self._check_port_indicator()
+        return True
+
+    def _open_in_telegram(self) -> None:
+        try:
+            typed_port = int(self._port_var.get().strip())
+            if typed_port != int(self._cfg.get("port", 1080)):
+                if not self._apply_selected_port():
+                    return
+        except ValueError:
+            pass
+        _open_tg_link(self._cfg, root=self.win)
+
     def _copy_text(self, text: str, btn: tk.Button) -> None:
         self.win.clipboard_clear()
         self.win.clipboard_append(text)
@@ -1454,9 +1713,167 @@ class FirstRunDialog:
         btn.configure(text="Скопировано ✓")
 
     def _on_finish(self) -> None:
+        try:
+            typed_port = int(self._port_var.get().strip())
+            if 1 <= typed_port <= 65535 and typed_port != int(self._cfg.get("port", 1080)):
+                self._apply_selected_port()
+        except ValueError:
+            pass
         self.dont_show_again = bool(self._dont_show_var.get())
         self.accepted = True
         self.win.destroy()
+
+
+class LanQrDialog:
+    """Pair a phone/tablet on the same home Wi-Fi via LAN bind (0.0.0.0) and crisp vector QR code."""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        cfg: Dict[str, Any],
+        *,
+        on_toggle_lan: Optional[Callable[[bool], Tuple[bool, Optional[str]]]] = None,
+    ) -> None:
+        self._cfg = deepcopy(cfg)
+        self._on_toggle_lan = on_toggle_lan
+        p = get_theme_palette(str(cfg.get("theme", "auto")))
+        self._p = p
+
+        self.win = tk.Toplevel(master)
+        self.win.configure(bg=p["bg"])
+        self.win.minsize(380, 480)
+        self.win.geometry("430x535")
+        _apply_window_branding(
+            self.win,
+            title=f"{APP_NAME} — Подключить телефон по Wi-Fi (QR)",
+            dark=(p["name"] == "dark"),
+        )
+
+        outer = tk.Frame(self.win, bg=p["bg"])
+        outer.pack(fill="both", expand=True, padx=18, pady=(14, 10))
+
+        tk.Label(
+            outer, text="Подключение телефона по Wi-Fi", bg=p["bg"], fg=p["text"],
+            font=("Segoe UI", 12, "bold"), anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            outer,
+            text="Наведите камеру смартфона или сканер QR в Telegram — трафик телефона пойдёт через FreeTG на этом ПК.",
+            bg=p["bg"], fg=p["muted"], font=("Segoe UI", 8), anchor="w", justify="left", wraplength=390,
+        ).pack(fill="x", pady=(3, 10))
+
+        cur_host = str(self._cfg.get("host", "127.0.0.1")).strip()
+        self._lan_var = tk.BooleanVar(value=(cur_host == "0.0.0.0"))
+        self._lan_chk = tk.Checkbutton(
+            outer,
+            text="Разрешить подключения из домашней Wi-Fi сети (0.0.0.0)",
+            variable=self._lan_var,
+            command=self._handle_toggle_lan,
+            bg=p["bg"], fg=p["text"], selectcolor=p["check_bg"],
+            activebackground=p["bg"], activeforeground=p["text"],
+            font=("Segoe UI", 9, "bold"),
+        )
+        self._lan_chk.pack(anchor="w", pady=(0, 8))
+
+        self._lan_ip = detect_local_lan_ip()
+        self._state_lbl = tk.Label(outer, text="", bg=p["bg"], fg=p["muted"], font=("Segoe UI", 8), anchor="w", justify="left", wraplength=390)
+        self._state_lbl.pack(fill="x", pady=(0, 8))
+
+        # QR Card (always crisp black-on-white quiet zone for instant mobile camera scan)
+        qr_wrap = tk.Frame(outer, bg=p["surface"], highlightbackground=p["border"], highlightthickness=1)
+        qr_wrap.pack(pady=(2, 10))
+        self._qr_canvas = tk.Canvas(qr_wrap, width=228, height=228, bg="#FFFFFF", bd=0, highlightthickness=0)
+        self._qr_canvas.pack(padx=10, pady=10)
+
+        link_row = tk.Frame(outer, bg=p["bg"])
+        link_row.pack(fill="x", pady=(0, 8))
+        self._url_entry = tk.Entry(
+            link_row, bg=p["input_bg"], fg=p["text"], readonlybackground=p["input_bg"],
+            relief="flat", highlightthickness=1, highlightbackground=p["border"], font=("Consolas", 8),
+        )
+        self._url_entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 6))
+        self._copy_btn = _make_btn(link_row, "Копировать", self._copy_url, palette=p, compact=True)
+        self._copy_btn.pack(side="right")
+
+        tk.Label(
+            outer,
+            text="Подсказка: телефон и ПК должны быть в одной Wi-Fi сети. При запросе Брандмауэра Windows разрешите доступ для «Частных сетей».",
+            bg=p["bg"], fg=p["dim"], font=("Segoe UI", 8), anchor="w", justify="left", wraplength=390,
+        ).pack(fill="x", pady=(2, 8))
+
+        foot = tk.Frame(outer, bg=p["bg"])
+        foot.pack(fill="x", side="bottom")
+        _make_btn(foot, "Закрыть", self.win.destroy, palette=p, primary=True).pack(side="right")
+
+        self._render_qr()
+
+    def _current_lan_url(self) -> str:
+        target_host = self._lan_ip or get_link_host(str(self._cfg.get("host", "127.0.0.1")))
+        return tg_proxy_url(self._cfg, host_override=target_host)
+
+    def _render_qr(self) -> None:
+        p = self._p
+        url = self._current_lan_url()
+        self._url_entry.configure(state="normal")
+        self._url_entry.delete(0, tk.END)
+        self._url_entry.insert(0, url)
+        self._url_entry.configure(state="readonly")
+
+        port = int(self._cfg.get("port", 1080))
+        if not self._lan_ip:
+            self._state_lbl.configure(
+                text="⚠ Не удалось определить локальный Wi-Fi IP — проверьте подключение к роутеру.",
+                fg=p["status_warn"],
+            )
+        elif self._lan_var.get():
+            self._state_lbl.configure(
+                text=f"● LAN-доступ включён: {self._lan_ip}:{port}",
+                fg=p["status_ok"],
+            )
+        else:
+            self._state_lbl.configure(
+                text=f"Отметьте галочку выше, чтобы телефон мог подключиться к {self._lan_ip}:{port}",
+                fg=p["status_warn"],
+            )
+
+        self._qr_canvas.delete("all")
+        try:
+            mat = encode_qr_matrix(url)
+            n = len(mat)
+            quiet = 3
+            total = n + quiet * 2
+            canvas_px = 228
+            cell = max(2, canvas_px // total)
+            pad = (canvas_px - cell * n) // 2
+            for r in range(n):
+                row = mat[r]
+                y0 = pad + r * cell
+                for c in range(n):
+                    if row[c]:
+                        x0 = pad + c * cell
+                        self._qr_canvas.create_rectangle(
+                            x0, y0, x0 + cell, y0 + cell, fill="#000000", outline=""
+                        )
+        except Exception as exc:
+            self._qr_canvas.create_text(114, 114, text=f"QR error:\n{exc}", fill="#C53030", font=("Segoe UI", 9))
+
+    def _handle_toggle_lan(self) -> None:
+        enabled = bool(self._lan_var.get())
+        if self._on_toggle_lan is not None:
+            ok, err = self._on_toggle_lan(enabled)
+            if not ok:
+                self._lan_var.set(not enabled)
+                HumanizedErrorDialog(self.win, err or "Не удалось переключить LAN-доступ", theme_pref=self._p["name"])
+                return
+        self._cfg["host"] = "0.0.0.0" if enabled else "127.0.0.1"
+        self._render_qr()
+
+    def _copy_url(self) -> None:
+        url = self._current_lan_url()
+        self.win.clipboard_clear()
+        self.win.clipboard_append(url)
+        self.win.update()
+        self._copy_btn.configure(text="Скопировано ✓")
 
 
 class UpdateDialog:
@@ -1540,7 +1957,19 @@ class UpdateDialog:
         self._status_lbl.pack(fill="x", pady=(0, 8))
 
         def _worker() -> None:
-            dest_dir = Path(sys.executable).resolve().parent if IS_FROZEN else APP_DIR / "updates"
+            if IS_FROZEN:
+                exe_dir = Path(sys.executable).resolve().parent
+                can_write = os.access(str(exe_dir), os.W_OK)
+                if can_write:
+                    try:
+                        probe = exe_dir / f".freetg_write_{os.getpid()}.tmp"
+                        probe.write_bytes(b"ok")
+                        probe.unlink()
+                    except OSError:
+                        can_write = False
+                dest_dir = exe_dir if can_write else (APP_DIR / "updates")
+            else:
+                dest_dir = APP_DIR / "updates"
             path, err = download_and_verify_update(self._info, dest_dir)
             if self.win.winfo_exists():
                 self.win.after(0, lambda: self._on_downloaded(path, err))
@@ -1625,6 +2054,7 @@ class SettingsDialog:
         on_toggle_server: Optional[Callable[[], None]] = None,
         on_full_exit: Optional[Callable[[], None]] = None,
         on_open_guide: Optional[Callable[[], None]] = None,
+        on_open_qr: Optional[Callable[[], None]] = None,
         on_theme_changed: Optional[Callable[[str], None]] = None,
         available_update: Optional[UpdateInfo] = None,
         on_open_update: Optional[Callable[[UpdateInfo], None]] = None,
@@ -1636,6 +2066,7 @@ class SettingsDialog:
         self._on_toggle_server = on_toggle_server
         self._on_full_exit = on_full_exit
         self._on_open_guide = on_open_guide
+        self._on_open_qr = on_open_qr
         self._on_theme_changed = on_theme_changed
         self._available_update = available_update
         self._on_open_update = on_open_update
@@ -1656,6 +2087,7 @@ class SettingsDialog:
         self._theme_pref = str(self._cfg.get("theme", "auto")).lower()
         if self._theme_pref not in ("auto", "dark", "light"):
             self._theme_pref = "auto"
+        self._initial_theme_pref = self._theme_pref
 
         # Persistent form state across live theme switches
         self.host_var = tk.StringVar(value=str(self._cfg.get("host", "127.0.0.1")))
@@ -1670,6 +2102,7 @@ class SettingsDialog:
         self.autostart_var = tk.BooleanVar(value=bool(self._cfg.get("autostart", False)))
         self.frag_var = tk.BooleanVar(value=bool(self._cfg.get("frag_tls", False)))
         self.builtin_desync_var = tk.BooleanVar(value=bool(self._cfg.get("builtin_desync", True)))
+        self.tg_web_var = tk.BooleanVar(value=bool(self._cfg.get("tg_web_bypass", False)))
         self.check_updates_var = tk.BooleanVar(value=bool(self._cfg.get("check_updates", True)))
         self.verbose_var = tk.BooleanVar(value=bool(self._cfg.get("verbose", False)))
         self.log_mb_var = tk.StringVar(value=str(self._cfg.get("log_max_mb", 5)))
@@ -1677,6 +2110,7 @@ class SettingsDialog:
         self.win = tk.Toplevel(master)
         self.win.minsize(380, 440)
         self.win.geometry("560x600")
+        self.win.protocol("WM_DELETE_WINDOW", self._on_cancel)
         self._logo = _load_logo_photo(self.win, target_px=38)
 
         self._build_ui()
@@ -1915,6 +2349,7 @@ class SettingsDialog:
 
         self._check(adv_in, "Фрагментация TLS ClientHello", self.frag_var, bg=p["surface"]).pack(anchor="w", pady=1)
         self._check(adv_in, "Встроенный zapret2 (если 443 и Port 80 закрыты)", self.builtin_desync_var, bg=p["surface"]).pack(anchor="w", pady=1)
+        self._check(adv_in, "Ускорять Mini Apps и веб-панели Telegram (в zapret2)", self.tg_web_var, bg=p["surface"]).pack(anchor="w", pady=1)
         self._check(adv_in, "Фоновая проверка обновлений (раз в 6 ч)", self.check_updates_var, bg=p["surface"]).pack(anchor="w", pady=1)
 
         log_row = _WrapFrame(adv_in, bg=p["surface"])
@@ -1942,12 +2377,14 @@ class SettingsDialog:
 
         f_in = tk.Frame(foot, bg=p["footer_bg"])
         f_in.pack(fill="x", padx=18, pady=(10, 6))
+        _make_btn(f_in, "Телефон (QR)", self._open_lan_qr, palette=p, ghost=True, compact=True).pack(side="left")
+        tk.Label(f_in, text="·", bg=p["footer_bg"], fg=p["dim"], font=("Segoe UI", 9)).pack(side="left", padx=2)
         _make_btn(f_in, "Справочник", self._open_error_guide, palette=p, ghost=True, compact=True).pack(side="left")
         tk.Label(f_in, text="·", bg=p["footer_bg"], fg=p["dim"], font=("Segoe UI", 9)).pack(side="left", padx=2)
         _make_btn(f_in, "Выгрузить", self._handle_full_exit, palette=p, danger=True, ghost=True, compact=True).pack(side="left")
 
         _make_btn(f_in, "Сохранить", self._on_save, palette=p, primary=True).pack(side="right", padx=(6, 0))
-        _make_btn(f_in, "Отмена", self.win.destroy, palette=p).pack(side="right")
+        _make_btn(f_in, "Отмена", self._on_cancel, palette=p).pack(side="right")
 
         _build_micro_credit(foot, p, bg=p["footer_bg"]).pack(fill="x", pady=(0, 8))
 
@@ -2035,11 +2472,21 @@ class SettingsDialog:
             return
         self._capture_combo_values()
         self._theme_pref = pref
-        self._cfg["theme"] = pref
-        if self._on_theme_changed is not None:
-            self._on_theme_changed(pref)
         self._build_ui()
         self._refresh_status()
+
+    def _on_cancel(self) -> None:
+        if self._theme_pref != self._initial_theme_pref:
+            self._theme_pref = self._initial_theme_pref
+            p = get_theme_palette(self._initial_theme_pref)
+            _style_ttk(self.win.master, p)
+        self.win.destroy()
+
+    def _open_lan_qr(self) -> None:
+        if self._on_open_qr is not None:
+            self._on_open_qr()
+        else:
+            LanQrDialog(self.win, self._current_preview_config())
 
     def _copy_tg_link(self) -> None:
         url = tg_proxy_url(self._current_preview_config())
@@ -2093,16 +2540,30 @@ class SettingsDialog:
             traf_s.configure(text=_plural_sockets(conns), fg=p["dim"])
 
             pool_v, pool_s = self._tele_cells["pool"]
-            dh = int(st.get("domains_healthy", 20))
-            dt = int(st.get("domains_total", 20))
-            pool_v.configure(text=f"{dh} / {dt} узлов")
             ns = st.get("network_state", True)
-            if ns is None:
-                pool_s.configure(text="нет локальной сети", fg=p["status_warn"])
-            elif ns is False:
-                pool_s.configure(text="деградация пула", fg=p["status_err"])
+            if st.get("has_custom_worker"):
+                wh = int(st.get("workers_healthy", 0))
+                wt = int(st.get("workers_total", 1))
+                w429 = int(st.get("workers_429", 0))
+                pool_v.configure(text=f"Worker {wh} / {wt}")
+                if ns is None:
+                    pool_s.configure(text="нет локальной сети", fg=p["status_warn"])
+                elif w429 > 0 and wh == 0:
+                    pool_s.configure(text="HTTP 429 → пул CF", fg=p["status_warn"])
+                elif w429 > 0:
+                    pool_s.configure(text=f"{w429} на паузе (429)", fg=p["status_warn"])
+                else:
+                    pool_s.configure(text="свой Worker", fg=p["dim"])
             else:
-                pool_s.configure(text="сеть стабильна", fg=p["dim"])
+                dh = int(st.get("domains_healthy", 20))
+                dt = int(st.get("domains_total", 20))
+                pool_v.configure(text=f"{dh} / {dt} узлов")
+                if ns is None:
+                    pool_s.configure(text="нет локальной сети", fg=p["status_warn"])
+                elif ns is False:
+                    pool_s.configure(text="деградация пула", fg=p["status_err"])
+                else:
+                    pool_s.configure(text="сеть стабильна", fg=p["dim"])
         else:
             err = st.get("err")
             self._status_dot.configure(fg=p["status_err"])
@@ -2280,6 +2741,7 @@ class SettingsDialog:
         mode = self._combo_value(self._mode_combo)
         frag = bool(self.frag_var.get())
         b_desync = bool(self.builtin_desync_var.get())
+        tg_web = bool(self.tg_web_var.get())
         a_tune = bool(self.auto_tune_var.get())
 
         def _worker() -> None:
@@ -2294,6 +2756,7 @@ class SettingsDialog:
                         bypass_mode=bmode,
                         desync_profile=dprof,
                         builtin_desync=b_desync,
+                        tg_web_bypass=tg_web,
                         auto_tune=a_tune,
                         controller=self._controller,
                     )
@@ -2322,9 +2785,9 @@ class SettingsDialog:
     def _on_save(self) -> None:
         host = self.host_var.get().strip()
         try:
-            socket.inet_aton(host)
-        except OSError:
-            HumanizedErrorDialog(self.win, "Некорректный IPv4-адрес локального прокси (например, 127.0.0.1).", theme_pref=self._theme_pref)
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            HumanizedErrorDialog(self.win, "Некорректный IPv4-адрес локального прокси (например, 127.0.0.1 или 0.0.0.0).", theme_pref=self._theme_pref)
             return
 
         try:
@@ -2382,6 +2845,7 @@ class SettingsDialog:
             "pool_size": pool_size,
             "frag_tls": bool(self.frag_var.get()),
             "builtin_desync": bool(self.builtin_desync_var.get()),
+            "tg_web_bypass": bool(self.tg_web_var.get()),
             "auto_tune": bool(self.auto_tune_var.get()),
             "verbose": bool(self.verbose_var.get()),
             "log_max_mb": log_max_mb,
@@ -2391,24 +2855,31 @@ class SettingsDialog:
             "theme": self._theme_pref,
         }
 
+        autostart_err: Optional[str] = None
         if bool(new_cfg["autostart"]) != bool(self._cfg.get("autostart", False)) or new_cfg["autostart"]:
             ok, err = set_autostart_enabled(bool(new_cfg["autostart"]))
             if not ok:
-                HumanizedErrorDialog(self.win, f"Не удалось обновить автозапуск: {err}", theme_pref=self._theme_pref)
+                autostart_err = f"Не удалось обновить автозапуск: {err}"
 
         restart_needed = any(new_cfg.get(k) != self._cfg.get(k) for k in _PROXY_RESTART_KEYS)
         save_config(new_cfg)
+        if self._on_theme_changed is not None and self._theme_pref != self._initial_theme_pref:
+            self._on_theme_changed(self._theme_pref)
         set_verbose_logging(bool(new_cfg["verbose"]))
+        master = self.win.master
         self._on_applied(new_cfg, restart_needed)
         self.win.destroy()
+        if autostart_err and master is not None:
+            HumanizedErrorDialog(master, autostart_err, theme_pref=self._theme_pref)
 
 
 class FreeTGTrayApplication:
     """Lightweight tkinter + native Win32 Tray manager wrapping ProxyController."""
 
-    def __init__(self, cfg: Dict[str, Any]) -> None:
+    def __init__(self, cfg: Dict[str, Any], *, autostart_boot: bool = False) -> None:
         enable_high_dpi()
         self.cfg = cfg
+        self._autostart_boot = autostart_boot
         self.controller = ProxyController()
         self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._exiting = False
@@ -2422,6 +2893,7 @@ class FreeTGTrayApplication:
 
         self._settings_dlg: Optional[SettingsDialog] = None
         self._first_run_dlg: Optional[FirstRunDialog] = None
+        self._lan_qr_dlg: Optional[LanQrDialog] = None
         self._update_dlg: Optional[UpdateDialog] = None
         self._available_update: Optional[UpdateInfo] = None
 
@@ -2432,6 +2904,7 @@ class FreeTGTrayApplication:
             on_activate=lambda: self._post(self._open_settings),
             menu_builder=self._build_tray_menu,
             on_system_shutdown=self._handle_os_shutdown,
+            on_system_resume=self._handle_os_resume,
         )
 
     def _handle_os_shutdown(self) -> None:
@@ -2446,13 +2919,23 @@ class FreeTGTrayApplication:
         except Exception:
             pass
 
+    def _handle_os_resume(self) -> None:
+        """Flush stale sockets & transient cooldowns immediately after OS wake-up."""
+        try:
+            self.controller.handle_system_resume()
+        except Exception:
+            pass
+        self._post(self._sync_tray_indicator)
+
     def _post(self, fn: Callable[[], None]) -> None:
         self._ui_queue.put(fn)
 
     def _pump_ui_queue(self) -> None:
         if self._exiting:
             return
-        while True:
+        # Re-schedule BEFORE running callbacks so a modal dialog never stalls the UI pump
+        self.root.after(100, self._pump_ui_queue)
+        while not self._exiting:
             try:
                 fn = self._ui_queue.get_nowait()
             except queue.Empty:
@@ -2461,8 +2944,18 @@ class FreeTGTrayApplication:
                 fn()
             except Exception:
                 log.exception("UI callback failed")
-        if not self._exiting:
-            self.root.after(100, self._pump_ui_queue)
+
+    def _show_error(self, err: Any, *, allow_dialog: bool = True) -> None:
+        info = err if isinstance(err, HumanizedError) else humanize_error(err)
+        if not allow_dialog:
+            self.tray.show_notification(APP_NAME, f"{info.title}. {info.action}")
+            return
+        parent = (
+            self._settings_dlg.win
+            if (self._settings_dlg is not None and self._settings_dlg.win.winfo_exists())
+            else self.root
+        )
+        HumanizedErrorDialog(parent, info, theme_pref=str(self.cfg.get("theme", "auto")))
 
     def _tooltip_text(self) -> str:
         host = get_link_host(str(self.cfg.get("host", "127.0.0.1")))
@@ -2471,8 +2964,29 @@ class FreeTGTrayApplication:
         state = "работает" if self.controller.is_running() else "остановлен"
         return f"{APP_NAME} v{__version__} — {state}\n{host}:{port} ({domain})"
 
-    def _update_tooltip(self) -> None:
+    def _sync_tray_indicator(self) -> None:
         self.tray.set_tooltip(self._tooltip_text())
+        st = self.controller.get_status_snapshot()
+        if not st.get("running"):
+            self.tray.set_status("err")
+            return
+        ns = st.get("network_state", True)
+        w429 = int(st.get("workers_429", 0))
+        if ns is None or ns is False or (st.get("has_custom_worker") and w429 > 0):
+            self.tray.set_status("warn")
+        elif self._available_update is not None:
+            self.tray.set_status("update")
+        else:
+            self.tray.set_status("ok")
+
+    def _schedule_tray_status_sync(self) -> None:
+        if self._exiting:
+            return
+        self._sync_tray_indicator()
+        self.root.after(5000, self._schedule_tray_status_sync)
+
+    def _update_tooltip(self) -> None:
+        self._sync_tray_indicator()
 
     def _build_tray_menu(self):
         host = get_link_host(str(self.cfg.get("host", "127.0.0.1")))
@@ -2481,6 +2995,7 @@ class FreeTGTrayApplication:
         items = [
             (f"Открыть в Telegram ({host}:{port})", lambda: self._post(lambda: _open_tg_link(self.cfg, self.tray, self.root)), True),
             ("Скопировать ссылку", lambda: self._post(self._on_copy_link), False),
+            ("Подключить телефон (Wi-Fi / QR)...", lambda: self._post(self._open_lan_qr), False),
         ]
         if self._available_update is not None:
             upd = self._available_update
@@ -2512,7 +3027,7 @@ class FreeTGTrayApplication:
                 os.startfile(str(LOG_FILE))
                 return
             except Exception as exc:
-                show_native_info(humanize_error(exc).format_plain(include_technical=True), f"{APP_NAME} — Ошибка", error=True)
+                self._show_error(exc)
         else:
             show_native_info("Файл логов ещё не создан.", APP_NAME)
 
@@ -2523,6 +3038,65 @@ class FreeTGTrayApplication:
             else self.root
         )
         ErrorGuideDialog(parent, self.cfg)
+
+    def _toggle_lan_access(self, enabled: bool) -> Tuple[bool, Optional[str]]:
+        new_host = "0.0.0.0" if enabled else "127.0.0.1"
+        if str(self.cfg.get("host", "127.0.0.1")).strip() == new_host and self.controller.is_running():
+            return True, None
+        prev_host = self.cfg.get("host", "127.0.0.1")
+        self.cfg["host"] = new_host
+        ok, err = self.controller.restart(self.cfg)
+        if not ok:
+            self.cfg["host"] = prev_host
+            self.controller.start(self.cfg)
+            self._sync_tray_indicator()
+            return False, err
+        save_config(self.cfg)
+        self.controller.update_watch_config(self.cfg)
+        if self._settings_dlg is not None and self._settings_dlg.win.winfo_exists():
+            self._settings_dlg._cfg["host"] = new_host
+            self._settings_dlg.host_var.set(new_host)
+        self._sync_tray_indicator()
+        return True, None
+
+    def _open_lan_qr(self) -> None:
+        if self._lan_qr_dlg is not None and self._lan_qr_dlg.win.winfo_exists():
+            self._lan_qr_dlg.win.deiconify()
+            self._lan_qr_dlg.win.lift()
+            self._lan_qr_dlg.win.focus_force()
+            return
+        parent = (
+            self._settings_dlg.win
+            if (self._settings_dlg is not None and self._settings_dlg.win.winfo_exists())
+            else self.root
+        )
+        self._lan_qr_dlg = LanQrDialog(parent, self.cfg, on_toggle_lan=self._toggle_lan_access)
+        self._lan_qr_dlg.win.lift()
+
+    def _apply_first_run_port(self, new_port: int) -> Tuple[bool, Optional[str]]:
+        prev_port = int(self.cfg.get("port", 1080))
+        self.cfg["port"] = int(new_port)
+        ok, err = self.controller.restart(self.cfg)
+        if not ok:
+            self.cfg["port"] = prev_port
+            self.controller.start(self.cfg)
+            self._sync_tray_indicator()
+            return False, err
+        save_config(self.cfg)
+        self.controller.update_watch_config(self.cfg)
+        if self._settings_dlg is not None and self._settings_dlg.win.winfo_exists():
+            self._settings_dlg._cfg["port"] = int(new_port)
+            self._settings_dlg.port_var.set(str(new_port))
+        self._sync_tray_indicator()
+        self.controller.run_auto_tune_async(
+            self.cfg,
+            on_notice=lambda msg: self._post(lambda: self._on_autotune_notice(msg)),
+        )
+        self.controller.start_zapret_watcher(
+            self.cfg,
+            on_notice=lambda msg: self._post(lambda: self._on_autotune_notice(msg)),
+        )
+        return True, None
 
     def _on_toggle_server_clicked(self) -> None:
         if self.controller.is_running():
@@ -2538,7 +3112,7 @@ class FreeTGTrayApplication:
     def _start_server_background(self) -> None:
         ok, err = self.controller.start(
             self.cfg,
-            on_error=lambda msg: self._post(lambda: show_native_info(humanize_error(msg).format_plain(include_technical=True), f"{APP_NAME} — Ошибка", error=True)),
+            on_error=lambda msg: self._post(lambda: self._show_error(msg)),
         )
         self._post(lambda: self._on_restart_finished(ok, err or ""))
 
@@ -2548,20 +3122,20 @@ class FreeTGTrayApplication:
     def _restart_background(self) -> None:
         ok, err = self.controller.restart(
             self.cfg,
-            on_error=lambda msg: self._post(lambda: show_native_info(humanize_error(msg).format_plain(include_technical=True), f"{APP_NAME} — Ошибка", error=True)),
+            on_error=lambda msg: self._post(lambda: self._show_error(msg)),
         )
         self._post(lambda: self._on_restart_finished(ok, err or ""))
 
     def _on_restart_finished(self, ok: bool, err: str) -> None:
-        self._update_tooltip()
+        self._sync_tray_indicator()
         if ok:
             self.controller.run_auto_tune_async(
                 self.cfg,
-                on_notice=lambda new_cfg, msg: self._post(lambda: self._on_autotune_notice(new_cfg, msg)),
+                on_notice=lambda msg: self._post(lambda: self._on_autotune_notice(msg)),
             )
             self.controller.start_zapret_watcher(
                 self.cfg,
-                on_notice=lambda new_cfg, msg: self._post(lambda: self._on_autotune_notice(new_cfg, msg)),
+                on_notice=lambda msg: self._post(lambda: self._on_autotune_notice(msg)),
             )
             host = get_link_host(str(self.cfg.get("host", "127.0.0.1")))
             port = int(self.cfg.get("port", 1080))
@@ -2569,16 +3143,12 @@ class FreeTGTrayApplication:
         elif err == "Сервер полностью остановлен":
             self.tray.show_notification(APP_NAME, "Сервер и встроенный zapret2 остановлены.")
 
-    def _on_autotune_notice(self, new_cfg: object, msg: str) -> None:
-        if isinstance(new_cfg, dict):
-            self.cfg = new_cfg
-            self.controller.update_watch_config(self.cfg)
-        self._update_tooltip()
+    def _on_autotune_notice(self, msg: str) -> None:
+        self._sync_tray_indicator()
         self.tray.show_notification(APP_NAME, msg)
 
     def _on_theme_changed(self, theme_pref: str) -> None:
         self.cfg["theme"] = theme_pref
-        save_config(self.cfg)
         p = get_theme_palette(theme_pref)
         self.root.configure(bg=p["bg"])
         _style_ttk(self.root, p)
@@ -2598,6 +3168,7 @@ class FreeTGTrayApplication:
             on_toggle_server=self._on_toggle_server_clicked,
             on_full_exit=self._on_exit,
             on_open_guide=lambda: self._open_first_run(force=True),
+            on_open_qr=self._open_lan_qr,
             on_theme_changed=self._on_theme_changed,
             available_update=self._available_update,
             on_open_update=self._open_update_dialog,
@@ -2607,11 +3178,13 @@ class FreeTGTrayApplication:
 
     def _set_available_update(self, info: UpdateInfo) -> None:
         self._available_update = info
+        self._sync_tray_indicator()
 
     def _skip_update_version(self, tag: str) -> None:
         self.cfg["skipped_update_tag"] = tag
         save_config(self.cfg)
         self._available_update = None
+        self._sync_tray_indicator()
 
     def _open_update_dialog(self, info: UpdateInfo) -> None:
         if self._update_dlg is not None and self._update_dlg.win.winfo_exists():
@@ -2652,11 +3225,7 @@ class FreeTGTrayApplication:
     ) -> None:
         if err:
             if manual:
-                show_native_info(
-                    humanize_error(f"Не удалось проверить обновления: {err}").format_plain(include_technical=True),
-                    APP_NAME,
-                    error=True,
-                )
+                self._show_error(f"Не удалось проверить обновления: {err}")
             return
         if info is None:
             if manual:
@@ -2665,6 +3234,7 @@ class FreeTGTrayApplication:
         if not manual and info.tag == self.cfg.get("skipped_update_tag", ""):
             return
         self._available_update = info
+        self._sync_tray_indicator()
         if self._settings_dlg is not None and self._settings_dlg.win.winfo_exists():
             self._settings_dlg._show_update_banner(info)
         if manual:
@@ -2679,13 +3249,13 @@ class FreeTGTrayApplication:
     def _on_settings_applied(self, new_cfg: Dict[str, Any], restart_needed: bool) -> None:
         self.cfg = new_cfg
         self.controller.update_watch_config(self.cfg)
-        self._update_tooltip()
+        self._sync_tray_indicator()
         if restart_needed:
             self._on_restart_clicked()
         else:
             self.tray.show_notification(APP_NAME, "Настройки сохранены.")
 
-    def _open_first_run(self, *, force: bool = False) -> None:
+    def _open_first_run(self, *, force: bool = False, port_notice: str = "") -> None:
         ensure_dirs()
         if not force and FIRST_RUN_MARKER.exists():
             return
@@ -2694,7 +3264,13 @@ class FreeTGTrayApplication:
             self._first_run_dlg.win.lift()
             self._first_run_dlg.win.focus_force()
             return
-        dlg = FirstRunDialog(self.root, self.cfg)
+        dlg = FirstRunDialog(
+            self.root,
+            self.cfg,
+            controller=self.controller,
+            on_port_changed=self._apply_first_run_port,
+            port_notice=port_notice,
+        )
         self._first_run_dlg = dlg
         self.root.wait_window(dlg.win)
         if dlg.accepted and dlg.dont_show_again:
@@ -2709,7 +3285,7 @@ class FreeTGTrayApplication:
         self._exiting = True
         log.info("Exiting FreeTG tray application")
         self.tray.stop()
-        for dlg in (self._settings_dlg, self._first_run_dlg, self._update_dlg):
+        for dlg in (self._settings_dlg, self._first_run_dlg, self._lan_qr_dlg, self._update_dlg):
             if dlg is not None:
                 try:
                     if dlg.win.winfo_exists():
@@ -2726,35 +3302,89 @@ class FreeTGTrayApplication:
         except Exception:
             pass
 
-    def run(self) -> int:
-        self.tray.start()
-        ok, err = self.controller.start(
-            self.cfg,
-            on_error=lambda msg: self._post(lambda: show_native_info(humanize_error(msg).format_plain(include_technical=True), f"{APP_NAME} — Ошибка", error=True)),
-        )
-        self._update_tooltip()
+    def _start_with_autostart_retries(self) -> None:
+        """Soft background startup for --autostart so Windows boot doesn't flash error popups."""
+        def _worker() -> None:
+            ok = False
+            err: Optional[str] = None
+            for attempt in range(3):
+                ok, err = self.controller.start(self.cfg)
+                if ok:
+                    break
+                time.sleep(2.0)
+            self._post(lambda: self._on_boot_start_done(ok, err))
 
+        threading.Thread(target=_worker, daemon=True, name="freetg-boot-start").start()
+
+    def _on_boot_start_done(self, ok: bool, err: Optional[str]) -> None:
+        self._sync_tray_indicator()
         if ok:
             self.controller.run_auto_tune_async(
                 self.cfg,
-                on_notice=lambda new_cfg, msg: self._post(lambda: self._on_autotune_notice(new_cfg, msg)),
+                on_notice=lambda msg: self._post(lambda: self._on_autotune_notice(msg)),
             )
             self.controller.start_zapret_watcher(
                 self.cfg,
-                on_notice=lambda new_cfg, msg: self._post(lambda: self._on_autotune_notice(new_cfg, msg)),
+                on_notice=lambda msg: self._post(lambda: self._on_autotune_notice(msg)),
             )
-            if not FIRST_RUN_MARKER.exists():
-                self.root.after(250, lambda: self._open_first_run(force=True))
-            else:
-                host = get_link_host(str(self.cfg.get("host", "127.0.0.1")))
-                port = int(self.cfg.get("port", 1080))
-                self.tray.show_notification(APP_NAME, f"Прокси запущен: {host}:{port}")
         elif err:
-            self.root.after(200, self._open_settings)
+            self._show_error(err, allow_dialog=False)
+
+    def run(self) -> int:
+        self.tray.start()
+        is_first_run = not FIRST_RUN_MARKER.exists()
+        port_notice = ""
+
+        # On first run, pre-check default port and seamlessly auto-select a free port if occupied
+        if is_first_run:
+            host = str(self.cfg.get("host", "127.0.0.1")).strip() or "127.0.0.1"
+            desired_port = int(self.cfg.get("port", 1080))
+            if not is_port_available(host, desired_port):
+                owner = get_port_owner_process(desired_port)
+                who = f" ({owner[1]})" if owner else ""
+                free_port = find_free_port(host, preferred=(1088, 1081, 8443, 1443, 10808, 2080))
+                self.cfg["port"] = free_port
+                save_config(self.cfg)
+                port_notice = (
+                    f"Порт {desired_port} занят другой программой{who} — автоматически выбран свободный порт {free_port}. "
+                    "Вы можете сменить его ниже."
+                )
+                log.info("First run: port %d busy%s, auto-selected free port %d", desired_port, who, free_port)
+
+        if self._autostart_boot and not is_first_run:
+            self._start_with_autostart_retries()
+        else:
+            ok, err = self.controller.start(
+                self.cfg,
+                on_error=None if is_first_run else (lambda msg: self._post(lambda: self._show_error(msg))),
+            )
+            self._sync_tray_indicator()
+
+            if ok:
+                self.controller.run_auto_tune_async(
+                    self.cfg,
+                    on_notice=lambda msg: self._post(lambda: self._on_autotune_notice(msg)),
+                )
+                self.controller.start_zapret_watcher(
+                    self.cfg,
+                    on_notice=lambda msg: self._post(lambda: self._on_autotune_notice(msg)),
+                )
+                if is_first_run:
+                    self.root.after(200, lambda: self._open_first_run(force=True, port_notice=port_notice))
+                else:
+                    host = get_link_host(str(self.cfg.get("host", "127.0.0.1")))
+                    port = int(self.cfg.get("port", 1080))
+                    self.tray.show_notification(APP_NAME, f"Прокси запущен: {host}:{port}")
+            elif is_first_run:
+                fail_note = port_notice or "Не удалось занять выбранный порт — укажите свободный порт ниже и нажмите «Применить»."
+                self.root.after(200, lambda: self._open_first_run(force=True, port_notice=fail_note))
+            elif err:
+                self.root.after(200, self._open_settings)
 
         if self.cfg.get("check_updates", True):
             self.root.after(AUTO_UPDATE_INITIAL_DELAY_MS, self._schedule_periodic_update_check)
 
+        self.root.after(5000, self._schedule_tray_status_sync)
         self.root.after(100, self._pump_ui_queue)
         self.root.mainloop()
         self.tray.stop()
@@ -2763,7 +3393,7 @@ class FreeTGTrayApplication:
         return 0
 
 
-def run_tray_main() -> int:
+def run_tray_main(*, autostart_boot: bool = False) -> int:
     if sys.platform == "win32":
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("FreeTG.Proxy.App")
@@ -2771,7 +3401,8 @@ def run_tray_main() -> int:
             pass
 
     if not acquire_single_instance_mutex():
-        show_native_info("Приложение FreeTG уже запущено, проверьте системный трей.", APP_NAME)
+        if not autostart_boot:
+            show_native_info("Приложение FreeTG уже запущено, проверьте системный трей.", APP_NAME)
         return 0
 
     try:
@@ -2781,8 +3412,11 @@ def run_tray_main() -> int:
             log_max_mb=float(cfg.get("log_max_mb", 5)),
         )
         save_config(cfg)
-        log.info("Starting %s v%s (AES=%s, UI=tkinter)", APP_NAME, __version__, AES_BACKEND_NAME)
-        tray_app = FreeTGTrayApplication(cfg)
+        log.info(
+            "Starting %s v%s (AES=%s, UI=tkinter, autostart=%s)",
+            APP_NAME, __version__, AES_BACKEND_NAME, autostart_boot,
+        )
+        tray_app = FreeTGTrayApplication(cfg, autostart_boot=autostart_boot)
         return tray_app.run()
     finally:
         release_single_instance_mutex()

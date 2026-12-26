@@ -111,7 +111,7 @@ class CryptoUnitTests(unittest.TestCase):
                 self.assertEqual(parsed.proto_tag, tag)
 
     def test_public_pool_defaults_and_domain_parsing(self):
-        self.assertEqual(__version__, "0.6.0")
+        self.assertEqual(__version__, "0.7.0")
         self.assertEqual(DEFAULT_WORKER_DOMAIN, "")
         self.assertEqual(parse_worker_domains(""), [])
         self.assertEqual(
@@ -285,11 +285,21 @@ class CryptoUnitTests(unittest.TestCase):
                 if prof == "z2_disorder_only":
                     self.assertNotIn("fake:blob", joined)
             doms_txt = (td / "cf_domains.txt").read_text(encoding="ascii")
-            self.assertIn("proxy.example.com", doms_txt)
-            self.assertNotIn("my.workers.dev", doms_txt)  # covered by workers.dev
+            dom_lines = set(doms_txt.splitlines())
+            self.assertIn("proxy.example.com", dom_lines)
+            self.assertIn("lovetrue.co.uk", dom_lines)
+            self.assertNotIn("co.uk", dom_lines)  # never intercept entire UK TLD
+            self.assertNotIn("my.workers.dev", dom_lines)  # covered by workers.dev
+            self.assertNotIn("webappinternal.telegram.org", dom_lines)
 
-            args_v1 = _build_zapret1_args(td, "proxy.example.com")
+            _build_zapret2_args(td, "proxy.example.com", ZAPRET2_PROFILE_ORDER[0], include_tg_web=True)
+            dom_lines_web = set((td / "cf_domains.txt").read_text(encoding="ascii").splitlines())
+            self.assertIn("webappinternal.telegram.org", dom_lines_web)
+            self.assertIn("telegram.org", dom_lines_web)
+
+            args_v1 = _build_zapret1_args(td, "proxy.example.com", include_tg_web=True)
             self.assertIn("--dpi-desync", args_v1)
+            self.assertIn("--hostlist", args_v1)
 
         from freetg.desync import check_winws_environment
         self.assertIsInstance(check_winws_environment(), list)
@@ -305,6 +315,7 @@ class CryptoUnitTests(unittest.TestCase):
             ErrorGuideDialog,
             FirstRunDialog,
             HumanizedErrorDialog,
+            LanQrDialog,
             ProxyController,
             SettingsDialog,
             UpdateDialog,
@@ -315,24 +326,40 @@ class CryptoUnitTests(unittest.TestCase):
         root.withdraw()
         try:
             ctrl = ProxyController()
-            fr = FirstRunDialog(root, dict(DEFAULT_CONFIG))
-            fr.win.geometry("380x460")
+            port_events = []
+            fr = FirstRunDialog(
+                root,
+                dict(DEFAULT_CONFIG),
+                controller=ctrl,
+                on_port_changed=lambda p: (port_events.append(p), (True, None))[1],
+                port_notice="Порт 1080 занят — выбран свободный 1088",
+            )
+            fr.win.geometry("400x520")
             fr.win.update()
-            self.assertGreaterEqual(fr.win.winfo_width(), 380)
+            self.assertGreaterEqual(fr.win.winfo_width(), 400)
+            fr._set_and_apply_port(1088)
+            self.assertEqual(port_events, [1088])
+            self.assertIn("port=1088", fr._url_entry.get())
+            self.assertEqual(fr._manual_entries["port"].get(), "1088")
             fr.win.destroy()
+
+            qr_dlg = LanQrDialog(root, dict(DEFAULT_CONFIG))
+            qr_dlg.win.update()
+            self.assertGreaterEqual(qr_dlg.win.winfo_width(), 380)
+            qr_dlg.win.destroy()
 
             sd = SettingsDialog(root, dict(DEFAULT_CONFIG), ctrl, lambda c, r: None)
             self.assertIn("windivert1", [k for k, _ in sd._bypass_items])
             sd.win.geometry("380x440")
             sd.win.update()
             self.assertGreaterEqual(sd.win.winfo_width(), 380)
-            # Live theme switch smoke test (light -> dark -> auto)
+            # Live theme switch smoke test + cancel reverts theme
             sd._select_theme("light")
             self.assertEqual(sd._p["name"], "light")
             sd._select_theme("dark")
             self.assertEqual(sd._p["name"], "dark")
-            sd._select_theme("auto")
-            sd.win.destroy()
+            sd._on_cancel()
+            self.assertEqual(sd._theme_pref, "auto")
 
             eg = ErrorGuideDialog(root, dict(DEFAULT_CONFIG))
             eg.win.update()
@@ -393,16 +420,18 @@ class CryptoUnitTests(unittest.TestCase):
         self.assertIn("429", humanize_error("HTTP 429 rate limit").reason)
         self.assertIn("SHA-256", humanize_error("SHA-256 mismatch").title)
 
-        # Log redaction hides secret, personal worker, and Windows user path
+        # Log redaction hides secret (case-insensitive), personal worker, and Windows user path
         sec = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
         fake_win_path = "C:" + "\\Us" + "ers\\alice_test\\AppData\\Roaming\\FreeTG\\proxy.log"
         sample_log = (
             f"Connect link: tg://proxy?server=127.0.0.1&port=1080&secret=dd{sec}\n"
+            f"Upper key: {sec.upper()}\n"
             f"Path: {fake_win_path}\n"
             "Worker: mynode.aliceacct.workers.dev\n"
         )
         red = redact_log_text(sample_log, secrets=[sec], worker_domains=["mynode.aliceacct.workers.dev"], username="alice_test")
         self.assertNotIn(sec, red)
+        self.assertNotIn(sec.upper(), red)
         self.assertNotIn("alice_test", red)
         self.assertNotIn("mynode.aliceacct.workers.dev", red)
         self.assertIn("<REDACTED_SECRET>", red)
@@ -421,6 +450,89 @@ class CryptoUnitTests(unittest.TestCase):
             self.assertEqual(sums["freetg.exe"], expected)
             self.assertTrue(verify_file_sha256(fp, expected))
             self.assertFalse(verify_file_sha256(fp, "0" * 64))
+
+    def test_v070_ports_qr_pool0_worker_health_and_config_backup(self):
+        import socket
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from freetg import app_config
+        from freetg.app_config import (
+            autostart_command,
+            find_free_port,
+            get_port_owner_process,
+            is_port_available,
+            tg_proxy_url,
+        )
+        from freetg.qr import encode_qr_matrix
+
+        # Port availability & owner process check against a live bound ephemeral socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen(1)
+            busy_port = s.getsockname()[1]
+            self.assertFalse(is_port_available("127.0.0.1", busy_port))
+            free_p = find_free_port("127.0.0.1", preferred=(busy_port,))
+            self.assertNotEqual(free_p, busy_port)
+            self.assertTrue(is_port_available("127.0.0.1", free_p))
+            owner = get_port_owner_process(busy_port)
+            if owner is not None:
+                self.assertEqual(owner[0], os.getpid())
+
+        # Autostart command includes --autostart flag
+        self.assertIn("--autostart", autostart_command())
+
+        # Pool size 0 must stay 0 and not schedule background sockets
+        pool0 = DcCarouselPool("", mode="v1", pool_size=0)
+        self.assertEqual(pool0.pool_size, 0)
+        pool0._schedule_stream_refill(2, False)
+        self.assertEqual(len(pool0._refill_tasks), 0)
+
+        # Custom worker health & HTTP 429 reporting + live RTT update
+        pool_w = DcCarouselPool("w1.example.com, w2.example.com", mode="v1", pool_size=1)
+        pool_w._mark_worker_rate_limited("w1.example.com")
+        pool_w.record_live_rtt(0.037, dc=4)
+        hw = pool_w.get_pool_health()
+        self.assertTrue(hw["has_custom_worker"])
+        self.assertEqual(hw["workers_total"], 2)
+        self.assertEqual(hw["workers_healthy"], 1)
+        self.assertEqual(hw["workers_429"], 1)
+        self.assertEqual(hw["last_rtt_ms"], 37)
+        self.assertEqual(hw["last_dc"], 4)
+
+        # QR encoder produces valid square matrix with standard 7x7 finder patterns
+        uri = tg_proxy_url({"host": "0.0.0.0", "port": 1088, "secret": DEFAULT_SECRET}, host_override="192.168.1.50")
+        self.assertIn("server=192.168.1.50&port=1088", uri)
+        mat = encode_qr_matrix(uri)
+        n = len(mat)
+        self.assertGreaterEqual(n, 33)
+        self.assertTrue(all(len(row) == n for row in mat))
+        # Check top-left finder outer border + center 3x3
+        self.assertTrue(all(mat[0][c] for c in range(7)))
+        self.assertTrue(all(mat[6][c] for c in range(7)))
+        self.assertTrue(mat[3][3] and not mat[1][1])
+        # Check dark module at (n - 8, 8)
+        self.assertTrue(mat[n - 8][8])
+
+        # Atomic config backup recovery preserves MTProto secret when config.json is corrupted
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            cfg_file = td / "config.json"
+            bak_file = td / "config.json.bak"
+            with patch.object(app_config, "APP_DIR", td), \
+                 patch.object(app_config, "CONFIG_FILE", cfg_file), \
+                 patch.object(app_config, "CONFIG_BACKUP_FILE", bak_file):
+                orig = dict(app_config.DEFAULT_CONFIG)
+                orig["secret"] = "11223344556677889900aabbccddeeff"
+                orig["port"] = 1088
+                app_config.save_config(orig)
+                orig["port"] = 1089
+                app_config.save_config(orig)
+                self.assertTrue(bak_file.exists())
+                # Corrupt primary config.json
+                cfg_file.write_text("{broken json", encoding="utf-8")
+                restored = app_config.load_config()
+                self.assertEqual(restored["secret"], "11223344556677889900aabbccddeeff")
 
     def test_updater_version_comparison_and_payload(self):
         self.assertGreater(parse_version("v0.3.0"), parse_version("0.3.0-z2lite"))

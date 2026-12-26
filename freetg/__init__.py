@@ -1,3 +1,3 @@
-"""FreeTG: Ephemeral Carousel MTProto Proxy bypassing TSPU per-connection freezes."""
+"""FreeTG — Ephemeral Multi-IP Cloudflare Carousel MTProto Proxy."""
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"

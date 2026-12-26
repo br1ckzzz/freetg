@@ -253,22 +253,37 @@ def schedule_windows_self_replace(
     pid = int(parent_pid or os.getpid())
     bak_exe = current_exe.with_suffix(".exe.old")
     bat_path = Path(tempfile.gettempdir()) / f"freetg_update_{pid}.cmd"
+    # Use chcp 65001 + UTF-8 so Cyrillic and arbitrary Unicode folder names work cleanly in cmd.exe
     script = (
         "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
         "setlocal\r\n"
         f'set "PID={pid}"\r\n'
         f'set "SRC={new_exe}"\r\n'
         f'set "DST={current_exe}"\r\n'
         f'set "BAK={bak_exe}"\r\n'
+        "set /a WAITS=0\r\n"
         ":waitloop\r\n"
         'tasklist /FI "PID eq %PID%" 2>nul | find "%PID%" >nul\r\n'
         "if not errorlevel 1 (\r\n"
-        "  ping -n 2 127.0.0.1 >nul\r\n"
-        "  goto waitloop\r\n"
+        "  set /a WAITS+=1\r\n"
+        "  if %WAITS% LSS 40 (\r\n"
+        "    ping -n 2 127.0.0.1 >nul\r\n"
+        "    goto waitloop\r\n"
+        "  )\r\n"
         ")\r\n"
+        "set /a TRIES=0\r\n"
+        ":swaploop\r\n"
         'if exist "%BAK%" del /f /q "%BAK%" >nul 2>&1\r\n'
         'if exist "%DST%" move /y "%DST%" "%BAK%" >nul 2>&1\r\n'
         'move /y "%SRC%" "%DST%" >nul 2>&1\r\n'
+        'if not exist "%DST%" (\r\n'
+        "  set /a TRIES+=1\r\n"
+        "  if %TRIES% LSS 6 (\r\n"
+        "    ping -n 2 127.0.0.1 >nul\r\n"
+        "    goto swaploop\r\n"
+        "  )\r\n"
+        ")\r\n"
         'if exist "%DST%" (\r\n'
         '  start "" "%DST%"\r\n'
         '  if exist "%BAK%" del /f /q "%BAK%" >nul 2>&1\r\n'
@@ -278,7 +293,7 @@ def schedule_windows_self_replace(
         'del /f /q "%~f0" >nul 2>&1\r\n'
     )
     try:
-        bat_path.write_text(script, encoding="cp1251", errors="replace")
+        bat_path.write_text(script, encoding="utf-8")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
         subprocess.Popen(
             ["cmd.exe", "/c", str(bat_path)],

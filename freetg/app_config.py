@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes as wintypes
 import json
 import logging
 import os
 import shutil
+import socket
 import sys
+import tempfile
 from copy import deepcopy
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 from .crypto import normalize_secret
 from .server import DEFAULT_SECRET, DEFAULT_WORKER_DOMAIN, FreeTGConfig
@@ -36,6 +40,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "pool_size": 3,
     "frag_tls": False,
     "builtin_desync": True,
+    "tg_web_bypass": False,
     "auto_tune": True,
     "verbose": False,
     "log_max_mb": 5,
@@ -127,7 +132,9 @@ def _app_dir() -> Path:
 
 
 APP_DIR = _app_dir()
+IS_PORTABLE = (APP_DIR.name == PORTABLE_DIR_NAME)
 CONFIG_FILE = APP_DIR / "config.json"
+CONFIG_BACKUP_FILE = APP_DIR / "config.json.bak"
 LOG_FILE = APP_DIR / "proxy.log"
 FIRST_RUN_MARKER = APP_DIR / ".first_run_done"
 
@@ -161,19 +168,38 @@ def sanitize_worker_domain(raw: str) -> str:
     return ", ".join(parse_worker_domains(raw))
 
 
+def _read_config_json(path: Path) -> Optional[Dict[str, Any]]:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            for key, default_val in DEFAULT_CONFIG.items():
+                data.setdefault(key, deepcopy(default_val))
+            return data
+    except Exception:
+        return None
+    return None
+
+
 def load_config() -> Dict[str, Any]:
     ensure_dirs()
-    cfg: Optional[Dict[str, Any]] = None
-    if CONFIG_FILE.exists():
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                for key, default_val in DEFAULT_CONFIG.items():
-                    data.setdefault(key, deepcopy(default_val))
-                cfg = data
-        except Exception:
-            cfg = None
+    cfg = _read_config_json(CONFIG_FILE)
+    if cfg is None and CONFIG_BACKUP_FILE.exists():
+        cfg = _read_config_json(CONFIG_BACKUP_FILE)
+        if cfg is not None:
+            logging.getLogger("freetg.config").warning(
+                "Primary config.json was corrupted; restored from %s", CONFIG_BACKUP_FILE.name
+            )
+            try:
+                save_config(cfg)
+            except OSError:
+                pass
     if cfg is None:
+        if CONFIG_FILE.exists():
+            logging.getLogger("freetg.config").warning(
+                "config.json could not be parsed and no valid backup exists; generating fresh config"
+            )
         cfg = deepcopy(DEFAULT_CONFIG)
         cfg["secret"] = os.urandom(16).hex()
     cfg["autostart"] = is_autostart_enabled()
@@ -181,11 +207,35 @@ def load_config() -> Dict[str, Any]:
 
 
 def save_config(cfg: Dict[str, Any]) -> None:
+    """Atomically persist config.json and maintain a .bak copy to protect the MTProto secret."""
     ensure_dirs()
-    CONFIG_FILE.write_text(
-        json.dumps(cfg, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    payload = json.dumps(cfg, indent=2, ensure_ascii=False)
+    if CONFIG_FILE.exists():
+        try:
+            existing = CONFIG_FILE.read_text(encoding="utf-8")
+            if existing.strip().startswith("{"):
+                CONFIG_BACKUP_FILE.write_text(existing, encoding="utf-8")
+        except OSError:
+            pass
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".config_", suffix=".tmp", dir=str(APP_DIR))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(str(tmp_path), str(CONFIG_FILE))
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def to_freetg_config(cfg: Dict[str, Any], *, stats_interval: float = 30.0) -> FreeTGConfig:
@@ -235,14 +285,160 @@ def get_link_host(host: str) -> str:
     return cleaned
 
 
-def tg_proxy_url(cfg: Dict[str, Any]) -> str:
-    host = get_link_host(str(cfg.get("host", DEFAULT_CONFIG["host"])))
+def tg_proxy_url(cfg: Dict[str, Any], *, host_override: Optional[str] = None) -> str:
+    host = get_link_host(host_override if host_override is not None else str(cfg.get("host", DEFAULT_CONFIG["host"])))
     port = int(cfg.get("port", DEFAULT_CONFIG["port"]))
     try:
         secret = normalize_secret(str(cfg.get("secret", DEFAULT_CONFIG["secret"]))).hex()
     except ValueError:
         secret = DEFAULT_SECRET
     return f"tg://proxy?server={host}&port={port}&secret=dd{secret}"
+
+
+def is_port_available(host: str, port: int) -> bool:
+    """Return True if (host, port) can be bound right now on TCP IPv4."""
+    if not (1 <= int(port) <= 65535):
+        return False
+    bind_host = (host or "127.0.0.1").strip() or "127.0.0.1"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                except OSError:
+                    pass
+            sock.bind((bind_host, int(port)))
+            return True
+    except OSError:
+        return False
+
+
+def find_free_port(
+    host: str = "127.0.0.1",
+    preferred: Iterable[int] = (1080, 1088, 1081, 8443, 1443, 10808, 2080),
+) -> int:
+    """Return the first available preferred port, or an OS-assigned ephemeral port."""
+    bind_host = (host or "127.0.0.1").strip() or "127.0.0.1"
+    for p in preferred:
+        if is_port_available(bind_host, p):
+            return int(p)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind((bind_host, 0))
+            return int(sock.getsockname()[1])
+    except OSError:
+        return 1088
+
+
+def detect_local_lan_ip() -> Optional[str]:
+    """Best-effort detection of the primary private LAN IPv4 address (no packets sent)."""
+    for probe in (("1.1.1.1", 80), ("8.8.8.8", 80), ("192.168.1.1", 80)):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(probe)
+                ip = s.getsockname()[0]
+                if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                    return ip
+        except OSError:
+            continue
+    return None
+
+
+def _process_name_by_pid(pid: int) -> Optional[str]:
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    kernel32 = ctypes.windll.kernel32
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if hproc:
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            size = wintypes.DWORD(len(buf))
+            if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value)
+        except Exception:
+            pass
+        finally:
+            kernel32.CloseHandle(hproc)
+    # Fallback via Toolhelp snapshot (works for elevated processes too)
+    try:
+        class _PE32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if snap and snap != ctypes.c_void_p(-1).value:
+            try:
+                entry = _PE32W()
+                entry.dwSize = ctypes.sizeof(_PE32W)
+                ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+                while ok:
+                    if int(entry.th32ProcessID) == int(pid):
+                        return str(entry.szExeFile)
+                    ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+            finally:
+                kernel32.CloseHandle(snap)
+    except Exception:
+        pass
+    return None
+
+
+def get_port_owner_process(port: int) -> Optional[Tuple[int, str]]:
+    """Return (pid, exe_name) of the Windows process listening on TCP IPv4 `port`, or None."""
+    if sys.platform != "win32" or not (1 <= int(port) <= 65535):
+        return None
+    try:
+        iphlpapi = ctypes.windll.iphlpapi
+        AF_INET = 2
+        TCP_TABLE_OWNER_PID_LISTENER = 3
+        MIB_TCP_STATE_LISTEN = 2
+
+        class _MIB_TCPROW_OWNER_PID(ctypes.Structure):
+            _fields_ = [
+                ("dwState", wintypes.DWORD),
+                ("dwLocalAddr", wintypes.DWORD),
+                ("dwLocalPort", wintypes.DWORD),
+                ("dwRemoteAddr", wintypes.DWORD),
+                ("dwRemotePort", wintypes.DWORD),
+                ("dwOwningPid", wintypes.DWORD),
+            ]
+
+        size = wintypes.DWORD(0)
+        iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)
+        if size.value <= 4:
+            return None
+        buf = (ctypes.c_ubyte * (size.value + 1024))()
+        size.value = len(buf)
+        res = iphlpapi.GetExtendedTcpTable(
+            ctypes.byref(buf), ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0
+        )
+        if res != 0:
+            return None
+        num_entries = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD)).contents.value
+        row_size = ctypes.sizeof(_MIB_TCPROW_OWNER_PID)
+        base_addr = ctypes.addressof(buf) + ctypes.sizeof(wintypes.DWORD)
+        for i in range(num_entries):
+            row = _MIB_TCPROW_OWNER_PID.from_address(base_addr + i * row_size)
+            if row.dwState != MIB_TCP_STATE_LISTEN:
+                continue
+            local_port = socket.ntohs(row.dwLocalPort & 0xFFFF)
+            if local_port == int(port):
+                pid = int(row.dwOwningPid)
+                name = _process_name_by_pid(pid) or f"PID {pid}"
+                return pid, name
+    except Exception:
+        return None
+    return None
 
 
 def set_verbose_logging(verbose: bool) -> None:
@@ -299,15 +495,21 @@ def setup_logging(
     set_verbose_logging(verbose)
 
 
-def autostart_command() -> str:
+def autostart_command(*, include_autostart_flag: bool = True) -> str:
     """Return the Windows Run registry command string for FreeTG."""
+    extra_flags = []
+    if IS_PORTABLE:
+        extra_flags.append("--portable")
+    if include_autostart_flag:
+        extra_flags.append("--autostart")
+    suffix = (" " + " ".join(extra_flags)) if extra_flags else ""
     if IS_FROZEN:
-        return f'"{Path(sys.executable).resolve()}"'
+        return f'"{Path(sys.executable).resolve()}"{suffix}'
     exe_path = Path(sys.executable).resolve()
     pythonw = exe_path.with_name("pythonw.exe")
     launcher = pythonw if pythonw.exists() else exe_path
     script = (PROJECT_ROOT / "windows_app.py").resolve()
-    return f'"{launcher}" "{script}"'
+    return f'"{launcher}" "{script}"{suffix}'
 
 
 def is_autostart_enabled() -> bool:
@@ -316,8 +518,12 @@ def is_autostart_enabled() -> bool:
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_READ) as key:
             val, _ = winreg.QueryValueEx(key, APP_NAME)
-        expected = autostart_command().strip().lower()
-        return str(val).strip().lower() == expected
+        norm_val = str(val).strip().lower()
+        accepted = {
+            autostart_command(include_autostart_flag=True).strip().lower(),
+            autostart_command(include_autostart_flag=False).strip().lower(),
+        }
+        return norm_val in accepted
     except (FileNotFoundError, OSError):
         return False
 

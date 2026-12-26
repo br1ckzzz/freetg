@@ -19,8 +19,18 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .app_config import APP_DIR, ensure_dirs, parse_worker_domains, resource_path, sanitize_worker_domain
+from .carousel import get_public_cf_domains
 
 log = logging.getLogger("freetg.desync")
+
+TG_WEB_BYPASS_DOMAINS: Tuple[str, ...] = (
+    "telegram.org",
+    "webappinternal.telegram.org",
+    "t.me",
+    "telegra.ph",
+    "cdn-telegram.org",
+    "telesco.pe",
+)
 
 _CF_BASE_IPS: Tuple[str, ...] = (
     "162.159.152.4",
@@ -300,7 +310,34 @@ def _quote_arg(arg: str) -> str:
     return arg
 
 
-def _write_cf_lists(worker_domain: str, target_dir: Path) -> Tuple[Path, Path]:
+def _build_desync_domains(worker_domain: str, *, include_tg_web: bool = False) -> List[str]:
+    """Build targeted domain list (never bare 'co.uk' TLD) for zapret hostlist."""
+    domains: List[str] = ["workers.dev"]
+    seen = set(domains)
+    for dom in get_public_cf_domains():
+        low = dom.strip().lower()
+        if low and low not in seen:
+            seen.add(low)
+            domains.append(low)
+    for clean_dom in parse_worker_domains(worker_domain):
+        low = clean_dom.lower()
+        if not any(low == d or low.endswith("." + d) for d in domains):
+            seen.add(low)
+            domains.append(low)
+    if include_tg_web:
+        for web_dom in TG_WEB_BYPASS_DOMAINS:
+            if web_dom not in seen:
+                seen.add(web_dom)
+                domains.append(web_dom)
+    return domains
+
+
+def _write_cf_lists(
+    worker_domain: str,
+    target_dir: Path,
+    *,
+    include_tg_web: bool = False,
+) -> Tuple[Path, Path]:
     """Write cf_ipset.txt and cf_domains.txt inside target_dir for relative Cygwin-safe paths."""
     target_dir.mkdir(parents=True, exist_ok=True)
     ips: List[str] = list(_CF_BASE_IPS)
@@ -317,11 +354,7 @@ def _write_cf_lists(worker_domain: str, target_dir: Path) -> Tuple[Path, Path]:
     ipset_path = target_dir / "cf_ipset.txt"
     ipset_path.write_text("\n".join(ips) + "\n", encoding="ascii")
 
-    domains = ["workers.dev", "co.uk"]
-    for clean_dom in parse_worker_domains(worker_domain):
-        low = clean_dom.lower()
-        if not any(low == d or low.endswith("." + d) for d in domains):
-            domains.append(low)
+    domains = _build_desync_domains(worker_domain, include_tg_web=include_tg_web)
     domains_path = target_dir / "cf_domains.txt"
     domains_path.write_text("\n".join(domains) + "\n", encoding="ascii")
     return ipset_path, domains_path
@@ -485,8 +518,14 @@ def _normalize_profile(profile: str) -> str:
     return ZAPRET2_PROFILE_ORDER[0]
 
 
-def _build_zapret2_args(winws_dir: Path, worker_domain: str, profile: str) -> List[str]:
-    _write_cf_lists(worker_domain, winws_dir)
+def _build_zapret2_args(
+    winws_dir: Path,
+    worker_domain: str,
+    profile: str,
+    *,
+    include_tg_web: bool = False,
+) -> List[str]:
+    _write_cf_lists(worker_domain, winws_dir, include_tg_web=include_tg_web)
     prof = _normalize_profile(profile)
     desync_calls = list(ZAPRET2_PROFILES[prof])
 
@@ -516,13 +555,15 @@ def _build_zapret2_args(winws_dir: Path, worker_domain: str, profile: str) -> Li
     ]
 
 
-def _build_zapret1_args(winws_dir: Path, worker_domain: str) -> List[str]:
-    ipset_path, _ = _write_cf_lists(worker_domain, winws_dir)
-    domains = ["workers.dev", "co.uk"]
-    for clean_dom in parse_worker_domains(worker_domain):
-        low = clean_dom.lower()
-        if not any(low == d or low.endswith("." + d) for d in domains):
-            domains.append(low)
+def _build_zapret1_args(
+    winws_dir: Path,
+    worker_domain: str,
+    *,
+    include_tg_web: bool = False,
+) -> List[str]:
+    ipset_path, domains_path = _write_cf_lists(
+        worker_domain, winws_dir, include_tg_web=include_tg_web
+    )
 
     desync_opts = [
         "--dpi-desync", "fake,multisplit",
@@ -536,7 +577,7 @@ def _build_zapret1_args(winws_dir: Path, worker_domain: str) -> List[str]:
     return [
         "--wf-tcp", "443",
         "--filter-tcp", "443",
-        "--hostlist-domains", ",".join(domains),
+        "--hostlist", domains_path.name,
         *desync_opts,
         "--new",
         "--filter-tcp", "443",
@@ -556,6 +597,31 @@ class BuiltinDesyncManager:
         self._active_domain: Optional[str] = None
         self._active_profile: Optional[str] = None
         self._active_engine: Optional[str] = None
+        self._active_tg_web: bool = False
+
+    def snapshot_state(self) -> Optional[Dict[str, object]]:
+        """Capture current running parameters so diagnostic probes can restore them."""
+        with self._lock:
+            if not self._is_running_locked():
+                return None
+            return {
+                "worker_domain": self._active_domain or "",
+                "profile": self._active_profile or ZAPRET2_PROFILE_ORDER[0],
+                "engine": self._active_engine or "zapret2",
+                "include_tg_web": self._active_tg_web,
+            }
+
+    def restore_state(self, state: Optional[Dict[str, object]]) -> None:
+        """Restore a previously snapshotted built-in desync state (or stop if it was inactive)."""
+        if state is None:
+            self.stop()
+            return
+        self.start(
+            str(state.get("worker_domain", "")),
+            profile=str(state.get("profile", ZAPRET2_PROFILE_ORDER[0])),
+            engine=str(state.get("engine", "zapret2")),
+            include_tg_web=bool(state.get("include_tg_web", False)),
+        )
 
     @property
     def active_engine(self) -> Optional[str]:
@@ -603,11 +669,19 @@ class BuiltinDesyncManager:
         return any(pid not in own_pids for pid in _list_winws_pids())
 
     def _build_args(
-        self, winws_dir: Path, worker_domain: str, *, profile: str, engine: str
+        self,
+        winws_dir: Path,
+        worker_domain: str,
+        *,
+        profile: str,
+        engine: str,
+        include_tg_web: bool = False,
     ) -> List[str]:
         if engine == "zapret1":
-            return _build_zapret1_args(winws_dir, worker_domain)
-        return _build_zapret2_args(winws_dir, worker_domain, profile)
+            return _build_zapret1_args(winws_dir, worker_domain, include_tg_web=include_tg_web)
+        return _build_zapret2_args(
+            winws_dir, worker_domain, profile, include_tg_web=include_tg_web
+        )
 
     def start(
         self,
@@ -615,6 +689,7 @@ class BuiltinDesyncManager:
         *,
         profile: str = "z2_md5_disorder",
         engine: str = "zapret2",
+        include_tg_web: bool = False,
     ) -> Tuple[bool, Optional[str]]:
         """Ensure DPI desync is active (yields if an external winws/winws2 is running)."""
         if sys.platform != "win32":
@@ -635,6 +710,7 @@ class BuiltinDesyncManager:
                     clean_domain == self._active_domain
                     and eff_profile == self._active_profile
                     and eff_engine == self._active_engine
+                    and bool(include_tg_web) == self._active_tg_web
                 ):
                     return True, None
                 self._stop_locked()
@@ -649,7 +725,11 @@ class BuiltinDesyncManager:
                 log.warning("WinDivert/env check: %s", w)
             try:
                 args = self._build_args(
-                    winws_dir, clean_domain, profile=eff_profile, engine=eff_engine
+                    winws_dir,
+                    clean_domain,
+                    profile=eff_profile,
+                    engine=eff_engine,
+                    include_tg_web=bool(include_tg_web),
                 )
                 if WINWS_STOP_FILE.exists():
                     WINWS_STOP_FILE.unlink()
@@ -744,6 +824,7 @@ class BuiltinDesyncManager:
                 self._active_domain = clean_domain
                 self._active_profile = eff_profile
                 self._active_engine = eff_engine
+                self._active_tg_web = bool(include_tg_web)
                 log.info(
                     "Started built-in %s (pid=%s, profile=%s, domain=%s)",
                     exe_name,
@@ -821,6 +902,7 @@ class BuiltinDesyncManager:
         self._active_domain = None
         self._active_profile = None
         self._active_engine = None
+        self._active_tg_web = False
 
     def stop(self) -> None:
         with self._lock:
