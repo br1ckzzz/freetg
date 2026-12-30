@@ -29,6 +29,14 @@ AUTO_UPDATE_INTERVAL_MS = 6 * 3600 * 1000  # 6 hours
 
 _VER_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$", re.IGNORECASE)
 _SHA256_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+_PYI_STRIP_ENV_VARS = frozenset({
+    "_MEIPASS2",
+    "TCL_LIBRARY",
+    "TK_LIBRARY",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYINSTALLER_RESET_ENVIRONMENT",
+})
 
 
 @dataclass(frozen=True)
@@ -272,6 +280,56 @@ def _ps_single_quote(val: str) -> str:
     return "'" + val.replace("'", "''") + "'"
 
 
+def _is_pyinstaller_mei_path(entry: str, target_mei_norm: str, temp_norm: str) -> bool:
+    cleaned = entry.strip()
+    if not cleaned:
+        return False
+    norm = os.path.normcase(os.path.normpath(cleaned))
+    if target_mei_norm and (norm == target_mei_norm or norm.startswith(target_mei_norm + os.sep)):
+        return True
+    parts = [p for p in re.split(r"[\\/]+", norm) if p]
+    for idx, part in enumerate(parts):
+        if part.startswith("_mei"):
+            if part[4:].isdigit():
+                return True
+            if temp_norm and (norm == temp_norm or norm.startswith(temp_norm + os.sep)):
+                return True
+            if idx > 0 and parts[idx - 1] in ("temp", "tmp"):
+                return True
+    return False
+
+
+def _clean_pyinstaller_env(
+    base_env: Optional[Dict[str, str]] = None,
+    *,
+    meipass: Optional[str] = None,
+) -> Dict[str, str]:
+    """Return an environment stripped of PyInstaller onefile vars and _MEI* PATH entries."""
+    env: Dict[str, str] = dict(os.environ if base_env is None else base_env)
+    for key in list(env.keys()):
+        ku = key.upper()
+        if ku in _PYI_STRIP_ENV_VARS or ku.startswith("_PYI_"):
+            env.pop(key, None)
+
+    target_mei = meipass if meipass is not None else getattr(sys, "_MEIPASS", None)
+    target_mei_norm = os.path.normcase(os.path.normpath(str(target_mei))) if target_mei else ""
+    temp_dir = tempfile.gettempdir()
+    temp_norm = os.path.normcase(os.path.normpath(temp_dir)) if temp_dir else ""
+
+    for key in list(env.keys()):
+        if key.upper() == "PATH":
+            raw_path = env[key]
+            kept = [
+                entry
+                for entry in raw_path.split(os.pathsep)
+                if not _is_pyinstaller_mei_path(entry, target_mei_norm, temp_norm)
+            ]
+            env[key] = os.pathsep.join(kept)
+
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def schedule_windows_self_replace(
     new_exe: Path,
     current_exe: Path,
@@ -297,6 +355,15 @@ def schedule_windows_self_replace(
     ps1_path = Path(tempfile.gettempdir()) / f"freetg_update_{cur_pid}.ps1"
     pids_literal = ", ".join(str(p) for p in wait_pids)
     relaunch_block = (
+        "  $env:_MEIPASS2 = $null\r\n"
+        "  $env:_PYI_APPLICATION_HOME_DIR = $null\r\n"
+        "  $env:_PYI_PARENT_PROCESS_LEVEL = $null\r\n"
+        "  $env:_PYI_ARCHIVE_FILE = $null\r\n"
+        "  $env:TCL_LIBRARY = $null\r\n"
+        "  $env:TK_LIBRARY = $null\r\n"
+        "  $env:PYTHONHOME = $null\r\n"
+        "  $env:PYTHONPATH = $null\r\n"
+        "  $env:PYINSTALLER_RESET_ENVIRONMENT = '1'\r\n"
         '  Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)\r\n'
         if relaunch
         else ""
@@ -375,6 +442,7 @@ def schedule_windows_self_replace(
                 "-ExecutionPolicy", "Bypass",
                 "-File", str(ps1_path),
             ],
+            env=_clean_pyinstaller_env(),
             creationflags=flags,
             startupinfo=si,
             stdin=subprocess.DEVNULL,

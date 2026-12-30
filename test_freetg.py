@@ -31,7 +31,7 @@ from freetg.desync import (
     _build_zapret1_args,
     has_bundled_engine,
 )
-from freetg.updater import is_newer_version, parse_release_payload, parse_version
+from freetg.updater import _clean_pyinstaller_env, is_newer_version, parse_release_payload, parse_version
 from freetg.crypto import (
     AesCtr,
     PROTO_TAG_ABRIDGED,
@@ -122,7 +122,7 @@ class CryptoUnitTests(unittest.TestCase):
                 self.assertEqual(parsed.proto_tag, tag)
 
     def test_public_pool_defaults_and_domain_parsing(self):
-        self.assertEqual(__version__, "0.7.2")
+        self.assertEqual(__version__, "0.7.3")
         self.assertEqual(DEFAULT_WORKER_DOMAIN, "")
         self.assertEqual(parse_worker_domains(""), [])
         self.assertEqual(
@@ -909,6 +909,48 @@ class CryptoUnitTests(unittest.TestCase):
             cleanup_stale_update_artifacts(old_exe)
             self.assertFalse(leftover_old.exists())
             self.assertFalse(leftover_new.exists())
+
+    def test_clean_pyinstaller_env_strips_pyi_vars_and_mei_path(self):
+        import tempfile
+
+        mei_dir = os.path.join(tempfile.gettempdir(), "_MEI123456")
+        other_mei = os.path.join(tempfile.gettempdir(), "_MEI999999")
+        normal_a = r"C:\Windows\System32"
+        normal_b = r"C:\Program Files\FreeTG"
+        sample_env = {
+            "SystemRoot": r"C:\Windows",
+            "PATH": os.pathsep.join([normal_a, mei_dir, other_mei + os.sep, normal_b]),
+            "_MEIPASS2": mei_dir,
+            "_PYI_APPLICATION_HOME_DIR": mei_dir,
+            "_PYI_PARENT_PROCESS_LEVEL": "1",
+            "_PYI_ARCHIVE_FILE": r"C:\FreeTG\FreeTG.exe",
+            "_pyi_custom_flag": "yes",
+            "TCL_LIBRARY": os.path.join(mei_dir, "tcl"),
+            "TK_LIBRARY": os.path.join(mei_dir, "tk"),
+            "PYTHONHOME": mei_dir,
+            "PYTHONPATH": mei_dir,
+        }
+        cleaned = _clean_pyinstaller_env(sample_env, meipass=mei_dir)
+
+        for key in (
+            "_MEIPASS2",
+            "_PYI_APPLICATION_HOME_DIR",
+            "_PYI_PARENT_PROCESS_LEVEL",
+            "_PYI_ARCHIVE_FILE",
+            "_pyi_custom_flag",
+            "TCL_LIBRARY",
+            "TK_LIBRARY",
+            "PYTHONHOME",
+            "PYTHONPATH",
+        ):
+            self.assertNotIn(key, cleaned)
+
+        self.assertEqual(cleaned.get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
+        self.assertEqual(cleaned.get("SystemRoot"), r"C:\Windows")
+        path_parts = cleaned["PATH"].split(os.pathsep)
+        self.assertEqual(path_parts, [normal_a, normal_b])
+        # Original mapping must not be mutated
+        self.assertIn("_MEIPASS2", sample_env)
 
     def test_updater_version_comparison_and_payload(self):
         self.assertGreater(parse_version("v0.3.0"), parse_version("0.3.0-z2lite"))
