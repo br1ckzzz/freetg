@@ -42,18 +42,32 @@ DC_TEST_IPS: Dict[int, str] = {
 }
 
 CF_ANYCAST_IPS: Tuple[str, ...] = (
+    "141.101.120.15",
+    "162.159.140.229",
+    "162.159.136.234",
+    "104.27.192.10",
+    "104.26.10.228",
+    "104.24.10.20",
+    "104.18.26.120",
+    "104.17.148.22",
+    "104.17.112.188",
+    "141.101.90.96",
     "162.159.152.4",
     "162.159.135.42",
-    "104.18.32.47",
-    "141.101.90.96",
-    "104.17.112.188",
-    "104.21.61.51",
+    "188.114.96.3",
+    "188.114.97.3",
     "172.67.206.124",
 )
 
+TG_DIRECT_WS_IPS: Dict[int, str] = {
+    2: "149.154.167.220",
+    4: "149.154.167.220",
+}
+
+_BLOCKED_PUBLIC_DOMAINS = frozenset({"pclead.co.uk"})
+
 CF_FALLBACK_DOMAINS: Tuple[str, ...] = (
     "lovetrue.co.uk",
-    "pclead.co.uk",
     "offshor.co.uk",
     "cakeisalie.co.uk",
     "noskomnadzor.co.uk",
@@ -88,12 +102,18 @@ MAX_IDLE_STREAM_AGE = 45.0
 STREAM_READ_TIMEOUT = 120.0
 
 CONNECT_TIMEOUT = 3.0
+DIRECT_WS_CONNECT_TIMEOUT = 1.5
+DIRECT_WS_COOLDOWN_SECONDS = 600.0
+CF_PUBLIC_ATTEMPT_TIMEOUT = 1.8
+HAPPY_EYEBALLS_STAGGER = 0.35
 IO_TIMEOUT = 20.0
 ENDPOINT_COOLDOWN_SECONDS = 30.0
-CF_DOMAIN_COOLDOWN_SECONDS = 60.0
+CF_DOMAIN_COOLDOWN_SECONDS = 180.0
 DEFAULT_POOL_SIZE_PER_DC = 3
 
-_PUBLIC_DOMAINS_CACHE: List[str] = list(CF_FALLBACK_DOMAINS)
+_PUBLIC_DOMAINS_CACHE: List[str] = [
+    d for d in CF_FALLBACK_DOMAINS if d not in _BLOCKED_PUBLIC_DOMAINS
+]
 _PUBLIC_DOMAINS_LAST_FETCH: float = 0.0
 _PUBLIC_DOMAINS_TTL = 6 * 3600.0
 _PUBLIC_DOMAINS_FETCHING = False
@@ -101,7 +121,8 @@ _PUBLIC_DOMAINS_FETCHING = False
 
 def get_public_cf_domains() -> List[str]:
     """Return the current list of public Cloudflare proxy domains (cached or fallback)."""
-    return list(_PUBLIC_DOMAINS_CACHE) if _PUBLIC_DOMAINS_CACHE else list(CF_FALLBACK_DOMAINS)
+    source = _PUBLIC_DOMAINS_CACHE if _PUBLIC_DOMAINS_CACHE else CF_FALLBACK_DOMAINS
+    return [d for d in source if d not in _BLOCKED_PUBLIC_DOMAINS]
 
 
 def _decode_cfproxy_entry(entry: str) -> str:
@@ -134,7 +155,7 @@ def _fetch_remote_public_domains_sync() -> List[str]:
     seen: Set[str] = set()
     for line in raw.splitlines():
         dom = _decode_cfproxy_entry(line)
-        if dom and dom not in seen:
+        if dom and dom not in seen and dom not in _BLOCKED_PUBLIC_DOMAINS:
             seen.add(dom)
             parsed.append(dom)
     return parsed
@@ -145,16 +166,16 @@ async def refresh_public_cf_domains() -> List[str]:
     global _PUBLIC_DOMAINS_LAST_FETCH, _PUBLIC_DOMAINS_FETCHING
     now = time.monotonic()
     if _PUBLIC_DOMAINS_LAST_FETCH > 0 and (now - _PUBLIC_DOMAINS_LAST_FETCH) < _PUBLIC_DOMAINS_TTL:
-        return list(_PUBLIC_DOMAINS_CACHE)
+        return get_public_cf_domains()
     if _PUBLIC_DOMAINS_FETCHING:
-        return list(_PUBLIC_DOMAINS_CACHE)
+        return get_public_cf_domains()
     _PUBLIC_DOMAINS_FETCHING = True
     try:
         fetched = await asyncio.to_thread(_fetch_remote_public_domains_sync)
         merged: List[str] = []
         seen: Set[str] = set()
         for dom in [*fetched, *CF_FALLBACK_DOMAINS]:
-            if dom and dom not in seen:
+            if dom and dom not in seen and dom not in _BLOCKED_PUBLIC_DOMAINS:
                 seen.add(dom)
                 merged.append(dom)
         if merged:
@@ -165,12 +186,7 @@ async def refresh_public_cf_domains() -> List[str]:
         log.debug("Public CF domain pool refresh skipped: %r", exc)
     finally:
         _PUBLIC_DOMAINS_FETCHING = False
-
-
-def get_public_cf_domains() -> List[str]:
-    """Return the current list of public Cloudflare proxy domains (cached or fallback)."""
-    return list(_PUBLIC_DOMAINS_CACHE) if _PUBLIC_DOMAINS_CACHE else list(CF_FALLBACK_DOMAINS)
-    return list(_PUBLIC_DOMAINS_CACHE)
+    return get_public_cf_domains()
 
 _OP_CONT = 0x0
 _OP_TEXT = 0x1
@@ -273,6 +289,28 @@ def _build_ws_frame(opcode: int, data: bytes) -> bytes:
     return struct.pack(">BBQ4s", fb, 0x80 | 127, n, mask) + masked
 
 
+_SNI_RESET_WINERRORS = frozenset({64, 10054, 10053})
+
+
+def _is_cf_domain_error(exc: BaseException) -> bool:
+    """Return True when failure indicates SNI/domain blocking or HTTP reject rather than a dead CF IP."""
+    if isinstance(
+        exc,
+        (
+            WorkerRateLimitError,
+            UpstreamHttpRejectError,
+            ConnectionResetError,
+            BrokenPipeError,
+            ssl.SSLError,
+            asyncio.IncompleteReadError,
+        ),
+    ):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "winerror", None) in _SNI_RESET_WINERRORS:
+        return True
+    return False
+
+
 def _set_tcp_nodelay(writer: asyncio.StreamWriter) -> None:
     sock = writer.get_extra_info("socket")
     if sock is None:
@@ -281,20 +319,21 @@ def _set_tcp_nodelay(writer: asyncio.StreamWriter) -> None:
         sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
     except (OSError, AttributeError):
         pass
-    for opt in (_socket.SO_SNDBUF, _socket.SO_RCVBUF):
-        try:
-            sock.setsockopt(_socket.SOL_SOCKET, opt, 262144)
-        except (OSError, AttributeError):
-            pass
+
+
+_SHARED_SSL_CTX: Optional[ssl.SSLContext] = None
 
 
 def _create_ssl_context() -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
-    try:
-        ctx.set_ecdh_curve("X25519")
-    except Exception:
-        pass
-    return ctx
+    global _SHARED_SSL_CTX
+    if _SHARED_SSL_CTX is None:
+        ctx = ssl.create_default_context()
+        try:
+            ctx.set_ecdh_curve("X25519")
+        except Exception:
+            pass
+        _SHARED_SSL_CTX = ctx
+    return _SHARED_SSL_CTX
 
 
 async def _read_http_headers(reader: asyncio.StreamReader, timeout: float) -> Tuple[int, Dict[str, str], bytes]:
@@ -665,6 +704,7 @@ class StreamingWorkerSocket(_BaseWsSocket):
         reader,
         writer,
         leftover: bytes = b"",
+        is_direct_tg: bool = False,
     ):
         super().__init__(reader, writer, leftover=leftover)
         self.dc = dc
@@ -673,6 +713,7 @@ class StreamingWorkerSocket(_BaseWsSocket):
         self.cf_port = cf_port
         self.host = host
         self.is_cf_direct = is_cf_direct
+        self.is_direct_tg = is_direct_tg
 
     @property
     def endpoint(self) -> Tuple[str, int]:
@@ -699,6 +740,7 @@ class StreamingWorkerSocket(_BaseWsSocket):
         frag_tls: bool = False,
         use_tls: bool = True,
         timeout: float = CONNECT_TIMEOUT,
+        is_direct_tg: bool = False,
     ) -> "StreamingWorkerSocket":
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
@@ -744,6 +786,7 @@ class StreamingWorkerSocket(_BaseWsSocket):
                 reader=reader,
                 writer=writer,
                 leftover=leftover,
+                is_direct_tg=is_direct_tg,
             )
         except BaseException:
             _abort_writer(writer)
@@ -1116,19 +1159,22 @@ class DcCarouselPool:
         self._endpoint_cooldown: Dict[Tuple[str, int], float] = {}
         self._endpoint_rtt: Dict[Tuple[str, int], float] = {}
         self._cf_domain_cooldown: Dict[str, float] = {}
+        self._direct_ws_cooldown: Dict[int, float] = {}
         self._worker_cooldown: Dict[str, float] = {}
         self._worker_no_port80: Set[str] = set()
         self._tls_timeout_streak = 0
         self._rr_cursor = 0
         self._cf_domain_cursor = 0
+        self._cf_ip_cursor: int = 0
         self._network_state: Optional[bool] = True  # True=ok, None=local offline, False=degraded
         self._last_rtt_ms: Optional[int] = None
         self._last_dc: Optional[int] = None
+        self._last_route: Optional[str] = None
 
         self._idle: Dict[Tuple[int, bool], Deque[EphemeralWorkerSocket]] = {}
         self._refilling: Set[Tuple[int, bool]] = set()
-        self._stream_idle: Dict[Tuple[int, bool], Deque[StreamingWorkerSocket]] = {}
-        self._stream_refilling: Set[Tuple[int, bool]] = set()
+        self._stream_idle: Dict[Tuple[int, bool, bool], Deque[StreamingWorkerSocket]] = {}
+        self._stream_refilling: Set[Tuple[int, bool, bool]] = set()
         self._refill_tasks: Set[asyncio.Task] = set()
         self._closed = False
 
@@ -1138,7 +1184,7 @@ class DcCarouselPool:
 
     @property
     def public_domains(self) -> List[str]:
-        return list(_PUBLIC_DOMAINS_CACHE) if _PUBLIC_DOMAINS_CACHE else list(CF_FALLBACK_DOMAINS)
+        return get_public_cf_domains()
 
     def resolve_dc_ip(self, dc: int, is_test_dc: bool) -> str:
         table = DC_TEST_IPS if is_test_dc else DC_DEFAULT_IPS
@@ -1198,10 +1244,16 @@ class DcCarouselPool:
             self.active_mode = self.requested_mode
             log.info("Configured Worker mode: %s", self.active_mode.upper())
 
-        # Pre-warm streaming WebSockets for primary DCs only when pool_size > 0
+        # Pre-warm streaming WebSockets for primary DCs (control + media) when pool_size > 0
         if self.pool_size > 0:
-            for dc in (2, 4, 203):
-                self._schedule_stream_refill(dc, False)
+            for dc, is_test, is_media in (
+                (2, False, False),
+                (2, False, True),
+                (4, False, False),
+                (4, False, True),
+                (203, False, False),
+            ):
+                self._schedule_stream_refill(dc, is_test, is_media)
 
     async def _check_tls_reachable(
         self, *, frag_tls: bool, endpoints: Optional[List[Tuple[str, int]]] = None
@@ -1251,6 +1303,8 @@ class DcCarouselPool:
                     sent += len(framed)
                     chunk = await sock.recv_ws(timeout=4.0)
                     if not chunk:
+                        if sock.is_direct_tg:
+                            self.mark_direct_ws_failed(dc, f"probe closed at {sent}B")
                         if seq == 1 and attempt == 0:
                             excluded.add(sock.endpoint)
                             last_err = "соединение закрыто на первом пакете"
@@ -1262,15 +1316,20 @@ class DcCarouselPool:
                 else:
                     return True, sent, None
             except asyncio.TimeoutError:
+                if sock.is_direct_tg:
+                    self.mark_direct_ws_failed(dc, f"probe timeout at {sent}B")
                 if seq == 1 and attempt == 0:
                     excluded.add(sock.endpoint)
-                    self._mark_endpoint_failed(sock.endpoint)
+                    if not sock.is_direct_tg:
+                        self._mark_endpoint_failed(sock.endpoint)
                     last_err = "таймаут первого ответа DC"
                     continue
                 if seq <= 1:
                     return False, sent, "таймаут первого ответа DC"
                 return False, sent, f"заморозка ТСПУ на {sent // 1024} КБ"
             except Exception as exc:
+                if sock.is_direct_tg:
+                    self.mark_direct_ws_failed(dc, f"probe error: {exc!r}")
                 if seq <= 1 and attempt == 0:
                     excluded.add(sock.endpoint)
                     last_err = str(exc)
@@ -1345,10 +1404,21 @@ class DcCarouselPool:
         if dc is not None:
             self._last_dc = dc
 
+    def mark_direct_ws_failed(self, dc: int, reason: str = "") -> None:
+        """Put Direct Telegram WebSocket for a DC on cooldown after failure or freeze."""
+        self._direct_ws_cooldown[dc] = time.monotonic() + DIRECT_WS_COOLDOWN_SECONDS
+        log.info(
+            "Direct Telegram WS for DC%d paused for %.0fs%s",
+            dc,
+            DIRECT_WS_COOLDOWN_SECONDS,
+            f" ({reason})" if reason else "",
+        )
+
     def clear_all_cooldowns(self) -> None:
         """Reset transient endpoint/domain cooldowns (e.g. after OS resume from sleep)."""
         self._endpoint_cooldown.clear()
         self._cf_domain_cooldown.clear()
+        self._direct_ws_cooldown.clear()
         self._network_state = True
 
     def get_pool_health(self) -> Dict[str, Any]:
@@ -1377,6 +1447,7 @@ class DcCarouselPool:
             "network_state": net_state,
             "last_rtt_ms": self._last_rtt_ms,
             "last_dc": self._last_dc,
+            "last_route": self._last_route,
         }
 
     def _mark_worker_rate_limited(self, domain: str) -> None:
@@ -1490,8 +1561,14 @@ class DcCarouselPool:
         if close_tasks:
             await asyncio.gather(*close_tasks, return_exceptions=True)
         if self.pool_size > 0:
-            for dc in (2, 4, 203):
-                self._schedule_stream_refill(dc, False)
+            for dc, is_test, is_media in (
+                (2, False, False),
+                (2, False, True),
+                (4, False, False),
+                (4, False, True),
+                (203, False, False),
+            ):
+                self._schedule_stream_refill(dc, is_test, is_media)
 
     def mark_domain_failed(self, host: str) -> None:
         """Put a public CF domain on cooldown after HTTP rejection or silent upstream drop."""
@@ -1499,8 +1576,13 @@ class DcCarouselPool:
         if not h or "." not in h:
             return
         parts = h.split(".", 1)
-        if parts[0].startswith("kws") and parts[0][3:].isdigit():
-            h = parts[1]
+        prefix = parts[0]
+        if prefix.startswith("kws"):
+            tail = prefix[3:]
+            if tail.endswith("-1"):
+                tail = tail[:-2]
+            if tail.isdigit():
+                h = parts[1]
         self._cf_domain_cooldown[h] = time.monotonic() + CF_DOMAIN_COOLDOWN_SECONDS
 
     def _pick_public_domain(self, tried: Set[str]) -> str:
@@ -1516,10 +1598,58 @@ class DcCarouselPool:
         self._cf_domain_cursor += 1
         return dom
 
-    async def _connect_cf_public_socket(
-        self, dc: int, dst_ip: str, *, use_tls: bool
+    async def _connect_tg_direct_socket(
+        self, dc: int, dst_ip: str, *, is_media: bool = False
     ) -> StreamingWorkerSocket:
-        """Connect over public Cloudflare proxy domains (Port 443 TLS or Port 80 ws://)."""
+        """Tier 1: Connect directly to Telegram's WebSocket gateway (kws2/4[-1].web.telegram.org)."""
+        tg_ip = TG_DIRECT_WS_IPS[dc]
+        host = f"kws{dc}-1.web.telegram.org" if is_media else f"kws{dc}.web.telegram.org"
+        t0 = time.monotonic()
+        try:
+            sock = await StreamingWorkerSocket.connect(
+                dc=dc,
+                dst_ip=dst_ip,
+                cf_ip=tg_ip,
+                cf_port=443,
+                sni_host=host,
+                http_host=host,
+                path="/apiws",
+                is_cf_direct=True,
+                is_direct_tg=True,
+                ssl_ctx=self.ssl_ctx,
+                frag_tls=self.frag_tls,
+                use_tls=True,
+                timeout=DIRECT_WS_CONNECT_TIMEOUT,
+            )
+            self._direct_ws_cooldown.pop(dc, None)
+            rtt = time.monotonic() - t0
+            self._last_rtt_ms = max(1, int(round(rtt * 1000)))
+            self._last_dc = dc
+            self._last_route = "tg_direct"
+            self._network_state = True
+            self.stats.sockets_opened += 1
+            log.info(
+                "Stream DC%d%s connected via TG Direct WS %s (%s:443)",
+                dc,
+                " media" if is_media else "",
+                host,
+                tg_ip,
+            )
+            return sock
+        except Exception as exc:
+            self.stats.sockets_failed += 1
+            if classify_connect_failure(exc) is not None:
+                self.mark_direct_ws_failed(dc, repr(exc))
+            else:
+                if self._network_state is not None:
+                    log.warning("Local network appears offline (%r); preserving Direct WS cooldowns", exc)
+                self._network_state = None
+            raise
+
+    async def _connect_cf_public_socket(
+        self, dc: int, dst_ip: str, *, use_tls: bool, is_media: bool = False
+    ) -> StreamingWorkerSocket:
+        """Connect over public Cloudflare proxy domains using 2-arm staggered Happy Eyeballs."""
         last_exc: Optional[Exception] = None
         cf_port = 443 if use_tls else 80
         now = time.monotonic()
@@ -1531,49 +1661,159 @@ class DcCarouselPool:
         candidate_ips = healthy_ips or all_ips
 
         tried_domains: Set[str] = set()
-        attempts = min(8, max(6, len(self.public_domains)))
-        for attempt in range(attempts):
-            base_domain = self._pick_public_domain(tried_domains)
-            cf_ip = candidate_ips[attempt % len(candidate_ips)]
+        local_offline = False
+
+        def _pick_cf_ip(exclude_ip: Optional[str] = None) -> str:
+            now_inner = time.monotonic()
+            fresh_healthy = [
+                ip for ip in candidate_ips
+                if now_inner >= self._endpoint_cooldown.get((ip, cf_port), 0.0)
+            ]
+            pool = fresh_healthy or candidate_ips
+            n = len(pool)
+            for _ in range(n):
+                ip = pool[self._cf_ip_cursor % n]
+                self._cf_ip_cursor += 1
+                if ip != exclude_ip or n == 1:
+                    return ip
+            return pool[self._cf_ip_cursor % n]
+
+        def _record_arm_failure(cf_ip: str, base_domain: str, exc: Exception) -> None:
+            nonlocal last_exc, local_offline
+            self.stats.sockets_failed += 1
+            last_exc = exc
+            if classify_connect_failure(exc) is None:
+                self._mark_endpoint_failed((cf_ip, cf_port), exc)
+                local_offline = True
+            elif _is_cf_domain_error(exc):
+                self._cf_domain_cooldown[base_domain] = time.monotonic() + CF_DOMAIN_COOLDOWN_SECONDS
+            else:
+                self._mark_endpoint_failed((cf_ip, cf_port), exc)
+
+        def _on_arm_success(
+            sock: StreamingWorkerSocket, cf_ip: str, base_domain: str, rtt: float
+        ) -> StreamingWorkerSocket:
+            self._cf_domain_cooldown.pop(base_domain, None)
+            self._mark_endpoint_ok((cf_ip, cf_port), rtt, dc=dc)
+            self._last_route = "cf_pool"
+            self.stats.sockets_opened += 1
+            log.info(
+                "Stream DC%d%s connected via CF %s kws%d.%s (%s:%d)",
+                dc,
+                " media" if is_media else "",
+                "Port 443" if use_tls else "Port 80",
+                dc,
+                base_domain,
+                cf_ip,
+                cf_port,
+            )
+            return sock
+
+        async def _cleanup_arm(task: asyncio.Task) -> None:
+            if not task.done():
+                task.cancel()
+            try:
+                res = await task
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                return
+            if res is not None:
+                try:
+                    await res[0].close()
+                except Exception:
+                    pass
+
+        async def _try_arm(cf_ip: str, base_domain: str) -> Tuple[StreamingWorkerSocket, str, str, float]:
             cf_host = f"kws{dc}.{base_domain}"
             t0 = time.monotonic()
+            sock = await StreamingWorkerSocket.connect(
+                dc=dc,
+                dst_ip=dst_ip,
+                cf_ip=cf_ip,
+                cf_port=cf_port,
+                sni_host=cf_host,
+                http_host=cf_host,
+                path="/apiws",
+                is_cf_direct=True,
+                ssl_ctx=self.ssl_ctx,
+                frag_tls=(self.frag_tls if use_tls else False),
+                use_tls=use_tls,
+                timeout=CF_PUBLIC_ATTEMPT_TIMEOUT,
+            )
+            return sock, cf_ip, base_domain, time.monotonic() - t0
+
+        for _ in range(2):
+            if local_offline:
+                break
+            ip_1 = _pick_cf_ip()
+            dom_1 = self._pick_public_domain(tried_domains)
+            tried_domains.add(dom_1)
+
+            arm1 = asyncio.create_task(_try_arm(ip_1, dom_1))
+            active: Dict[asyncio.Task, Tuple[str, str]] = {arm1: (ip_1, dom_1)}
+            winner: Optional[Tuple[StreamingWorkerSocket, str, str, float]] = None
+
             try:
-                sock = await StreamingWorkerSocket.connect(
-                    dc=dc,
-                    dst_ip=dst_ip,
-                    cf_ip=cf_ip,
-                    cf_port=cf_port,
-                    sni_host=cf_host,
-                    http_host=cf_host,
-                    path="/apiws",
-                    is_cf_direct=True,
-                    ssl_ctx=self.ssl_ctx,
-                    frag_tls=(self.frag_tls if use_tls else False),
-                    use_tls=use_tls,
+                done, _ = await asyncio.wait(
+                    {arm1},
+                    timeout=HAPPY_EYEBALLS_STAGGER,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-                self._cf_domain_cooldown.pop(base_domain, None)
-                self._mark_endpoint_ok((cf_ip, cf_port), time.monotonic() - t0, dc=dc)
-                self.stats.sockets_opened += 1
-                log.info(
-                    "Stream DC%d connected via CF %s %s (%s:%d)",
-                    dc,
-                    "Port 443" if use_tls else "Port 80",
-                    cf_host,
-                    cf_ip,
-                    cf_port,
-                )
-                return sock
-            except (WorkerRateLimitError, UpstreamHttpRejectError) as exc:
-                self.stats.sockets_failed += 1
-                tried_domains.add(base_domain)
-                self._cf_domain_cooldown[base_domain] = time.monotonic() + CF_DOMAIN_COOLDOWN_SECONDS
-                last_exc = exc
-            except Exception as exc:
-                self.stats.sockets_failed += 1
-                self._mark_endpoint_failed((cf_ip, cf_port), exc)
-                last_exc = exc
-                if classify_connect_failure(exc) is None:
-                    break
+                if arm1 in done:
+                    active.pop(arm1, None)
+                    exc = arm1.exception()
+                    if exc is None:
+                        winner = arm1.result()
+                        return _on_arm_success(*winner)
+                    if isinstance(exc, Exception):
+                        _record_arm_failure(ip_1, dom_1, exc)
+                    else:
+                        raise exc
+                    if local_offline:
+                        break
+
+                ip_2 = _pick_cf_ip(exclude_ip=ip_1)
+                dom_2 = self._pick_public_domain(tried_domains)
+                tried_domains.add(dom_2)
+                arm2 = asyncio.create_task(_try_arm(ip_2, dom_2))
+                active[arm2] = (ip_2, dom_2)
+
+                while active:
+                    done, _ = await asyncio.wait(
+                        set(active.keys()),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in done:
+                        t_ip, t_dom = active.pop(task)
+                        if task.cancelled():
+                            continue
+                        exc = task.exception()
+                        if exc is None:
+                            if winner is None:
+                                winner = task.result()
+                            else:
+                                extra_sock = task.result()[0]
+                                try:
+                                    await extra_sock.close()
+                                except Exception:
+                                    pass
+                        elif isinstance(exc, Exception):
+                            _record_arm_failure(t_ip, t_dom, exc)
+                        else:
+                            raise exc
+                    if winner is not None:
+                        return _on_arm_success(*winner)
+                    if local_offline:
+                        break
+            finally:
+                if active:
+                    await asyncio.gather(
+                        *(_cleanup_arm(t) for t in list(active.keys())),
+                        return_exceptions=True,
+                    )
+                    active.clear()
+
         raise last_exc or ConnectionError(
             f"All public CF {'Port 443' if use_tls else 'Port 80'} endpoints failed for DC{dc}"
         )
@@ -1581,11 +1821,8 @@ class DcCarouselPool:
     def _record_tls_result(self, *, tls_ok: bool, tls_timed_out: bool = False) -> None:
         if tls_ok:
             self._tls_timeout_streak = 0
-        elif tls_timed_out and self.allow_port80_fallback:
+        elif tls_timed_out:
             self._tls_timeout_streak += 1
-            if self._tls_timeout_streak >= 2 and not self.prefer_port80_cf:
-                self.prefer_port80_cf = True
-                log.info("Runtime auto-fallback: switching to CF Port 80 after repeated TLS timeouts")
 
     async def _connect_stream_socket(
         self,
@@ -1593,14 +1830,31 @@ class DcCarouselPool:
         is_test_dc: bool,
         *,
         exclude: Optional[Set[Tuple[str, int]]] = None,
+        is_media: bool = False,
     ) -> StreamingWorkerSocket:
         dst_ip = self.resolve_dc_ip(dc, is_test_dc)
         last_exc: Optional[Exception] = None
         can_cf_public = (not is_test_dc) and dc in (1, 2, 3, 4, 5, 203)
 
+        if (
+            not is_test_dc
+            and not self.has_custom_worker
+            and not self.prefer_port80_cf
+            and dc in TG_DIRECT_WS_IPS
+            and time.monotonic() >= self._direct_ws_cooldown.get(dc, 0.0)
+        ):
+            try:
+                return await self._connect_tg_direct_socket(dc, dst_ip, is_media=is_media)
+            except Exception as exc:
+                last_exc = exc
+                if classify_connect_failure(exc) is None:
+                    raise
+
         if self.prefer_port80_cf and can_cf_public and not self.has_custom_worker:
             try:
-                return await self._connect_cf_public_socket(dc, dst_ip, use_tls=False)
+                return await self._connect_cf_public_socket(
+                    dc, dst_ip, use_tls=False, is_media=is_media
+                )
             except Exception as exc:
                 last_exc = exc
 
@@ -1647,6 +1901,7 @@ class DcCarouselPool:
                             use_tls=use_tls,
                         )
                         self._mark_endpoint_ok((ep[0], cf_port), time.monotonic() - t0, dc=dc)
+                        self._last_route = "worker"
                         if use_tls:
                             self._record_tls_result(tls_ok=True)
                         elif tls_timed_out:
@@ -1679,36 +1934,33 @@ class DcCarouselPool:
                             raise
 
         if can_cf_public:
-            if self.prefer_port80_cf:
+            if self.prefer_port80_cf and self.has_custom_worker:
                 try:
-                    return await self._connect_cf_public_socket(dc, dst_ip, use_tls=False)
+                    return await self._connect_cf_public_socket(
+                        dc, dst_ip, use_tls=False, is_media=is_media
+                    )
                 except Exception as exc:
                     last_exc = exc
-            tls_timed_out = False
             try:
-                sock = await self._connect_cf_public_socket(dc, dst_ip, use_tls=True)
+                sock = await self._connect_cf_public_socket(
+                    dc, dst_ip, use_tls=True, is_media=is_media
+                )
                 self._record_tls_result(tls_ok=True)
                 return sock
             except (TimeoutError, asyncio.TimeoutError) as exc:
-                tls_timed_out = True
+                self._record_tls_result(tls_ok=False, tls_timed_out=True)
                 last_exc = exc
             except Exception as exc:
                 last_exc = exc
-            if self.allow_port80_fallback:
-                try:
-                    sock = await self._connect_cf_public_socket(dc, dst_ip, use_tls=False)
-                    if tls_timed_out:
-                        self._record_tls_result(tls_ok=False, tls_timed_out=True)
-                    return sock
-                except Exception as exc:
-                    last_exc = exc
 
         raise last_exc or ConnectionError(f"All streaming endpoints failed for DC{dc}")
 
-    def _schedule_stream_refill(self, dc: int, is_test_dc: bool) -> None:
+    def _schedule_stream_refill(
+        self, dc: int, is_test_dc: bool, is_media: bool = False
+    ) -> None:
         if self._closed or self.pool_size <= 0:
             return
-        key = (dc, is_test_dc)
+        key = (dc, is_test_dc, is_media)
         if key in self._stream_refilling:
             return
         bucket = self._stream_idle.setdefault(key, deque())
@@ -1720,13 +1972,20 @@ class DcCarouselPool:
         async def _fill():
             try:
                 while not self._closed and len(bucket) < target:
-                    sock = await self._connect_stream_socket(dc, is_test_dc)
+                    sock = await self._connect_stream_socket(
+                        dc, is_test_dc, is_media=is_media
+                    )
                     if self._closed or len(bucket) >= target:
                         await sock.close()
                         break
                     bucket.append(sock)
             except Exception as exc:
-                log.debug("Stream refill DC%d failed: %r", dc, exc)
+                log.debug(
+                    "Stream refill DC%d%s failed: %r",
+                    dc,
+                    " media" if is_media else "",
+                    exc,
+                )
             finally:
                 self._stream_refilling.discard(key)
 
@@ -1734,19 +1993,21 @@ class DcCarouselPool:
         self._refill_tasks.add(task)
         task.add_done_callback(self._refill_tasks.discard)
 
-    async def acquire_stream_socket(self, dc: int, is_test_dc: bool) -> StreamingWorkerSocket:
-        key = (dc, is_test_dc)
+    async def acquire_stream_socket(
+        self, dc: int, is_test_dc: bool, *, is_media: bool = False
+    ) -> StreamingWorkerSocket:
+        key = (dc, is_test_dc, is_media)
         bucket = self._stream_idle.setdefault(key, deque())
         while bucket:
             sock = bucket.popleft()
             if sock.is_idle_healthy():
-                self._schedule_stream_refill(dc, is_test_dc)
+                self._schedule_stream_refill(dc, is_test_dc, is_media)
                 return sock
             self.stats.sockets_rotated += 1
             asyncio.create_task(sock.close())
 
-        self._schedule_stream_refill(dc, is_test_dc)
-        return await self._connect_stream_socket(dc, is_test_dc)
+        self._schedule_stream_refill(dc, is_test_dc, is_media)
+        return await self._connect_stream_socket(dc, is_test_dc, is_media=is_media)
 
     async def _acquire_socket(self, dc: int, is_test_dc: bool,
                               exclude: Optional[Set[Tuple[str, int]]] = None,

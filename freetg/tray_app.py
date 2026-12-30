@@ -969,23 +969,25 @@ class ProxyController:
             return {"running": False, "err": self._last_error}
         st = srv.carousel.stats
         health = srv.carousel.get_pool_health()
+        last_route = health.get("last_route")
+        prefer_port80 = bool(getattr(srv.carousel, "prefer_port80_cf", False))
+        frag_tls = bool(srv.carousel.frag_tls)
+        desync_detail = ""
         if desync_manager.is_external_winws_running():
-            desync_label = "внешний zapret"
-            desync_detail = ""
+            desync_label = "TG Direct · zapret" if last_route == "tg_direct" else "внешний zapret"
         elif desync_manager.is_running():
             eng = desync_manager.active_engine or "zapret2"
             prof = desync_manager.active_profile or ""
-            desync_label = eng
+            desync_label = f"TG Direct · {eng}" if last_route == "tg_direct" else eng
             desync_detail = prof
-        elif getattr(srv.carousel, "prefer_port80_cf", False):
+        elif prefer_port80:
             desync_label = "CF Port 80"
-            desync_detail = ""
-        elif srv.carousel.frag_tls:
+        elif frag_tls:
             desync_label = "TLS-фраг"
-            desync_detail = ""
+        elif last_route == "tg_direct":
+            desync_label = "TG Direct WS"
         else:
             desync_label = "CF Port 443"
-            desync_detail = ""
         return {
             "running": True,
             "mode": srv.carousel.active_mode.upper(),
@@ -1009,6 +1011,7 @@ class ProxyController:
             "network_state": health["network_state"],
             "last_rtt_ms": health["last_rtt_ms"],
             "last_dc": health["last_dc"],
+            "last_route": last_route,
         }
 
 

@@ -13,7 +13,7 @@ from freetg import __version__
 from freetg.desync import verify_sidecars
 
 SCAN_EXTENSIONS = {".py", ".js", ".md", ".yml", ".yaml", ".spec", ".json", ".txt"}
-SKIP_DIRS = {".git", "build", "dist", "__pycache__", ".venv", "node_modules"}
+SKIP_DIRS = {".git", "build", "dist", "__pycache__", ".venv", "node_modules", "graphify-out"}
 
 FORBIDDEN_PATTERNS = (
     (re.compile(r"[A-Za-z]:\\Users\\(?!<USER>|runneradmin|Administrator|Public)[A-Za-z0-9._-]{3,}", re.I), "Windows user profile path"),

@@ -28,3 +28,6 @@ selftest.json
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Local knowledge graph
+graphify-out/

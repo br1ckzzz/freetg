@@ -11,11 +11,22 @@ import unittest
 
 from freetg import __version__
 from freetg.app_config import parse_worker_domains, sanitize_worker_domain, to_freetg_config
-from freetg.carousel import DcCarouselPool
+from freetg.carousel import (
+    CF_ANYCAST_IPS,
+    CF_DOMAIN_COOLDOWN_SECONDS,
+    CF_FALLBACK_DOMAINS,
+    DIRECT_WS_COOLDOWN_SECONDS,
+    DcCarouselPool,
+    StreamingWorkerSocket,
+    TG_DIRECT_WS_IPS,
+    get_public_cf_domains,
+)
 from freetg.desync import (
     BuiltinDesyncManager,
     ZAPRET2_PROFILE_ORDER,
+    _CF_BASE_IPS,
     _WINWS_EXE_NAMES,
+    _build_desync_domains,
     _build_zapret2_args,
     _build_zapret1_args,
     has_bundled_engine,
@@ -111,7 +122,7 @@ class CryptoUnitTests(unittest.TestCase):
                 self.assertEqual(parsed.proto_tag, tag)
 
     def test_public_pool_defaults_and_domain_parsing(self):
-        self.assertEqual(__version__, "0.7.1")
+        self.assertEqual(__version__, "0.7.2")
         self.assertEqual(DEFAULT_WORKER_DOMAIN, "")
         self.assertEqual(parse_worker_domains(""), [])
         self.assertEqual(
@@ -132,7 +143,8 @@ class CryptoUnitTests(unittest.TestCase):
         self.assertFalse(cfg.auto_tls_frag)
         pool = DcCarouselPool(cfg.worker_domain, mode="auto", pool_size=1)
         self.assertFalse(pool.has_custom_worker)
-        self.assertEqual(len(pool.public_domains), 20)
+        self.assertEqual(len(pool.public_domains), 19)
+        self.assertNotIn("pclead.co.uk", pool.public_domains)
         self.assertTrue(all(d.endswith(".co.uk") for d in pool.public_domains))
 
         cfg_p80 = to_freetg_config({"bypass_mode": "port80"})
@@ -163,15 +175,331 @@ class CryptoUnitTests(unittest.TestCase):
         self.assertTrue(to_freetg_config({"bypass_mode": "auto"}).allow_port80_fallback)
         self.assertTrue(to_freetg_config({"bypass_mode": "port80"}).allow_port80_fallback)
 
-    def test_runtime_port80_fallback_promotion(self):
+    def test_no_blind_port80_auto_promotion(self):
+        from unittest.mock import patch
+
         pool = DcCarouselPool("", mode="v1", pool_size=1, allow_port80_fallback=True)
         self.assertFalse(pool.prefer_port80_cf)
         pool._record_tls_result(tls_ok=False, tls_timed_out=True)
-        self.assertFalse(pool.prefer_port80_cf)
         pool._record_tls_result(tls_ok=False, tls_timed_out=True)
-        self.assertTrue(pool.prefer_port80_cf)
+        pool._record_tls_result(tls_ok=False, tls_timed_out=True)
+        # v0.7.2: never blindly auto-flip to CF Port 80 (3KB TSPU freeze trap)
+        self.assertFalse(pool.prefer_port80_cf)
+        self.assertEqual(pool._tls_timeout_streak, 3)
         pool._record_tls_result(tls_ok=True)
         self.assertEqual(pool._tls_timeout_streak, 0)
+
+        # Also ensure _connect_stream_socket does not fall back to use_tls=False on 443 failure
+        async def _run():
+            seen_use_tls = []
+
+            async def _fake_cf_public(dc, dst_ip, *, use_tls, is_media=False):
+                seen_use_tls.append(use_tls)
+                raise TimeoutError("443 timeout")
+
+            with patch.object(pool, "_connect_cf_public_socket", side_effect=_fake_cf_public):
+                with self.assertRaises(TimeoutError):
+                    await pool._connect_stream_socket(1, False)
+            self.assertEqual(seen_use_tls, [True])
+
+        asyncio.run(_run())
+
+    def test_v072_direct_tg_ws_routing_cooldown_fallback_and_freeze(self):
+        from unittest.mock import patch
+        from freetg.session import ClientSession, DIRECT_WS_FREEZE_THRESHOLD
+
+        class _FakeWs:
+            def __init__(self, *, dc=2, host="kws2.web.telegram.org", cf_ip="149.154.167.220",
+                         cf_port=443, is_cf_direct=True, is_direct_tg=True, chunks=()):
+                self.dc = dc
+                self.host = host
+                self.cf_ip = cf_ip
+                self.cf_port = cf_port
+                self.is_cf_direct = is_cf_direct
+                self.is_direct_tg = is_direct_tg
+                self._chunks = list(chunks)
+                self.closed = False
+                self.sent = []
+
+            @property
+            def endpoint(self):
+                return (self.cf_ip, self.cf_port)
+
+            def is_idle_healthy(self):
+                return not self.closed
+
+            async def send_ws(self, data: bytes):
+                self.sent.append(data)
+
+            async def send_ws_batch(self, parts):
+                self.sent.extend(parts)
+
+            async def send_ping(self):
+                pass
+
+            async def recv_ws(self, timeout: float = 120.0):
+                if self._chunks:
+                    return self._chunks.pop(0)
+                return None
+
+            async def close(self):
+                self.closed = True
+
+        async def _run():
+            pool = DcCarouselPool("", mode="v1", pool_size=0)
+            calls = []
+
+            async def _fake_connect(**kwargs):
+                calls.append(kwargs)
+                return _FakeWs(
+                    dc=kwargs["dc"],
+                    host=kwargs["http_host"],
+                    cf_ip=kwargs["cf_ip"],
+                    cf_port=kwargs["cf_port"],
+                    is_cf_direct=kwargs["is_cf_direct"],
+                    is_direct_tg=kwargs.get("is_direct_tg", False),
+                )
+
+            with patch.object(StreamingWorkerSocket, "connect", side_effect=_fake_connect):
+                # Control DC2 -> kws2.web.telegram.org
+                s_ctrl = await pool._connect_stream_socket(2, False, is_media=False)
+                self.assertTrue(s_ctrl.is_direct_tg)
+                self.assertEqual(calls[-1]["cf_ip"], TG_DIRECT_WS_IPS[2])
+                self.assertEqual(calls[-1]["sni_host"], "kws2.web.telegram.org")
+                self.assertEqual(calls[-1]["http_host"], "kws2.web.telegram.org")
+                self.assertEqual(pool.get_pool_health()["last_route"], "tg_direct")
+
+                # Media DC2 -> kws2-1.web.telegram.org
+                s_media = await pool._connect_stream_socket(2, False, is_media=True)
+                self.assertTrue(s_media.is_direct_tg)
+                self.assertEqual(calls[-1]["sni_host"], "kws2-1.web.telegram.org")
+                self.assertEqual(calls[-1]["http_host"], "kws2-1.web.telegram.org")
+
+            # Direct WS failure puts DC2 on 10-min cooldown and automatically falls back to CF
+            calls.clear()
+
+            async def _fail_direct_then_cf(**kwargs):
+                calls.append(kwargs)
+                if kwargs.get("is_direct_tg"):
+                    raise TimeoutError("direct ws blocked")
+                return _FakeWs(
+                    dc=kwargs["dc"],
+                    host=kwargs["http_host"],
+                    cf_ip=kwargs["cf_ip"],
+                    cf_port=kwargs["cf_port"],
+                    is_cf_direct=True,
+                    is_direct_tg=False,
+                )
+
+            with patch.object(StreamingWorkerSocket, "connect", side_effect=_fail_direct_then_cf):
+                s_fb = await pool._connect_stream_socket(2, False, is_media=False)
+                self.assertFalse(s_fb.is_direct_tg)
+                self.assertEqual(pool.get_pool_health()["last_route"], "cf_pool")
+                self.assertIn(2, pool._direct_ws_cooldown)
+                self.assertGreater(pool._direct_ws_cooldown[2], time.monotonic() + DIRECT_WS_COOLDOWN_SECONDS - 10.0)
+
+                # Subsequent call while on cooldown skips Direct WS completely
+                calls.clear()
+                s_fb2 = await pool._connect_stream_socket(2, False, is_media=True)
+                self.assertFalse(s_fb2.is_direct_tg)
+                self.assertTrue(all(not c.get("is_direct_tg") for c in calls))
+
+                # clear_all_cooldowns resets Direct WS cooldown
+                pool.clear_all_cooldowns()
+                self.assertNotIn(2, pool._direct_ws_cooldown)
+
+            # Mid-stream < 24 KB freeze on is_direct_tg calls mark_direct_ws_failed
+            secret = normalize_secret(DEFAULT_SECRET)
+            hs_bytes, clt_enc, _ = _build_client_obfs2(secret, -2, PROTO_TAG_SECURE)
+            hs = try_handshake(hs_bytes, secret)
+            self.assertIsNotNone(hs)
+            first_wire = clt_enc.update(_frame_client_packet(_make_req_pq_multi(0), PROTO_TAG_SECURE))
+
+            class _DummyWriter:
+                def __init__(self):
+                    self.written = bytearray()
+
+                def write(self, data: bytes):
+                    self.written.extend(data)
+
+                async def drain(self):
+                    pass
+
+                def is_closing(self):
+                    return False
+
+                def close(self):
+                    pass
+
+            # Freeze case: 4096 bytes (< 24576) then EOF while client still open
+            pool_freeze = DcCarouselPool("", mode="v1", pool_size=0)
+            reader = asyncio.StreamReader()
+            reader.feed_data(first_wire)
+            writer = _DummyWriter()
+            sess = ClientSession(reader, writer, hs, pool_freeze, "test-freeze")
+            ws_freeze = _FakeWs(
+                dc=2,
+                host="kws2-1.web.telegram.org",
+                is_direct_tg=True,
+                chunks=[b"x" * 4096],
+            )
+            self.assertLess(4096, DIRECT_WS_FREEZE_THRESHOLD)
+            await sess._run_streaming(ws_freeze)
+            self.assertIn(2, pool_freeze._direct_ws_cooldown)
+            self.assertEqual(len(pool_freeze._endpoint_cooldown), 0)
+
+            # Healthy case: >= 24576 bytes then EOF must NOT mark Direct WS failed
+            hs_bytes2, clt_enc2, _ = _build_client_obfs2(secret, -2, PROTO_TAG_SECURE)
+            hs2 = try_handshake(hs_bytes2, secret)
+            self.assertIsNotNone(hs2)
+            first_wire2 = clt_enc2.update(_frame_client_packet(_make_req_pq_multi(1), PROTO_TAG_SECURE))
+            pool_ok = DcCarouselPool("", mode="v1", pool_size=0)
+            reader2 = asyncio.StreamReader()
+            reader2.feed_data(first_wire2)
+            writer2 = _DummyWriter()
+            sess2 = ClientSession(reader2, writer2, hs2, pool_ok, "test-ok")
+            ws_ok = _FakeWs(
+                dc=2,
+                host="kws2-1.web.telegram.org",
+                is_direct_tg=True,
+                chunks=[b"y" * DIRECT_WS_FREEZE_THRESHOLD],
+            )
+            await sess2._run_streaming(ws_ok)
+            self.assertNotIn(2, pool_ok._direct_ws_cooldown)
+
+            # Verify _stream_idle separates control vs media sockets by (dc, is_test_dc, is_media)
+            from collections import deque
+            pool_idle = DcCarouselPool("", mode="v1", pool_size=0)
+            w_ctrl = _FakeWs(dc=2, host="kws2.web.telegram.org", is_direct_tg=True)
+            w_med = _FakeWs(dc=2, host="kws2-1.web.telegram.org", is_direct_tg=True)
+            pool_idle._stream_idle[(2, False, False)] = deque([w_ctrl])
+            pool_idle._stream_idle[(2, False, True)] = deque([w_med])
+            got_med = await pool_idle.acquire_stream_socket(2, False, is_media=True)
+            got_ctrl = await pool_idle.acquire_stream_socket(2, False, is_media=False)
+            self.assertIs(got_med, w_med)
+            self.assertIs(got_ctrl, w_ctrl)
+
+        asyncio.run(_run())
+
+    def test_v072_domain_vs_ip_isolation_and_pclead_filtered(self):
+        import ssl
+        from unittest.mock import patch
+        from freetg import carousel
+
+        # pclead.co.uk must be excluded everywhere, even if injected into cache
+        self.assertNotIn("pclead.co.uk", CF_FALLBACK_DOMAINS)
+        self.assertNotIn("pclead.co.uk", get_public_cf_domains())
+        with patch.object(carousel, "_PUBLIC_DOMAINS_CACHE", ["pclead.co.uk", "lovetrue.co.uk"]):
+            self.assertEqual(get_public_cf_domains(), ["lovetrue.co.uk"])
+
+        async def _run():
+            pool = DcCarouselPool("", mode="v1", pool_size=0)
+            seen = []
+
+            async def _fake_connect(**kwargs):
+                seen.append((kwargs["cf_ip"], kwargs["http_host"]))
+                if len(seen) == 1:
+                    raise ConnectionResetError("SNI RST")
+                if len(seen) == 2:
+                    raise ssl.SSLError("TLS handshake blocked")
+                if len(seen) == 3:
+                    raise TimeoutError("dead CF IP")
+                return StreamingWorkerSocket(
+                    dc=kwargs["dc"],
+                    dst_ip=kwargs["dst_ip"],
+                    cf_ip=kwargs["cf_ip"],
+                    cf_port=kwargs["cf_port"],
+                    host=kwargs["http_host"],
+                    is_cf_direct=True,
+                    reader=asyncio.StreamReader(),
+                    writer=None,
+                )
+
+            with patch.object(carousel, "HAPPY_EYEBALLS_STAGGER", 0.01), \
+                 patch.object(StreamingWorkerSocket, "connect", side_effect=_fake_connect):
+                sock = await pool._connect_cf_public_socket(1, "149.154.175.50", use_tls=True)
+                self.assertEqual(pool.get_pool_health()["last_route"], "cf_pool")
+                self.assertEqual(sock.cf_ip, seen[3][0])
+
+            # 1st (ConnectionResetError) & 2nd (SSLError): domain penalized, CF IP NOT penalized
+            ip1, host1 = seen[0]
+            ip2, host2 = seen[1]
+            ip3, host3 = seen[2]
+            dom1 = host1.split(".", 1)[1]
+            dom2 = host2.split(".", 1)[1]
+            dom3 = host3.split(".", 1)[1]
+            self.assertIn(dom1, pool._cf_domain_cooldown)
+            self.assertIn(dom2, pool._cf_domain_cooldown)
+            self.assertGreater(pool._cf_domain_cooldown[dom1], time.monotonic() + CF_DOMAIN_COOLDOWN_SECONDS - 10.0)
+            self.assertNotIn((ip1, 443), pool._endpoint_cooldown)
+            self.assertNotIn((ip2, 443), pool._endpoint_cooldown)
+
+            # 3rd (TimeoutError): CF IP penalized, domain NOT penalized
+            self.assertIn((ip3, 443), pool._endpoint_cooldown)
+            self.assertNotIn(dom3, pool._cf_domain_cooldown)
+
+        asyncio.run(_run())
+
+    def test_v072_staggered_happy_eyeballs_arm2_wins_and_cancels_arm1(self):
+        from unittest.mock import patch
+        from freetg import carousel
+
+        class _MockSock:
+            def __init__(self, ip, host):
+                self.cf_ip = ip
+                self.cf_port = 443
+                self.host = host
+                self.is_cf_direct = True
+                self.is_direct_tg = False
+                self.closed = False
+
+            async def close(self):
+                self.closed = True
+
+        async def _run():
+            pool = DcCarouselPool("", mode="v1", pool_size=0)
+            started = []
+            arm1_cancelled = False
+
+            async def _fake_connect(**kwargs):
+                nonlocal arm1_cancelled
+                idx = len(started)
+                started.append((kwargs["cf_ip"], kwargs["http_host"]))
+                if idx == 0:
+                    try:
+                        await asyncio.sleep(5.0)
+                    except asyncio.CancelledError:
+                        arm1_cancelled = True
+                        raise
+                    return _MockSock(kwargs["cf_ip"], kwargs["http_host"])
+                await asyncio.sleep(0.01)
+                return _MockSock(kwargs["cf_ip"], kwargs["http_host"])
+
+            with patch.object(carousel, "HAPPY_EYEBALLS_STAGGER", 0.05), \
+                 patch.object(StreamingWorkerSocket, "connect", side_effect=_fake_connect):
+                t0 = time.monotonic()
+                winner = await pool._connect_cf_public_socket(1, "149.154.175.50", use_tls=True)
+                elapsed = time.monotonic() - t0
+
+            self.assertEqual(len(started), 2)
+            self.assertNotEqual(started[0][0], started[1][0])  # distinct CF IPs
+            self.assertNotEqual(started[0][1], started[1][1])  # distinct domains
+            self.assertEqual(winner.cf_ip, started[1][0])
+            self.assertTrue(arm1_cancelled)
+            self.assertLess(elapsed, 1.0)
+
+        asyncio.run(_run())
+
+    def test_v072_desync_domains_and_15_cf_ips(self):
+        self.assertEqual(len(CF_ANYCAST_IPS), 15)
+        self.assertEqual(_CF_BASE_IPS, CF_ANYCAST_IPS)
+        self.assertEqual(len(_CF_BASE_IPS), 15)
+        self.assertNotIn("104.21.61.51", _CF_BASE_IPS)
+        self.assertNotIn("104.18.32.47", _CF_BASE_IPS)
+        doms = _build_desync_domains("")
+        self.assertIn("web.telegram.org", doms)
+        self.assertIn("workers.dev", doms)
+        self.assertNotIn("pclead.co.uk", doms)
 
     def test_proactor_socket_guard_closes_socket_on_shutdown_error(self):
         import sys

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .app_config import APP_DIR, ensure_dirs, parse_worker_domains, resource_path, sanitize_worker_domain
-from .carousel import get_public_cf_domains
+from .carousel import CF_ANYCAST_IPS, get_public_cf_domains
 
 log = logging.getLogger("freetg.desync")
 
@@ -32,15 +32,7 @@ TG_WEB_BYPASS_DOMAINS: Tuple[str, ...] = (
     "telesco.pe",
 )
 
-_CF_BASE_IPS: Tuple[str, ...] = (
-    "162.159.152.4",
-    "162.159.135.42",
-    "104.18.32.47",
-    "141.101.90.96",
-    "104.17.112.188",
-    "104.21.61.51",
-    "172.67.206.124",
-)
+_CF_BASE_IPS: Tuple[str, ...] = CF_ANYCAST_IPS
 
 _WINWS2_FILES: Tuple[str, ...] = (
     "winws2.exe",
@@ -312,7 +304,7 @@ def _quote_arg(arg: str) -> str:
 
 def _build_desync_domains(worker_domain: str, *, include_tg_web: bool = False) -> List[str]:
     """Build targeted domain list (never bare 'co.uk' TLD) for zapret hostlist."""
-    domains: List[str] = ["workers.dev"]
+    domains: List[str] = ["workers.dev", "web.telegram.org"]
     seen = set(domains)
     for dom in get_public_cf_domains():
         low = dom.strip().lower()

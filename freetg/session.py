@@ -31,6 +31,7 @@ FAST_POLL_INTERVALS = (1.5, 2.5, 4.0)
 STEADY_POLL_INTERVAL = 15.0
 WS_KEEPALIVE_SECONDS = 35.0
 WS_MAX_SILENT_PINGS = 3
+DIRECT_WS_FREEZE_THRESHOLD = 24576
 
 
 class ClientSession:
@@ -86,7 +87,10 @@ class ClientSession:
                 try:
                     with cancel_on_client_gone(self.reader, self.writer):
                         ws = await self.carousel._connect_stream_socket(
-                            self.hs.dc_id, self.hs.is_test_dc, exclude=excluded_eps
+                            self.hs.dc_id,
+                            self.hs.is_test_dc,
+                            exclude=excluded_eps,
+                            is_media=self.hs.is_media,
                         )
                 except asyncio.CancelledError:
                     log.debug("[%s] Client disconnected during DC%d stream reconnect", self.label, self.hs.dc_id)
@@ -116,15 +120,20 @@ class ClientSession:
                 last_tx_time = time.monotonic()
             except Exception as exc:
                 log.debug("[%s] DC%d initial stream write failed (attempt %d): %r", self.label, self.hs.dc_id, attempt + 1, exc)
+                if getattr(ws, "is_direct_tg", False):
+                    self.carousel.mark_direct_ws_failed(self.hs.dc_id, f"initial write failed: {exc!r}")
                 await ws.close()
                 ws = None
                 continue
 
             received_downstream = False
             client_eof = False
+            stream_rx_bytes = 0
+            direct_ws_marked = False
+            ws_write_error = False
 
             async def tcp_to_ws() -> None:
-                nonlocal client_eof, can_replay, last_tx_time
+                nonlocal client_eof, can_replay, last_tx_time, ws_write_error
                 while not self._closed:
                     chunk = await self.reader.read(65536)
                     if not chunk:
@@ -146,20 +155,24 @@ class ClientSession:
                             pending_plain.clear()
                     tg_data = tg_enc.update(plain)
                     last_tx_time = time.monotonic()
-                    if splitter is not None:
-                        parts = splitter.split(tg_data, plain)
-                        if not parts:
-                            continue
-                        if len(parts) > 1:
-                            await ws.send_ws_batch(parts)
+                    try:
+                        if splitter is not None:
+                            parts = splitter.split(tg_data, plain)
+                            if not parts:
+                                continue
+                            if len(parts) > 1:
+                                await ws.send_ws_batch(parts)
+                            else:
+                                await ws.send_ws(parts[0])
                         else:
-                            await ws.send_ws(parts[0])
-                    else:
-                        await ws.send_ws(tg_data)
+                            await ws.send_ws(tg_data)
+                    except Exception:
+                        ws_write_error = True
+                        raise
                     last_tx_time = time.monotonic()
 
             async def ws_to_tcp() -> None:
-                nonlocal received_downstream
+                nonlocal received_downstream, stream_rx_bytes, direct_ws_marked
                 silent_pings = 0
                 while not self._closed:
                     try:
@@ -172,12 +185,30 @@ class ClientSession:
                             threshold = 3.5 if can_replay else 25.0
                             if idle_since_tx < threshold:
                                 continue
-                            self.carousel._mark_endpoint_failed(ws.endpoint)
-                            if ws.is_cf_direct:
-                                self.carousel.mark_domain_failed(ws.host)
+                            if getattr(ws, "is_direct_tg", False):
+                                if not direct_ws_marked:
+                                    direct_ws_marked = True
+                                    self.carousel.mark_direct_ws_failed(
+                                        self.hs.dc_id, "no initial response"
+                                    )
+                            else:
+                                self.carousel._mark_endpoint_failed(ws.endpoint)
+                                if ws.is_cf_direct:
+                                    self.carousel.mark_domain_failed(ws.host)
                             raise TimeoutError("No initial response from upstream DC")
                         silent_pings += 1
                         if silent_pings > WS_MAX_SILENT_PINGS:
+                            if (
+                                getattr(ws, "is_direct_tg", False)
+                                and not direct_ws_marked
+                                and not client_eof
+                                and 0 < stream_rx_bytes < DIRECT_WS_FREEZE_THRESHOLD
+                            ):
+                                direct_ws_marked = True
+                                self.carousel.mark_direct_ws_failed(
+                                    self.hs.dc_id,
+                                    f"mid-stream freeze at {stream_rx_bytes}B",
+                                )
                             return
                         await ws.send_ping()
                         continue
@@ -186,6 +217,7 @@ class ClientSession:
                     if not received_downstream:
                         received_downstream = True
                         pending_plain.clear()
+                    stream_rx_bytes += len(data)
                     self.carousel.stats.requests_ok += 1
                     self.carousel.stats.bytes_rx += len(data)
                     plain = tg_dec.update(data)
@@ -193,10 +225,9 @@ class ClientSession:
                     self.writer.write(out)
                     await self.writer.drain()
 
-            tasks = [
-                asyncio.create_task(tcp_to_ws()),
-                asyncio.create_task(ws_to_tcp()),
-            ]
+            tcp_task = asyncio.create_task(tcp_to_ws())
+            ws_task = asyncio.create_task(ws_to_tcp())
+            tasks = [tcp_task, ws_task]
             should_retry = False
             try:
                 done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -212,6 +243,18 @@ class ClientSession:
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
                 if (
+                    (ws_task in done or ws_write_error)
+                    and getattr(ws, "is_direct_tg", False)
+                    and not direct_ws_marked
+                    and not client_eof
+                    and not self._closed
+                    and 0 < stream_rx_bytes < DIRECT_WS_FREEZE_THRESHOLD
+                ):
+                    direct_ws_marked = True
+                    self.carousel.mark_direct_ws_failed(
+                        self.hs.dc_id, f"mid-stream freeze at {stream_rx_bytes}B"
+                    )
+                if (
                     not received_downstream
                     and can_replay
                     and not client_eof
@@ -219,12 +262,31 @@ class ClientSession:
                     and attempt < 2
                 ):
                     should_retry = True
-                    excluded_eps.add(ws.endpoint)
-                    self.carousel._mark_endpoint_failed(ws.endpoint)
-                    if ws.is_cf_direct:
-                        self.carousel.mark_domain_failed(ws.host)
+                    if getattr(ws, "is_direct_tg", False):
+                        if not direct_ws_marked:
+                            direct_ws_marked = True
+                            self.carousel.mark_direct_ws_failed(
+                                self.hs.dc_id, "closed before first byte"
+                            )
+                    else:
+                        excluded_eps.add(ws.endpoint)
+                        self.carousel._mark_endpoint_failed(ws.endpoint)
+                        if ws.is_cf_direct:
+                            self.carousel.mark_domain_failed(ws.host)
                     log.debug("[%s] DC%d upstream closed before first byte (%s:%d), retrying fresh socket",
-                              self.label, self.hs.dc_id, ws.cf_ip, ws.cf_port)
+                              self.label, self.hs.dc_id, getattr(ws, "cf_ip", ""), getattr(ws, "cf_port", 0))
+                elif (
+                    (ws_task in done or ws_write_error)
+                    and not received_downstream
+                    and not client_eof
+                    and not self._closed
+                    and getattr(ws, "is_direct_tg", False)
+                    and not direct_ws_marked
+                ):
+                    direct_ws_marked = True
+                    self.carousel.mark_direct_ws_failed(
+                        self.hs.dc_id, "closed before first byte"
+                    )
             finally:
                 for t in tasks:
                     if not t.done():
@@ -392,7 +454,7 @@ class ClientSession:
             try:
                 with cancel_on_client_gone(self.reader, self.writer):
                     ws = await self.carousel.acquire_stream_socket(
-                        self.hs.dc_id, self.hs.is_test_dc
+                        self.hs.dc_id, self.hs.is_test_dc, is_media=self.hs.is_media
                     )
             except asyncio.CancelledError:
                 log.debug("[%s] Client disconnected while connecting DC%d stream", self.label, self.hs.dc_id)

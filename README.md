@@ -2,11 +2,11 @@
 
 <img src="./assets/logo.png" width="96" alt="FreeTG Logo" />
 
-# FreeTG `v0.7.1`
+# FreeTG `v0.7.2`
 
 **Минималистичный локальный MTProto / WebSocket прокси для Telegram Desktop**
 
-[![Release](https://img.shields.io/badge/release-v0.7.1-1F75CB?style=flat-square)](https://github.com/br1ckzzz/freetg/releases)
+[![Release](https://img.shields.io/badge/release-v0.7.2-1F75CB?style=flat-square)](https://github.com/br1ckzzz/freetg/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1F9D55?style=flat-square)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)](https://www.python.org/)
 [![Platform: Windows / CLI Linux & macOS](https://img.shields.io/badge/Windows_GUI-Linux_%2F_macOS_CLI-5C6270?style=flat-square)](#быстрый-старт)
@@ -43,7 +43,7 @@
 
 - **Умный первый запуск с выбором порта:** если стандартный порт `1080` уже занят VPN/прокси-клиентом, FreeTG покажет имя процесса, автоматически выберет свободный порт (например, `1088`) и позволит сменить его прямо в окне подключения с живым обновлением ссылки `tg://proxy`.
 - **Подключение телефона по домашнему Wi-Fi (LAN + QR-код):** встроенный генератор QR-кодов без внешних зависимостей + переключатель `0.0.0.0` в 1 клик — наведите камеру смартфона, и Telegram на телефоне заработает через ПК.
-- **Работа «из коробки» без личного Cloudflare Worker:** встроенный пул из **20 проверенных публичных Cloudflare-доменов** с фоновым обновлением, поддержкой всех дата-центров (`DC1..DC5`, `DC203`), **трёхсостоянийной защитой от сбоев (`True / False / None`)** и мгновенным восстановлением после сна Windows (`WM_POWERBROADCAST`).
+- **Быстрый транспорт «из коробки» под ТСПУ (`Telegram Direct WS` + `Happy Eyeballs`):** прямой **Telegram Direct WebSocket** для `DC2`/`DC4` и медиа-потоков (с детектором заморозки `< 24 КБ` и авто-откатом), резервный пул из **15 Anycast IP Cloudflare** и публичных доменов с двухруким **Staggered Happy Eyeballs** (`350 мс`), раздельным прогревом медиа-сокетов для быстрых стикеров и видео, **трёхсостоянийной защитой от сбоев (`True / False / None`)** и мгновенным восстановлением после сна Windows (`WM_POWERBROADCAST`).
 - **Адаптивный обход и ручной выбор режима («Способ обхода»):**
   1. **Автоподбор:** проверка устойчивого потока `> 22 КБ` (`DC2`) и доступности `DC203`, затем автоматический переход на **CF Port 80** или встроенный **`zapret2` (`winws2.exe` + Lua)**.
   2. **CF Port 80 (`ws://`):** работа через порт `80` без TLS, драйверов и прав администратора (MTProto-трафик внутри уже дважды зашифрован).
@@ -73,7 +73,7 @@
 3. **Проверка целостности сайдкаров:** перед запуском встроенного `zapret2`/`zapret1` проверяются закреплённые SHA-256 хэши всех 10 файлов `assets/winws/`.
 4. **Сетевые обращения программы:**
    - Локальный порт (`127.0.0.1:1080`) принимает подключения только с вашего компьютера.
-   - При старте выполняется один анонимный `GET`-запрос (`User-Agent: FreeTG/0.7.1`) к публичному списку доменов [`cfproxy-domains.txt`](https://raw.githubusercontent.com/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt).
+   - При старте выполняется один анонимный `GET`-запрос (`User-Agent: FreeTG/0.7.2`) к публичному списку доменов [`cfproxy-domains.txt`](https://raw.githubusercontent.com/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt).
    - Опционально (отключается в разделе «Дополнительно») выполняется анонимный `GET`-запрос к [`releases/latest`](https://api.github.com/repos/br1ckzzz/freetg/releases/latest) для проверки обновлений.
 5. **Локальные файлы:** `config.json`, `proxy.log` и опциональная запись автозапуска в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` хранятся только на вашем ПК.
 

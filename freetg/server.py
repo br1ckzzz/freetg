@@ -193,11 +193,6 @@ class FreeTGProxyServer:
                 sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
             except (OSError, AttributeError):
                 pass
-            for opt in (_socket.SO_RCVBUF, _socket.SO_SNDBUF):
-                try:
-                    sock.setsockopt(_socket.SOL_SOCKET, opt, 262144)
-                except (OSError, AttributeError):
-                    pass
 
         try:
             handshake = await asyncio.wait_for(
@@ -287,7 +282,7 @@ class FreeTGProxyServer:
         loop = asyncio.get_running_loop()
 
         def _protocol_factory():
-            reader = asyncio.StreamReader(limit=65536, loop=loop)
+            reader = asyncio.StreamReader(limit=262144, loop=loop)
             return _TrackedClientProtocol(reader, self._on_client_connected, loop=loop)
 
         last_exc: Optional[OSError] = None
