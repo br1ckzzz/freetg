@@ -53,6 +53,38 @@ pub fn StreamingSocket.send_ws_batch(
     sock.ws.send_binary_batch(parts)?
 }
 
+/// Begins a zero-alloc multi-frame binary WebSocket batch inside the socket's TX buffer.
+pub fn StreamingSocket.begin_ws_batch(
+    mut sock: StreamingSocket,
+) fails { freetg.transport.TransportError } {
+    sock.ws.begin_binary_batch()?
+}
+
+/// Appends one binary WebSocket frame to the pending batch in the socket's TX buffer.
+pub fn StreamingSocket.push_ws_batch(
+    mut sock: StreamingSocket,
+    data: [u8],
+) needs { std.sys.Random } fails { freetg.transport.TransportError } {
+    sock.ws.push_binary_batch(data)?
+}
+
+/// Flushes all binary WebSocket frames staged in the socket's TX buffer in a single write call.
+pub fn StreamingSocket.flush_ws_batch(
+    mut sock: StreamingSocket,
+) needs { std.sys.Net, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
+    sock.ws.flush_binary_batch()?
+}
+
+/// Borrows the underlying OS socket descriptor for `std.sys.Poll` registration.
+pub fn StreamingSocket.borrow_fd(sock: view StreamingSocket) -> std.os.BorrowedFd from { sock } {
+    sock.ws.borrow_fd()
+}
+
+/// Returns `true` if WebSocket frame bytes or underlying TLS plaintext/ciphertext are buffered.
+pub fn StreamingSocket.has_buffered_rx(sock: StreamingSocket) -> bool {
+    sock.ws.has_buffered_rx()
+}
+
 /// Sends a keepalive `WS PING` frame for RTT measurement.
 pub fn StreamingSocket.send_ping(
     mut sock: StreamingSocket,
@@ -66,6 +98,14 @@ pub fn StreamingSocket.set_nonblocking(
     on: bool,
 ) needs { std.sys.Net } fails { freetg.transport.TransportError } {
     sock.ws.set_nonblocking(on)?
+}
+
+/// Non-blocking zero-alloc poll for the next WebSocket message written directly into `out`.
+pub fn StreamingSocket.try_recv_ws_into(
+    mut sock: StreamingSocket,
+    mut out: std.bytes.Bytes,
+) -> freetg.transport.WsPollInto needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
+    sock.ws.try_recv_message_into(mut out)?
 }
 
 /// Non-blocking poll for the next WebSocket message.

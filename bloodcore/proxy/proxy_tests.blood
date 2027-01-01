@@ -1404,3 +1404,793 @@ test "proxy_prewarmer_uses_prewarm_targets_skips_full_buckets" {
         }
     } }
 }
+
+priv fn make_test_pattern(len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(((i * 31 + seed.to_u64() * 17 + 5) & 0xff).to_u8())
+    }
+    out
+}
+
+priv fn read_client_mtproto_packets(
+    cli_fd: std.os.Fd,
+    mut cli_dec: freetg.crypto.Aes256Ctr,
+    want_count: u64,
+) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let plain_acc = std.bytes.Bytes.new()
+    let rx_tmp = std.bytes.Bytes.new()
+    let packets: Vec<Vec<u8>> = []
+    let t0 = std.sys.Clock.now()
+
+    while packets.len() < want_count {
+        rx_tmp.clear()
+        match (try std.sys.Net.recv_upto(cli_fd, mut rx_tmp, 16_384)) {
+            .Ok(0) => break,
+            .Ok(n) => {
+                cli_dec.apply_bytes_in_place(mut rx_tmp, 0, n)
+                plain_acc.push_bytes(rx_tmp.view_range(0, n))
+                loop {
+                    match (try freetg.crypto.decode_mtproto_packet(plain_acc.view_of(), .Secure)) {
+                        .Ok(.Packet(pkt)) => {
+                            plain_acc.consume(pkt.consumed)
+                            packets.push(pkt.body)
+                            if packets.len() >= want_count {
+                                break
+                            }
+                        }
+                        .Ok(.Incomplete) => break,
+                        .Err(_) => return packets,
+                    }
+                }
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    break
+                }
+                if std.sys.Clock.now() >= t0 + 5_000_000_000 {
+                    break
+                }
+                if (try std.tasks.sleep(std.time.millis(2))).is_err() {
+                    break
+                }
+            }
+        }
+    }
+    packets
+}
+
+priv fn run_full_duplex_integrity_server(
+    srv_ch: std.sync.Channel<std.os.Fd>,
+    is_cf_direct: bool,
+    expected_bodies: Vec<Vec<u8>>,
+    reply_bodies: Vec<Vec<u8>>,
+    verified_ok: std.sync.Atomic<bool>,
+    aligned_frame_count: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let .Ok(fd) = (try srv_ch.recv()) else { return }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let rx = std.bytes.Bytes.new()
+    let .Some(f1) = read_one_ws_client_frame(fd, mut rx) else { return }
+
+    let (relay_init, first_cipher) = if !is_cf_direct {
+        if f1.payload.len() <= 64 {
+            return
+        }
+        (f1.payload.view_of()[0..64].to_vec(), f1.payload.view_of()[64..f1.payload.len()].to_vec())
+    } else {
+        if f1.payload.len() != 64 {
+            return
+        }
+        let .Some(f2) = read_one_ws_client_frame(fd, mut rx) else { return }
+        (f1.payload, f2.payload)
+    }
+
+    let (srv_dec, srv_enc) = server_derive_tg_ciphers(relay_init.view_of())
+    let plain_acc = std.bytes.Bytes.new()
+    let first_plain = srv_dec.apply_vec(first_cipher.view_of())
+    plain_acc.push_bytes(first_plain.view_of())
+
+    // Decode initial packet and send Reply 0 so the session enters steady state (`received_downstream = true`).
+    let .Ok(.Packet(p0)) = (try freetg.crypto.decode_mtproto_packet(plain_acc.view_of(), .Secure)) else {
+        return
+    }
+    plain_acc.consume(p0.consumed)
+    if !p0.body.view_of().eq(expected_bodies[0].view_of()) {
+        return
+    }
+    if (try freetg.crypto.encode_mtproto_reply(reply_bodies[0].view_of(), .Secure)) is .Ok(r0) {
+        let enc0 = srv_enc.apply_vec(r0.view_of())
+        let _ = send_ws_server_binary(fd, enc0.view_of())
+    } else {
+        return
+    }
+
+    // Receive remaining upstream packets across coalesced multi-frame batches and partial writes.
+    let got_idx: u64 = 1
+    let frames_after_init: u64 = 0
+    while got_idx < expected_bodies.len() {
+        let .Some(fr) = read_one_ws_client_frame(fd, mut rx) else { return }
+        frames_after_init += 1
+        let chunk_plain = srv_dec.apply_vec(fr.payload.view_of())
+        plain_acc.push_bytes(chunk_plain.view_of())
+        loop {
+            match (try freetg.crypto.decode_mtproto_packet(plain_acc.view_of(), .Secure)) {
+                .Ok(.Packet(pkt)) => {
+                    plain_acc.consume(pkt.consumed)
+                    if got_idx >= expected_bodies.len()
+                        || !pkt.body.view_of().eq(expected_bodies[got_idx].view_of())
+                    {
+                        return
+                    }
+                    got_idx += 1
+                }
+                .Ok(.Incomplete) => break,
+                .Err(_) => return,
+            }
+        }
+    }
+    aligned_frame_count.store(frames_after_init, .Release)
+    verified_ok.store(true, .Release)
+
+    // Send remaining downstream replies (including multi-KiB payload) over WS.
+    for i in 1u64..reply_bodies.len() {
+        if (try freetg.crypto.encode_mtproto_reply(reply_bodies[i].view_of(), .Secure)) is .Ok(rw) {
+            let enc = srv_enc.apply_vec(rw.view_of())
+            let _ = send_ws_server_binary(fd, enc.view_of())
+        }
+    }
+    send_ws_server_close(fd)
+}
+
+priv fn run_full_duplex_integrity_case(
+    is_cf_direct: bool,
+    seed_val: u64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, tls.Tls } {
+    let secret = try { freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)? } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let cli_obfs = make_test_client_init(secret, 2, (seed_val & 0xff).to_u8())
+    let .Some(hs) = freetg.crypto.try_handshake(cli_obfs.init_bytes, secret) else {
+        assert false
+        return
+    }
+
+    // Encrypted MTProto Secure bodies must have length `24 + 16 * k`.
+    let req_bodies: Vec<Vec<u8>> = [
+        make_test_pattern(24, 1),
+        make_test_pattern(40, 2),
+        make_test_pattern(88, 3),
+        make_test_pattern(136, 4),
+        make_test_pattern(520, 5),
+    ]
+    let reply_bodies: Vec<Vec<u8>> = [
+        make_test_pattern(40, 11),
+        make_test_pattern(248, 12),
+        make_test_pattern(8216, 13),
+        make_test_pattern(72, 14),
+    ]
+
+    let req_wires: Vec<Vec<u8>> = []
+    for i in 0u64..req_bodies.len() {
+        let w = try { freetg.crypto.encode_mtproto_reply(req_bodies[i].view_of(), .Secure)? } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        req_wires.push(w)
+    }
+
+    let .Ok((cli_fd, srv_fd)) = (try std.sim.SimNet.pair()) else {
+        assert false
+        return
+    }
+    defer std.sys.Net.close_quiet(move cli_fd)
+    let .Ok((up_c, up_s)) = (try std.sim.SimNet.pair()) else {
+        std.sys.Net.close_quiet(move srv_fd)
+        assert false
+        return
+    }
+
+    let up_ch = std.sync.Channel.new<StagedUpstream>(1)
+    let srv_ch = std.sync.Channel.new<std.os.Fd>(1)
+    let sess_fd_ch = std.sync.Channel.new<std.os.Fd>(1)
+    let pool_ch = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+    defer std.sync.Channel.close_drain(move up_ch) { move s => staged_close(move s) }
+    defer std.sync.Channel.close_drain(move srv_ch) { move f => std.sys.Net.close_quiet(move f) }
+    defer std.sync.Channel.close_drain(move sess_fd_ch) { move f => std.sys.Net.close_quiet(move f) }
+    defer std.sync.Channel.close_drain(move pool_ch) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+
+    match up_ch.try_send(StagedUpstream { fd: up_c }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => staged_close(move item),
+    }
+    send_fd_chan(srv_ch, move up_s)
+    send_fd_chan(sess_fd_ch, move srv_fd)
+
+    let worker_dom = if is_cf_direct { "" } else { "my.workers.dev" }
+    let roots = Shared.new(tls.TrustStore.new())
+    let pool = freetg.carousel.DcCarouselPool.new(
+        freetg.carousel.CarouselConfig { worker_domain: worker_dom, pool_size: 0 },
+        move roots,
+    )
+    defer freetg.carousel.DcCarouselPool.close(move pool)
+    if !is_cf_direct {
+        // Ensure DC2 skips Direct TG WS so the custom Worker path (`is_cf_direct = false`) runs.
+        pool.mark_direct_ws_failed(2)
+    }
+    send_pool_chan(pool_ch, freetg.carousel.DcCarouselPool.share(pool))
+
+    let counters = Shared.new_mutex(DialCounters {})
+    defer Shared.release_mutex(move counters)
+    let verified_ok = std.sync.Atomic.new(false)
+    let aligned_frames = std.sync.Atomic.new(0u64)
+    let got_all_replies = std.sync.Atomic.new(false)
+
+    // Pre-encrypt initial packet, 3 coalesced packets (triggers zero-alloc WS batching on CF direct),
+    // and 1 packet split across 2 partial writes.
+    let c0 = cli_obfs.encryptor.apply_vec(req_wires[0].view_of())
+    let coalesced = std.bytes.Bytes.new()
+    coalesced.push_bytes(req_wires[1].view_of())
+    coalesced.push_bytes(req_wires[2].view_of())
+    coalesced.push_bytes(req_wires[3].view_of())
+    let c_batch = cli_obfs.encryptor.apply_vec(coalesced.view_of())
+    let c4 = cli_obfs.encryptor.apply_vec(req_wires[4].view_of())
+    let split_cut = c4.len() / 2
+
+    let expected_copy: Vec<Vec<u8>> = []
+    for i in 0u64..req_bodies.len() { expected_copy.push(req_bodies[i].clone()) }
+    let replies_for_srv: Vec<Vec<u8>> = []
+    for i in 0u64..reply_bodies.len() { replies_for_srv.push(reply_bodies[i].clone()) }
+
+    provide { std.sys.Stdio.Null, ChannelUpstreamDialer(up_ch, 1, counters) } {
+        scope {
+            let t_srv = fork {
+                run_full_duplex_integrity_server(
+                    srv_ch,
+                    is_cf_direct,
+                    expected_copy,
+                    replies_for_srv,
+                    verified_ok,
+                    aligned_frames,
+                )
+            }
+            let t_sess = fork {
+                if (try sess_fd_ch.recv()) is .Ok(sfd) {
+                    if (try pool_ch.recv()) is .Ok(p) {
+                        defer freetg.carousel.DcCarouselPool.release(move p)
+                        let hs_local = hs.clone()
+                        run_client_session(move sfd, mut hs_local, p)
+                    } else {
+                        std.sys.Net.close_quiet(move sfd)
+                    }
+                }
+            }
+
+            // 1. Send initial request and await Reply 0.
+            assert send_fd_all_nb(cli_fd, c0.view_of())
+            let first_replies = read_client_mtproto_packets(cli_fd, mut cli_obfs.decryptor, 1)
+            assert first_replies.len() == 1
+            assert first_replies[0].view_of().eq(reply_bodies[0].view_of())
+
+            // 2. Send 3 coalesced packets in one write, then 1 packet split across 2 writes.
+            assert send_fd_all_nb(cli_fd, c_batch.view_of())
+            assert send_fd_all_nb(cli_fd, c4.view_of()[0..split_cut])
+            let _ = try std.tasks.sleep(std.time.millis(5))
+            assert send_fd_all_nb(cli_fd, c4.view_of()[split_cut..c4.len()])
+
+            // 3. Receive and verify all remaining downstream replies.
+            let rest = read_client_mtproto_packets(cli_fd, mut cli_obfs.decryptor, reply_bodies.len() - 1)
+            assert rest.len() == reply_bodies.len() - 1
+            let all_match = true
+            for i in 0u64..rest.len() {
+                if !rest[i].view_of().eq(reply_bodies[i + 1].view_of()) {
+                    all_match = false
+                }
+            }
+            got_all_replies.store(all_match, .Release)
+
+            std.tasks.Task.join_ok(move t_srv)
+            std.tasks.Task.join_ok(move t_sess)
+        }
+    }
+
+    assert verified_ok.load(.Acquire)
+    assert got_all_replies.load(.Acquire)
+    if is_cf_direct {
+        // MsgSplitter splits the 3 coalesced packets + 1 reassembled packet into 4 aligned WS frames.
+        assert aligned_frames.load(.Acquire) == 4
+    }
+}
+
+test "proxy_zero_alloc_full_duplex_cf_direct_and_worker_integrity" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(101)
+        run_full_duplex_integrity_case(true, 101)
+        run_full_duplex_integrity_case(false, 202)
+    } }
+}
+
+priv fn run_delayed_two_step_ws_server(
+    srv_ch: std.sync.Channel<std.os.Fd>,
+    seen_both: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let .Ok(fd) = (try srv_ch.recv()) else { return }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let rx = std.bytes.Bytes.new()
+    let .Some(f1) = read_one_ws_client_frame(fd, mut rx) else { return }
+    if f1.payload.len() != 64 { return }
+    let .Some(f2) = read_one_ws_client_frame(fd, mut rx) else { return }
+    let (srv_dec, srv_enc) = server_derive_tg_ciphers(f1.payload.view_of())
+
+    let p1 = srv_dec.apply_vec(f2.payload.view_of())
+    let .Ok(.Packet(pkt1)) = (try freetg.crypto.decode_mtproto_packet(p1.view_of(), .Secure)) else { return }
+    if !pkt1.body.view_of().eq(b"POLL_STEP_ONE_REQUEST_01") { return }
+
+    // Delay so session reactor parks on Poll.wait and wakes on WS FD readability.
+    let _ = try std.tasks.sleep(std.time.millis(12))
+    if (try freetg.crypto.encode_mtproto_reply(b"POLL_STEP_ONE_REPLY_OK!!", .Secure)) is .Ok(rw1) {
+        let _ = send_ws_server_binary(fd, srv_enc.apply_vec(rw1.view_of()).view_of())
+    }
+
+    let .Some(f3) = read_one_ws_client_frame(fd, mut rx) else { return }
+    let p2 = srv_dec.apply_vec(f3.payload.view_of())
+    let .Ok(.Packet(pkt2)) = (try freetg.crypto.decode_mtproto_packet(p2.view_of(), .Secure)) else { return }
+    if !pkt2.body.view_of().eq(b"POLL_STEP_TWO_REQUEST_02") { return }
+
+    let _ = try std.tasks.sleep(std.time.millis(12))
+    if (try freetg.crypto.encode_mtproto_reply(b"POLL_STEP_TWO_REPLY_OK!!", .Secure)) is .Ok(rw2) {
+        let _ = send_ws_server_binary(fd, srv_enc.apply_vec(rw2.view_of()).view_of())
+    }
+    seen_both.store(true, .Release)
+    send_ws_server_close(fd)
+}
+
+test "proxy_session_poll_reactor_wakes_both_fds_and_falls_back_on_failing_poll" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(303)
+        let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
+
+        // Case A: SpySimPoll verifies dual-FD registration, wakeups on both FDs, and clean close.
+        let poll_counters = Shared.new_mutex(PollSpyCounters {})
+        defer Shared.release_mutex(move poll_counters)
+        let obfs_a = make_test_client_init(secret, 2, 41)
+        let .Some(hs_a) = freetg.crypto.try_handshake(obfs_a.init_bytes, secret) else {
+            assert false
+            return
+        }
+        let req1 = freetg.crypto.encode_mtproto_reply(b"POLL_STEP_ONE_REQUEST_01", .Secure)?
+        let req2 = freetg.crypto.encode_mtproto_reply(b"POLL_STEP_TWO_REQUEST_02", .Secure)?
+        let c1_a = obfs_a.encryptor.apply_vec(req1.view_of())
+        let c2_a = obfs_a.encryptor.apply_vec(req2.view_of())
+
+        let up_ch_a = std.sync.Channel.new<StagedUpstream>(1)
+        let srv_ch_a = std.sync.Channel.new<std.os.Fd>(1)
+        let sess_ch_a = std.sync.Channel.new<std.os.Fd>(1)
+        let pool_ch_a = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+        defer std.sync.Channel.close_drain(move up_ch_a) { move s => staged_close(move s) }
+        defer std.sync.Channel.close_drain(move srv_ch_a) { move f => std.sys.Net.close_quiet(move f) }
+        defer std.sync.Channel.close_drain(move sess_ch_a) { move f => std.sys.Net.close_quiet(move f) }
+        defer std.sync.Channel.close_drain(move pool_ch_a) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+        let (cli_a, srv_a) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move cli_a)
+        send_fd_chan(sess_ch_a, move srv_a)
+        let (up_ac, up_as) = std.sim.SimNet.pair()?
+        match up_ch_a.try_send(StagedUpstream { fd: up_ac }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => staged_close(move item),
+        }
+        send_fd_chan(srv_ch_a, move up_as)
+
+        let roots_a = Shared.new(tls.TrustStore.new())
+        let pool_a = freetg.carousel.DcCarouselPool.new(freetg.carousel.CarouselConfig { pool_size: 0 }, move roots_a)
+        defer freetg.carousel.DcCarouselPool.close(move pool_a)
+        send_pool_chan(pool_ch_a, freetg.carousel.DcCarouselPool.share(pool_a))
+        let dial_c_a = Shared.new_mutex(DialCounters {})
+        defer Shared.release_mutex(move dial_c_a)
+        let seen_a = std.sync.Atomic.new(false)
+
+        provide {
+            std.sys.Stdio.Null,
+            SpySimPoll(poll_counters),
+            ChannelUpstreamDialer(up_ch_a, 1, dial_c_a),
+        } {
+            scope {
+                let t_up = fork { run_delayed_two_step_ws_server(srv_ch_a, seen_a) }
+                let t_sess = fork {
+                    if (try sess_ch_a.recv()) is .Ok(sfd) {
+                        if (try pool_ch_a.recv()) is .Ok(p) {
+                            defer freetg.carousel.DcCarouselPool.release(move p)
+                            let hs_local = hs_a.clone()
+                            run_client_session(move sfd, mut hs_local, p)
+                        } else {
+                            std.sys.Net.close_quiet(move sfd)
+                        }
+                    }
+                }
+
+                assert send_fd_all_nb(cli_a, c1_a.view_of())
+                let r1 = read_client_mtproto_packets(cli_a, mut obfs_a.decryptor, 1)
+                assert r1.len() == 1 && r1[0].view_of().eq(b"POLL_STEP_ONE_REPLY_OK!!")
+
+                // Pause so reactor parks idle on Poll.wait before client FD becomes readable.
+                let _ = try std.tasks.sleep(std.time.millis(12))
+                assert send_fd_all_nb(cli_a, c2_a.view_of())
+                let r2 = read_client_mtproto_packets(cli_a, mut obfs_a.decryptor, 1)
+                assert r2.len() == 1 && r2[0].view_of().eq(b"POLL_STEP_TWO_REPLY_OK!!")
+
+                std.tasks.Task.join_ok(move t_up)
+                std.tasks.Task.join_ok(move t_sess)
+            }
+        }
+
+        assert seen_a.load(.Acquire)
+        let p_snap = Shared.with_mutex(poll_counters) { mut c => c }
+        assert p_snap.opens == 1
+        assert p_snap.registers == 2
+        assert p_snap.waits >= 2
+        assert p_snap.ready_events >= 2
+        assert p_snap.closes == 1
+
+        // Case B: FailingPoll falls back cleanly to cooperative sleep without breaking relay.
+        let obfs_b = make_test_client_init(secret, 2, 42)
+        let .Some(hs_b) = freetg.crypto.try_handshake(obfs_b.init_bytes, secret) else {
+            assert false
+            return
+        }
+        let c1_b = obfs_b.encryptor.apply_vec(req1.view_of())
+        let c2_b = obfs_b.encryptor.apply_vec(req2.view_of())
+
+        let up_ch_b = std.sync.Channel.new<StagedUpstream>(1)
+        let srv_ch_b = std.sync.Channel.new<std.os.Fd>(1)
+        let sess_ch_b = std.sync.Channel.new<std.os.Fd>(1)
+        let pool_ch_b = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+        defer std.sync.Channel.close_drain(move up_ch_b) { move s => staged_close(move s) }
+        defer std.sync.Channel.close_drain(move srv_ch_b) { move f => std.sys.Net.close_quiet(move f) }
+        defer std.sync.Channel.close_drain(move sess_ch_b) { move f => std.sys.Net.close_quiet(move f) }
+        defer std.sync.Channel.close_drain(move pool_ch_b) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+        let (cli_b, srv_b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move cli_b)
+        send_fd_chan(sess_ch_b, move srv_b)
+        let (up_bc, up_bs) = std.sim.SimNet.pair()?
+        match up_ch_b.try_send(StagedUpstream { fd: up_bc }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => staged_close(move item),
+        }
+        send_fd_chan(srv_ch_b, move up_bs)
+
+        let roots_b = Shared.new(tls.TrustStore.new())
+        let pool_b = freetg.carousel.DcCarouselPool.new(freetg.carousel.CarouselConfig { pool_size: 0 }, move roots_b)
+        defer freetg.carousel.DcCarouselPool.close(move pool_b)
+        send_pool_chan(pool_ch_b, freetg.carousel.DcCarouselPool.share(pool_b))
+        let dial_c_b = Shared.new_mutex(DialCounters {})
+        defer Shared.release_mutex(move dial_c_b)
+        let seen_b = std.sync.Atomic.new(false)
+
+        provide {
+            std.sys.Stdio.Null,
+            FailingPoll,
+            ChannelUpstreamDialer(up_ch_b, 1, dial_c_b),
+        } {
+            scope {
+                let t_up = fork { run_delayed_two_step_ws_server(srv_ch_b, seen_b) }
+                let t_sess = fork {
+                    if (try sess_ch_b.recv()) is .Ok(sfd) {
+                        if (try pool_ch_b.recv()) is .Ok(p) {
+                            defer freetg.carousel.DcCarouselPool.release(move p)
+                            let hs_local = hs_b.clone()
+                            run_client_session(move sfd, mut hs_local, p)
+                        } else {
+                            std.sys.Net.close_quiet(move sfd)
+                        }
+                    }
+                }
+
+                assert send_fd_all_nb(cli_b, c1_b.view_of())
+                let r1 = read_client_mtproto_packets(cli_b, mut obfs_b.decryptor, 1)
+                assert r1.len() == 1 && r1[0].view_of().eq(b"POLL_STEP_ONE_REPLY_OK!!")
+                let _ = try std.tasks.sleep(std.time.millis(12))
+                assert send_fd_all_nb(cli_b, c2_b.view_of())
+                let r2 = read_client_mtproto_packets(cli_b, mut obfs_b.decryptor, 1)
+                assert r2.len() == 1 && r2[0].view_of().eq(b"POLL_STEP_TWO_REPLY_OK!!")
+
+                std.tasks.Task.join_ok(move t_up)
+                std.tasks.Task.join_ok(move t_sess)
+            }
+        }
+        assert seen_b.load(.Acquire)
+    } }
+}
+
+test "proxy_session_buffered_ws_rx_drains_without_poll_stall" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(304)
+        let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
+        let obfs = make_test_client_init(secret, 2, 51)
+        let .Some(hs) = freetg.crypto.try_handshake(obfs.init_bytes, secret) else {
+            assert false
+            return
+        }
+        let req_wire = freetg.crypto.encode_mtproto_reply(b"BUFFERED_RX_TRIGGER_0001", .Secure)?
+        let req_cipher = obfs.encryptor.apply_vec(req_wire.view_of())
+
+        let (cli_fd, srv_fd) = std.sim.SimNet.pair()?
+        errdefer std.sys.Net.close_quiet(move cli_fd)
+        errdefer std.sys.Net.close_quiet(move srv_fd)
+        let (up_c, up_s) = std.sim.SimNet.pair()?
+        // Keep `up_s` open and completely silent so the OS/SimNet socket is NEVER readable!
+        defer std.sys.Net.close_quiet(move up_s)
+
+        // Preload a complete 64-byte WS binary frame directly into `WsStream.rx_buf`
+        // (simulating bytes piggybacked after HTTP 101 `\r\n\r\n` or TLS record buffering).
+        let preloaded = std.bytes.Bytes.new()
+        let raw_payload: [u8; 64] = [0x42; 64]
+        freetg.transport.encode_ws_server_frame(
+            freetg.transport.WS_OP_BINARY,
+            true,
+            raw_payload,
+            mut preloaded,
+        )
+        let stream = freetg.transport.TransportStream.from_plain_fd(move up_c)
+        let ws = freetg.transport.WsStream.from_upgraded_stream(move stream, move preloaded)
+        assert ws.has_buffered_rx()
+        let sock = freetg.carousel.StreamingSocket.from_ws(
+            move ws,
+            freetg.carousel.DialRequest {
+                dc: 2,
+                dst_ip: "149.154.167.51",
+                cf_ip: "149.154.167.220",
+                cf_port: 443,
+                sni_host: "kws2.web.telegram.org",
+                http_host: "kws2.web.telegram.org",
+                path: "/apiws",
+                is_cf_direct: true,
+                is_direct_tg: true,
+                use_tls: false,
+                frag_tls: false,
+                timeout_ms: 1500,
+            },
+        )
+        assert sock.has_buffered_rx()
+
+        let roots = Shared.new(tls.TrustStore.new())
+        let pool = freetg.carousel.DcCarouselPool.new(freetg.carousel.CarouselConfig { pool_size: 0 }, move roots)
+        defer freetg.carousel.DcCarouselPool.close(move pool)
+        let prefetched = Shared.new_mutex<Vec<u8>>([])
+        defer Shared.release_mutex(move prefetched)
+
+        let up_ch = std.sync.Channel.new<StagedUpstream>(1)
+        defer std.sync.Channel.close_drain(move up_ch) { move s => staged_close(move s) }
+        let dial_c = Shared.new_mutex(DialCounters {})
+        defer Shared.release_mutex(move dial_c)
+        let sock_ch = std.sync.Channel.new<freetg.carousel.StreamingSocket>(1)
+        defer std.sync.Channel.close_drain(move sock_ch) { move s => freetg.carousel.StreamingSocket.close(move s) }
+        match sock_ch.try_send(move sock) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => freetg.carousel.StreamingSocket.close(move item),
+        }
+        let srv_ch = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move srv_ch) { move f => std.sys.Net.close_quiet(move f) }
+        send_fd_chan(srv_ch, move srv_fd)
+        let pool_ch = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+        defer std.sync.Channel.close_drain(move pool_ch) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+        send_pool_chan(pool_ch, freetg.carousel.DcCarouselPool.share(pool))
+
+        assert send_fd_all_nb(cli_fd, req_cipher.view_of())
+        let received_len: u64 = 0
+        provide { std.sys.Stdio.Null, ChannelUpstreamDialer(up_ch, 1, dial_c) } {
+            scope {
+                let t_sess = fork {
+                    if (try srv_ch.recv()) is .Ok(sfd) {
+                        if (try sock_ch.recv()) is .Ok(ws_sock) {
+                            if (try pool_ch.recv()) is .Ok(p) {
+                                defer freetg.carousel.DcCarouselPool.release(move p)
+                                let hs_local = hs.clone()
+                                run_streaming_with_socket(move sfd, mut hs_local, p, move ws_sock, prefetched)
+                            } else {
+                                freetg.carousel.StreamingSocket.close(move ws_sock)
+                                std.sys.Net.close_quiet(move sfd)
+                            }
+                        } else {
+                            std.sys.Net.close_quiet(move sfd)
+                        }
+                    }
+                }
+
+                let got = std.bytes.Bytes.new()
+                let t0 = std.sys.Clock.now()
+                while got.len() < 64 {
+                    match (try std.sys.Net.recv_upto(cli_fd, mut got, 256)) {
+                        .Ok(0) => break,
+                        .Ok(_) => continue,
+                        .Err(e) => {
+                            if !(e.kind is .WouldBlock) { break }
+                            if std.sys.Clock.now() >= t0 + 1_000_000_000 { break }
+                            if (try std.tasks.sleep(std.time.millis(2))).is_err() { break }
+                        }
+                    }
+                }
+                received_len = got.len()
+                std.sys.Net.close_quiet(move cli_fd)
+                std.tasks.Task.join_ok(move t_sess)
+            }
+        }
+        assert received_len == 64
+    } }
+}
+
+priv layer RecordingUpstreamDialer(
+    upstream_ch: std.sync.Channel<StagedUpstream>,
+    recorded_eps: Shared<Mutex<Vec<freetg.carousel.Endpoint>>>,
+): freetg.carousel.StreamDialer needs { std.sys.Net, std.sys.Clock } {
+    fn dial(
+        req: freetg.carousel.DialRequest,
+        roots: Shared<tls.TrustStore>,
+    ) -> freetg.carousel.StreamingSocket fails { freetg.transport.TransportError } {
+        let _ = roots
+        let ep = freetg.carousel.Endpoint { ip: req.cf_ip.clone(), port: req.cf_port }
+        Shared.with_mutex(recorded_eps) { mut eps => eps.push(ep) }
+        match upstream_ch.try_recv() {
+            .Ok(StagedUpstream { fd }) => {
+                let stream = freetg.transport.TransportStream.from_plain_fd(move fd)
+                let ws = freetg.transport.WsStream.from_upgraded_stream(move stream, std.bytes.Bytes.new())
+                freetg.carousel.StreamingSocket.from_ws(move ws, req)
+            }
+            .Err(_) => fail .Closed,
+        }
+    }
+}
+
+priv fn run_drop_clear_cooldowns_then_echo(
+    drop_ch: std.sync.Channel<std.os.Fd>,
+    good_ch: std.sync.Channel<std.os.Fd>,
+    pool_ch: std.sync.Channel<freetg.carousel.DcCarouselPool>,
+    saw_retry_req: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } {
+    let .Ok(pool) = (try pool_ch.recv()) else { return }
+    defer freetg.carousel.DcCarouselPool.release(move pool)
+
+    // Attempt 1 (Worker atomic frame): drop with 0 downstream bytes AND clear global cooldowns
+    // so only per-session `excluded_eps` prevents Attempt 2 from re-dialing the same endpoint!
+    if (try drop_ch.recv()) is .Ok(bad_fd) {
+        let rx1 = std.bytes.Bytes.new()
+        let _ = read_one_ws_client_frame(bad_fd, mut rx1)
+        pool.clear_all_cooldowns()
+        send_ws_server_close(bad_fd)
+        std.sys.Net.close_quiet(move bad_fd)
+    }
+
+    // Attempt 2: receives replayed atomic Worker frame and replies cleanly.
+    run_echo_dc_ws_server(good_ch, true, saw_retry_req)
+}
+
+test "proxy_retry_excludes_failed_endpoint_via_per_session_excluded_eps" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(404)
+        let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
+        // Target DC 3 (non-Direct) with a custom Worker so both attempts dial CF endpoints.
+        let obfs = make_test_client_init(secret, 3, 61)
+        let .Some(hs) = freetg.crypto.try_handshake(obfs.init_bytes, secret) else {
+            assert false
+            return
+        }
+        let req_wire = freetg.crypto.encode_mtproto_reply(b"PING_FROM_TG_DESKTOP_01!", .Secure)?
+        let req_cipher = obfs.encryptor.apply_vec(req_wire.view_of())
+
+        let up_ch = std.sync.Channel.new<StagedUpstream>(2)
+        let drop_ch = std.sync.Channel.new<std.os.Fd>(1)
+        let good_ch = std.sync.Channel.new<std.os.Fd>(1)
+        let srv_box = std.sync.Channel.new<std.os.Fd>(1)
+        let p_sess_box = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+        let p_up_box = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+        defer std.sync.Channel.close_drain(move up_ch) { move s => staged_close(move s) }
+        defer std.sync.Channel.close_drain(move drop_ch) { move f => std.sys.Net.close_quiet(move f) }
+        defer std.sync.Channel.close_drain(move good_ch) { move f => std.sys.Net.close_quiet(move f) }
+        defer std.sync.Channel.close_drain(move srv_box) { move f => std.sys.Net.close_quiet(move f) }
+        defer std.sync.Channel.close_drain(move p_sess_box) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+        defer std.sync.Channel.close_drain(move p_up_box) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+
+        let (up1_c, up1_s) = std.sim.SimNet.pair()?
+        match up_ch.try_send(StagedUpstream { fd: up1_c }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => staged_close(move item),
+        }
+        send_fd_chan(drop_ch, move up1_s)
+
+        let (up2_c, up2_s) = std.sim.SimNet.pair()?
+        match up_ch.try_send(StagedUpstream { fd: up2_c }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => staged_close(move item),
+        }
+        send_fd_chan(good_ch, move up2_s)
+
+        let (cli_fd, srv_fd) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        assert send_fd_all_nb(cli_fd, req_cipher.view_of())
+        send_fd_chan(srv_box, move srv_fd)
+
+        let roots = Shared.new(tls.TrustStore.new())
+        let pool = freetg.carousel.DcCarouselPool.new(
+            freetg.carousel.CarouselConfig { worker_domain: "my.workers.dev", pool_size: 0 },
+            move roots,
+        )
+        defer freetg.carousel.DcCarouselPool.close(move pool)
+        send_pool_chan(p_sess_box, freetg.carousel.DcCarouselPool.share(pool))
+        send_pool_chan(p_up_box, freetg.carousel.DcCarouselPool.share(pool))
+
+        let recorded_eps = Shared.new_mutex<Vec<freetg.carousel.Endpoint>>([])
+        defer Shared.release_mutex(move recorded_eps)
+        let saw_retry_req = std.sync.Atomic.new(false)
+        let got_reply = std.sync.Atomic.new(false)
+
+        provide { std.sys.Stdio.Null, RecordingUpstreamDialer(up_ch, recorded_eps) } {
+            scope {
+                let t_up = fork { run_drop_clear_cooldowns_then_echo(drop_ch, good_ch, p_up_box, saw_retry_req) }
+                let t_sess = fork {
+                    if (try srv_box.recv()) is .Ok(sfd) {
+                        if (try p_sess_box.recv()) is .Ok(p) {
+                            defer freetg.carousel.DcCarouselPool.release(move p)
+                            let hs_local = hs.clone()
+                            run_client_session(move sfd, mut hs_local, p)
+                        } else {
+                            std.sys.Net.close_quiet(move sfd)
+                        }
+                    }
+                }
+
+                let replies = read_client_mtproto_packets(cli_fd, mut obfs.decryptor, 1)
+                if replies.len() == 1 && replies[0].view_of().eq(b"PONG_FROM_TG_DC2_OK!!!!!") {
+                    got_reply.store(true, .Release)
+                }
+
+                std.tasks.Task.join_ok(move t_up)
+                std.tasks.Task.join_ok(move t_sess)
+            }
+        }
+
+        assert saw_retry_req.load(.Acquire)
+        assert got_reply.load(.Acquire)
+        assert pool.stats().requests_retried == 1
+        let eps = Shared.with_mutex(recorded_eps) { mut v => v.clone() }
+        assert eps.len() == 2
+        assert eps[0] != eps[1]
+    } }
+}

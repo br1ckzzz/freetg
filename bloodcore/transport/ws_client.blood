@@ -201,6 +201,48 @@ pub fn WsStream.send_binary(
     ws.tx_buf.clear()
 }
 
+/// Begins a zero-alloc multi-frame binary batch inside `ws.tx_buf`.
+pub fn WsStream.begin_binary_batch(mut ws: WsStream) fails { TransportError } {
+    if ws.closed {
+        fail .Closed
+    }
+    ws.tx_buf.clear()
+}
+
+/// Encodes and appends one binary WebSocket frame into the pending batch in `ws.tx_buf`.
+pub fn WsStream.push_binary_batch(
+    mut ws: WsStream,
+    data: [u8],
+) needs { std.sys.Random } fails { TransportError } {
+    if ws.closed {
+        fail .Closed
+    }
+    let mask = random_mask()?
+    encode_ws_client_frame(WS_OP_BINARY, data, mask, mut ws.tx_buf)
+}
+
+/// Flushes all binary WebSocket frames staged in `ws.tx_buf` in a single write call.
+pub fn WsStream.flush_binary_batch(
+    mut ws: WsStream,
+) needs { std.sys.Net, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    if ws.closed {
+        ws.tx_buf.clear()
+        fail .Closed
+    }
+    if ws.tx_buf.is_empty() {
+        return
+    }
+    let sent_len = ws.tx_buf.len()
+    let res = try ws.stream.write_all(ws.tx_buf.view_of())
+    ws.tx_buf.clear()
+    match res {
+        .Ok(_) => {
+            ws.bytes_tx += sent_len
+        }
+        .Err(e) => fail e,
+    }
+}
+
 /// Encodes and writes multiple binary WebSocket frames in a single write call.
 pub fn WsStream.send_binary_batch(
     mut ws: WsStream,
@@ -371,8 +413,6 @@ pub fn WsStream.try_recv_message_into(
 ) -> WsPollInto needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
     if ws.closed {
         let _ = ws.probe_idle_alive(0, 0)
-        let _ = ws.has_buffered_rx()
-        let _ = ws.borrow_fd()
         return .Closed
     }
     let base = out.len()

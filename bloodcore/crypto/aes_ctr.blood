@@ -279,14 +279,6 @@ pub fn reencrypt_in_place(mut dec: Aes256Ctr, mut enc: Aes256Ctr, mut data: [u8]
 pub fn Aes256Ctr.apply_into(mut c: Aes256Ctr, src: [u8], mut out: std.bytes.Bytes) {
     let n = src.len()
     if n == 0 {
-        let noop = Aes256Ctr {
-            rk: [0; 60],
-            counter: [0; 16],
-            ks_block: [0; 16],
-            ks_pos: AES_BLOCK_LEN,
-        }
-        let empty = out.slice_mut(0, 0)
-        reencrypt_in_place(mut c, mut noop, mut empty)
         return
     }
     let start = out.len()

@@ -1,7 +1,7 @@
 /// Experimental FreeTG BloodCore CLI entry point (parity with `run_freetg.py`).
 namespace freetg
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.3.0"
 
 @derive(Eq, Show)
 priv enum SelftestError {

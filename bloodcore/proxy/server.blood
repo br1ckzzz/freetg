@@ -119,7 +119,7 @@ pub fn handle_client_socket(
     secret: [u8; 16],
     pool: freetg.carousel.DcCarouselPool,
     stats: Shared<Mutex<ServerStats>>,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
     let verbose = pool.config().verbose
     Shared.with_mutex(stats) { mut st =>
         st.connections_total += 1
@@ -214,7 +214,7 @@ priv fn run_client_worker(
     jobs_ch: std.sync.Channel<ClientJob>,
     secret: [u8; 16],
     stats: Shared<Mutex<ServerStats>>,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
     loop {
         match (try jobs_ch.recv()) {
             .Ok(job) => {
