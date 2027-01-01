@@ -100,7 +100,8 @@ pub fn handle_client_socket(
     secret: [u8; 16],
     pool: freetg.carousel.DcCarouselPool,
     stats: Shared<Mutex<ServerStats>>,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+    let verbose = pool.config().verbose
     Shared.with_mutex(stats) { mut st =>
         st.connections_total += 1
         st.connections_active += 1
@@ -114,6 +115,7 @@ pub fn handle_client_socket(
     let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).is_ok()
     let hs_opt = read_exact_timeout(client_fd, freetg.crypto.HANDSHAKE_LEN, HANDSHAKE_TIMEOUT_NS)
     let .Some(hs_vec) = hs_opt else {
+        if verbose { std.sys.Stdio.eprintln("[session] client closed/timed out before 64B handshake") }
         std.sys.Net.close_quiet(move client_fd)
         return
     }
@@ -127,8 +129,12 @@ pub fn handle_client_socket(
     }
     let .Some(hs) = freetg.crypto.try_handshake(hs_arr, secret) else {
         Shared.with_mutex(stats) { mut st => st.connections_bad += 1 }
+        if verbose { std.sys.Stdio.eprintln("[session] bad MTProto handshake rejected") }
         std.sys.Net.close_quiet(move client_fd)
         return
+    }
+    if verbose {
+        std.sys.Stdio.eprintln("[session] handshake ok -> DC${hs.dc_id} idx=${hs.dc_idx} media=${hs.is_media} test=${hs.is_test_dc}")
     }
     run_client_session(move client_fd, mut hs, pool)
 }
@@ -189,7 +195,7 @@ priv fn run_client_worker(
     jobs_ch: std.sync.Channel<ClientJob>,
     secret: [u8; 16],
     stats: Shared<Mutex<ServerStats>>,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
     loop {
         match (try jobs_ch.recv()) {
             .Ok(job) => {

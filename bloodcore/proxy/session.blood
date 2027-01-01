@@ -387,14 +387,17 @@ pub fn run_streaming_with_socket(
     pool: freetg.carousel.DcCarouselPool,
     move initial_ws: freetg.carousel.StreamingSocket,
     prefetched: Shared<Mutex<Vec<u8>>>,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+    let verbose = pool.config().verbose
     let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).is_ok()
     let first_opt = wait_first_client_chunk(client_fd, prefetched)
     let .Some(first_chunk) = first_opt else {
+        if verbose { std.sys.Stdio.eprintln("[session] DC${hs.dc_id} no first client chunk") }
         freetg.carousel.StreamingSocket.close(move initial_ws)
         std.sys.Net.close_quiet(move client_fd)
         return
     }
+    if verbose { std.sys.Stdio.eprintln("[session] DC${hs.dc_id} first_chunk=${first_chunk.len()}B") }
 
     pool.record_bytes_tx(first_chunk.len())
     let pending_plain = hs.decryptor.apply_vec(first_chunk.view_of())
@@ -459,6 +462,9 @@ pub fn run_streaming_with_socket(
             combined.push_bytes(relay.init_bytes)
             combined.push_bytes(boot_tg.view_of())
             (try ws.send_ws(combined.view_of())).is_ok()
+        }
+        if verbose {
+            std.sys.Stdio.eprintln("[session] DC${hs.dc_id} attempt=$attempt host=${ws.host} ep=${ws.cf_ip}:${ws.cf_port} direct=${ws.is_direct_tg} init_ok=$init_ok")
         }
 
         if !init_ok {
@@ -593,7 +599,13 @@ pub fn run_streaming_with_socket(
                         }
                     }
                     .Ok(.Pending) => break,
-                    .Ok(.Closed) | .Err(_) => {
+                    .Ok(.Closed) => {
+                        if verbose { std.sys.Stdio.eprintln("[session] DC${hs.dc_id} ws closed (rx=${stream_rx_bytes}B)") }
+                        ws_closed = true
+                        break
+                    }
+                    .Err(e) => {
+                        if verbose { std.sys.Stdio.eprintln("[session] DC${hs.dc_id} ws recv err: $e") }
                         ws_closed = true
                         break
                     }
@@ -716,7 +728,8 @@ pub fn run_client_session(
     move client_fd: std.os.Fd,
     mut hs: freetg.crypto.ClientHandshake,
     pool: freetg.carousel.DcCarouselPool,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+    let verbose = pool.config().verbose
     let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).is_ok()
     let target = freetg.carousel.DcTarget {
         dc: hs.dc_id,
@@ -729,14 +742,19 @@ pub fn run_client_session(
     let acquired = dial_cancel_on_client_gone(move client_fd, pool, target, true, prefetched)
     match move acquired {
         .Connected { client_fd: live_fd, sock } => {
+            if verbose {
+                std.sys.Stdio.eprintln("[session] DC${hs.dc_id} acquired host=${sock.host} ep=${sock.cf_ip}:${sock.cf_port}")
+            }
             run_streaming_with_socket(move live_fd, mut hs, pool, move sock, prefetched)
         }
         .ClientGone { client_fd: gone_opt } => {
+            if verbose { std.sys.Stdio.eprintln("[session] DC${hs.dc_id} client disconnected during dial") }
             if move gone_opt is .Some(f) {
                 std.sys.Net.close_quiet(move f)
             }
         }
         .Failed { client_fd: fail_opt } => {
+            if verbose { std.sys.Stdio.eprintln("[session] DC${hs.dc_id} dial failed") }
             if move fail_opt is .Some(f) {
                 std.sys.Net.close_quiet(move f)
             }

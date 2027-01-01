@@ -299,6 +299,7 @@ pub fn to_carousel_config(cfg: ProxyConfig) -> freetg.carousel.CarouselConfig {
         prefer_port80_cf: cfg.prefer_port80_cf,
         allow_port80_fallback: cfg.allow_port80_fallback,
         auto_tls_frag: cfg.auto_tls_frag,
+        verbose: cfg.verbose,
     }
 }
 

@@ -397,6 +397,7 @@ pub struct CarouselConfig {
     pub prefer_port80_cf: bool = false
     pub allow_port80_fallback: bool = true
     pub auto_tls_frag: bool = false
+    pub verbose: bool = false
 }
 
 /// Mutable routing, cooldown, EWMA RTT, and statistics state inside `DcCarouselPool`.

@@ -343,7 +343,7 @@ test "proxy_cancel_on_client_gone_aborts_stalled_dial" {
         send_fd_chan(cli_box, move cli_peer)
 
         let t0 = std.sys.Clock.now()
-        provide { ChannelUpstreamDialer(up_ch, 5000, counters) } {
+        provide { std.sys.Stdio.Null, ChannelUpstreamDialer(up_ch, 5000, counters) } {
             scope {
                 let closer = fork {
                     if (try cli_box.recv()) is .Ok(c) {
@@ -440,7 +440,7 @@ test "proxy_64k_retry_buffer_replays_after_pre_first_byte_drop" {
         let saw_retry_req = std.sync.Atomic.new(false)
         let got_reply = std.sync.Atomic.new(false)
 
-        provide { ChannelUpstreamDialer(up_ch, 2, counters) } {
+        provide { std.sys.Stdio.Null, ChannelUpstreamDialer(up_ch, 2, counters) } {
             scope {
                 let t_up = fork { run_drop_then_echo_servers(drop_ch, good_ch, saw_retry_req) }
                 let t_sess = fork {
@@ -546,7 +546,7 @@ test "proxy_direct_tg_ws_midstream_freeze_24k_threshold" {
         defer freetg.carousel.DcCarouselPool.close(move pool_a)
         let counters_a = Shared.new_mutex(DialCounters {})
         defer Shared.release_mutex(move counters_a)
-        provide { ChannelUpstreamDialer(up_ch_a, 1, counters_a) } {
+        provide { std.sys.Stdio.Null, ChannelUpstreamDialer(up_ch_a, 1, counters_a) } {
             scope {
                 let t = fork { run_direct_freeze_ws_server(srv_ch_a, 4096) }
                 run_client_session(move srv_a, mut hs_a, pool_a)
@@ -594,7 +594,7 @@ test "proxy_direct_tg_ws_midstream_freeze_24k_threshold" {
         defer freetg.carousel.DcCarouselPool.close(move pool_b)
         let counters_b = Shared.new_mutex(DialCounters {})
         defer Shared.release_mutex(move counters_b)
-        provide { ChannelUpstreamDialer(up_ch_b, 1, counters_b) } {
+        provide { std.sys.Stdio.Null, ChannelUpstreamDialer(up_ch_b, 1, counters_b) } {
             scope {
                 let t = fork { run_direct_freeze_ws_server(srv_ch_b, freetg.carousel.DIRECT_WS_FREEZE_THRESHOLD) }
                 run_client_session(move srv_b, mut hs_b, pool_b)
@@ -657,7 +657,7 @@ test "proxy_custom_worker_uses_atomic_first_ws_frame" {
         let counters = Shared.new_mutex(DialCounters {})
         defer Shared.release_mutex(move counters)
         let saw_atomic = std.sync.Atomic.new(false)
-        provide { ChannelUpstreamDialer(up_ch, 1, counters) } {
+        provide { std.sys.Stdio.Null, ChannelUpstreamDialer(up_ch, 1, counters) } {
             scope {
                 let t = fork { run_echo_dc_ws_server(srv_ch, true, saw_atomic) }
                 run_client_session(move srv_fd, mut hs, pool)
