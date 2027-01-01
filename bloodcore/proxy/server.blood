@@ -1,0 +1,293 @@
+/// Local MTProto TCP proxy server accepting `dd`-secret clients and dispatching
+/// concurrent `ClientSession` fibers over `DcCarouselPool`.
+/// Mirrors `freetg/server.py:FreeTGProxyServer`.
+namespace freetg.proxy
+
+/// Cumulative connection counters tracked by `TcpProxyServer`.
+@derive(Copy, Eq, Show)
+pub struct ServerStats {
+    pub connections_total: u64 = 0
+    pub connections_active: u64 = 0
+    pub connections_bad: u64 = 0
+}
+
+/// Formats byte counts into compact human-readable strings (`B`, `KB`, `MB`, `GB`, `TB`).
+pub fn format_human_bytes(n: u64) -> str {
+    if n < 1024 {
+        return "${n}B"
+    }
+    let kb_tenths = (n * 10) / 1024
+    if kb_tenths < 10_240 {
+        return "${kb_tenths / 10}.${kb_tenths % 10}KB"
+    }
+    let mb_tenths = (n * 10) / 1_048_576
+    if mb_tenths < 10_240 {
+        return "${mb_tenths / 10}.${mb_tenths % 10}MB"
+    }
+    let gb_tenths = (n * 10) / 1_073_741_824
+    if gb_tenths < 10_240 {
+        return "${gb_tenths / 10}.${gb_tenths % 10}GB"
+    }
+    let tb_tenths = (n * 10) / 1_099_511_627_776
+    "${tb_tenths / 10}.${tb_tenths % 10}TB"
+}
+
+/// Formats the FreeTG BloodCore startup banner including `tg://proxy` connect links.
+pub fn format_startup_banner(
+    cfg: freetg.config.ProxyConfig,
+    bound_ports: [u16],
+    version: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("================================================================\n")
+    out.push_str("  FreeTG BloodCore ")
+    out.push_str(version)
+    out.push_str(" - Native Carousel MTProto Proxy\n")
+    out.push_str("  AES backend   : Blood pure-AES-256-CTR (zero-GC)\n")
+    let worker_label = if cfg.worker_domain.is_empty() {
+        "public CF pool (19+ domains, Direct TG WS)"
+    } else {
+        cfg.worker_domain.clone()
+    }
+    out.push_str("  Worker domain : ")
+    out.push_str(worker_label)
+    out.push_str(" (mode=")
+    out.push_str(cfg.mode)
+    out.push_str(")\n")
+    let bypass_label = if cfg.prefer_port80_cf {
+        "CF Port 80 (ws)"
+    } else if cfg.frag_tls {
+        "TLS ClientHello Frag"
+    } else {
+        "direct/auto"
+    }
+    out.push_str("  Bypass        : ")
+    out.push_str(bypass_label)
+    out.push_str("\n")
+    out.push_str("  Pool per DC   : ")
+    out.push_u64(cfg.pool_size)
+    out.push_str(" pre-warmed sockets\n")
+    for i in 0u64..bound_ports.len() {
+        let port = bound_ports[i]
+        let link = freetg.config.tg_proxy_url(cfg.host, port, cfg.secret_hex)
+        out.push_str("  Listen        : ")
+        out.push_str(cfg.host)
+        out.push_str(":")
+        out.push_u64(port.to_u64())
+        out.push_str("\n  Connect link  : ")
+        out.push_str(link)
+        out.push_str("\n")
+    }
+    out.push_str("================================================================\n")
+    out.to_str() ?? ""
+}
+
+/// Formats one periodic statistics line matching `freetg/server.py:_stats_loop`.
+pub fn format_stats_line(
+    srv: ServerStats,
+    pool_stats: freetg.carousel.CarouselStats,
+    idle_count: u64,
+) -> str {
+    let up = format_human_bytes(pool_stats.bytes_tx)
+    let down = format_human_bytes(pool_stats.bytes_rx)
+    "stats: active=${srv.connections_active} total=${srv.connections_total} bad=${srv.connections_bad} | reqs_ok=${pool_stats.requests_ok} retried=${pool_stats.requests_retried} failed=${pool_stats.requests_failed} | sockets_open=${pool_stats.sockets_opened} rotated=${pool_stats.sockets_rotated} idle=$idle_count | up=$up down=$down"
+}
+
+/// Handles one accepted local Telegram TCP client socket: reads the 64-byte obfs2 handshake,
+/// validates the `dd`-secret, and executes `run_client_session`.
+pub fn handle_client_socket(
+    move client_fd: std.os.Fd,
+    secret: [u8; 16],
+    pool: freetg.carousel.DcCarouselPool,
+    stats: Shared<Mutex<ServerStats>>,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+    Shared.with_mutex(stats) { mut st =>
+        st.connections_total += 1
+        st.connections_active += 1
+    }
+    defer Shared.with_mutex(stats) { mut st =>
+        if st.connections_active > 0 {
+            st.connections_active -= 1
+        }
+    }
+
+    let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).is_ok()
+    let hs_opt = read_exact_timeout(client_fd, freetg.crypto.HANDSHAKE_LEN, HANDSHAKE_TIMEOUT_NS)
+    let .Some(hs_vec) = hs_opt else {
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+    if hs_vec.len() != 64 {
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+    let hs_arr: [u8; 64] = [0; 64]
+    for i in 0u64..64u64 {
+        hs_arr[i] = hs_vec[i]
+    }
+    let .Some(hs) = freetg.crypto.try_handshake(hs_arr, secret) else {
+        Shared.with_mutex(stats) { mut st => st.connections_bad += 1 }
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+    run_client_session(move client_fd, mut hs, pool)
+}
+
+priv fn is_addr_in_use(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Exists => true,
+        .Other { code } => code == 10048 || code == 98 || code == 48,
+        _ => false,
+    }
+}
+
+/// Binds a non-blocking TCP listener on `(host, port)` with up to 5 retries on `EADDRINUSE`.
+pub fn bind_listener_with_retry(
+    host: str,
+    port: u16,
+) -> (std.os.Fd, u16) needs { std.sys.Net, std.tasks.Tasks } fails { freetg.transport.TransportError } {
+    let addr = try { std.sys.SocketAddr.parse_ip(host, port)? } catch {
+        std.Malformed { .. } => fail .BadAddress { addr: "$host:$port" }
+    }
+    for attempt in 0u64..5u64 {
+        match (try std.sys.Net.listen(addr, std.sys.ListenOptions {})) {
+            .Ok(fd) => {
+                errdefer std.sys.Net.close_quiet(move fd)
+                let bound_port = try { std.sys.Net.local_port(fd)? } catch {
+                    e => fail .Io { kind: e.kind, path: e.path.clone() }
+                }
+                try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+                    e => fail .Io { kind: e.kind, path: e.path.clone() }
+                }
+                return (fd, bound_port)
+            }
+            .Err(e) => {
+                if !is_addr_in_use(e) || attempt == 4 {
+                    fail .Io { kind: e.kind, path: e.path.clone() }
+                }
+                try { std.tasks.sleep(std.time.millis(300))? } catch {
+                    std.tasks.Cancelled {} => fail .Closed
+                }
+            }
+        }
+    }
+    fail .Closed
+}
+
+priv linear struct ClientJob {
+    client_fd: std.os.Fd
+    pool: freetg.carousel.DcCarouselPool
+}
+
+priv fn client_job_close(move job: ClientJob) needs { std.sys.Net, tls.Tls } {
+    let ClientJob { client_fd, pool } = job
+    std.sys.Net.close_quiet(move client_fd)
+    freetg.carousel.DcCarouselPool.release(move pool)
+}
+
+priv fn run_client_worker(
+    jobs_ch: std.sync.Channel<ClientJob>,
+    secret: [u8; 16],
+    stats: Shared<Mutex<ServerStats>>,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+    loop {
+        match (try jobs_ch.recv()) {
+            .Ok(job) => {
+                let ClientJob { client_fd, pool } = job
+                defer freetg.carousel.DcCarouselPool.release(move pool)
+                handle_client_socket(move client_fd, secret, pool, stats)
+            }
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Runs the local MTProto TCP proxy accept loop on `listeners` until `stop_flag` is set
+/// (or `max_connections` has been accepted when `max_connections > 0`).
+///
+/// Spawns `worker_count` concurrent session fibers inside a structured `scope` so every
+/// accepted client and socket is cleanly joined and closed on shutdown.
+pub fn serve_listeners(
+    move listeners: Vec<std.os.Fd>,
+    secret: [u8; 16],
+    pool: freetg.carousel.DcCarouselPool,
+    stats: Shared<Mutex<ServerStats>>,
+    stop_flag: Shared<std.sync.Atomic<bool>>,
+    worker_count: u64,
+    max_connections: u64,
+    stats_interval_secs: u64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+    defer Vec.drain_with(move listeners) { move fd => std.sys.Net.close_quiet(move fd) }
+    let workers = if worker_count == 0 { 1 } else if worker_count > 64 { 64 } else { worker_count }
+
+    let jobs_ch = std.sync.Channel.new<ClientJob>(workers * 4)
+    defer std.sync.Channel.close_drain(move jobs_ch) { move job => client_job_close(move job) }
+
+    let stats_handle = Shared.share(stats)
+    defer Shared.release_mutex(move stats_handle)
+
+    let accepted: u64 = 0
+    let last_stats_ns = std.sys.Clock.now()
+
+    scope {
+        let worker_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..workers {
+            let t = fork { run_client_worker(jobs_ch, secret, stats_handle) }
+            Vec.push_linear(mut worker_tasks, move t)
+        }
+
+        while !(stop_flag.with { f => f.load(.Acquire) }) {
+            if max_connections > 0 && accepted >= max_connections {
+                break
+            }
+            let got_any = false
+            let view_fds = Vec.view_linear(listeners)
+            for i in 0u64..view_fds.len() {
+                if max_connections > 0 && accepted >= max_connections {
+                    break
+                }
+                match (try std.sys.Net.accept_nonblocking(view_fds[i])) {
+                    .Ok(client_fd) => {
+                        got_any = true
+                        accepted += 1
+                        let job = ClientJob {
+                            client_fd,
+                            pool: freetg.carousel.DcCarouselPool.share(pool),
+                        }
+                        match jobs_ch.try_send(move job) {
+                            .Ok(_) => {}
+                            .Err(.Full { item }) => client_job_close(move item),
+                            .Err(.Closed { item }) => client_job_close(move item),
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+
+            if stats_interval_secs > 0 {
+                let now_ns = std.sys.Clock.now()
+                if now_ns >= last_stats_ns + stats_interval_secs * 1_000_000_000 {
+                    last_stats_ns = now_ns
+                    let srv_snap = Shared.with_mutex(stats) { mut s => s }
+                    let line = format_stats_line(srv_snap, pool.stats(), pool.active_idle_count())
+                    std.sys.Stdio.eprintln(line)
+                }
+            }
+
+            if !got_any {
+                let slept = try {
+                    std.tasks.sleep(std.time.millis(5))?
+                    true
+                } catch {
+                    std.tasks.Cancelled {} => false
+                }
+                if !slept {
+                    break
+                }
+            }
+        }
+
+        std.sync.Channel.close(jobs_ch)
+        Vec.drain_with(move worker_tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}

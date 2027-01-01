@@ -1,0 +1,362 @@
+/// Application configuration (`config.json` load/save with `.bak` recovery),
+/// bypass mode mapping, `tg://proxy` link generation, and TCP port probing.
+/// Full behavioral parity with Python `freetg/app_config.py` and `run_freetg.py`.
+namespace freetg.config
+
+/// Default FreeTG application directory name under `%APPDATA%` / `$XDG_CONFIG_HOME`.
+pub const APP_NAME: str = "FreeTG"
+
+/// Portable data directory name next to the executable.
+pub const PORTABLE_DIR_NAME: str = "FreeTG_data"
+
+/// Preferred TCP ports probed by `find_free_port` (exact order from `app_config.py`).
+pub const PREFERRED_PORTS: [u16; 7] = [1080, 1088, 1081, 8443, 1443, 10808, 2080]
+
+/// Errors returned when parsing or validating `config.json`.
+@derive(Eq, Show)
+pub enum ConfigError {
+    MalformedJson { detail: str },
+    InvalidSecret { detail: str },
+    InvalidPort { port: u64 },
+}
+
+/// Persistent `config.json` schema shared between Python FreeTG and BloodCore.
+@derive(Eq, Show, std.Json)
+pub struct AppConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 1080
+    pub secret: str = freetg.crypto.DEFAULT_SECRET
+    pub worker_domain: str = ""
+    pub mode: str = "auto"
+    pub bypass_mode: str = "auto"
+    pub desync_profile: str = "auto"
+    pub pool_size: u64 = freetg.carousel.DEFAULT_POOL_SIZE_PER_DC
+    pub frag_tls: bool = false
+    pub builtin_desync: bool = true
+    pub tg_web_bypass: bool = false
+    pub auto_tune: bool = true
+    pub verbose: bool = false
+    pub log_max_mb: u64 = 5
+    pub autostart: bool = false
+    pub check_updates: bool = true
+    pub skipped_update_tag: str = ""
+    pub theme: str = "auto"
+}
+
+/// Runtime proxy server configuration (equivalent of Python `FreeTGConfig`).
+@derive(Eq, Show)
+pub struct ProxyConfig {
+    pub host: str = "127.0.0.1"
+    pub ports: Vec<u16>
+    pub secret_hex: str = freetg.crypto.DEFAULT_SECRET
+    pub worker_domain: str = ""
+    pub mode: str = "auto"
+    pub pool_size: u64 = freetg.carousel.DEFAULT_POOL_SIZE_PER_DC
+    pub frag_tls: bool = false
+    pub prefer_port80_cf: bool = false
+    pub allow_port80_fallback: bool = true
+    pub auto_tls_frag: bool = false
+    pub stats_interval_secs: u64 = 30
+    pub verbose: bool = false
+}
+
+/// Returns a default `AppConfig` matching `freetg/app_config.py:DEFAULT_CONFIG`.
+pub fn AppConfig.defaults() -> AppConfig {
+    AppConfig {}
+}
+
+/// Parses a `config.json` string into `AppConfig`, applying defaults for absent keys
+/// and preserving forward compatibility with unknown keys.
+pub fn parse_app_config_json(text: str) -> AppConfig fails { ConfigError } {
+    let cur = std.json.Cursor.new(text)
+    let kind = try { cur.kind()? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    if kind != .Object {
+        fail .MalformedJson { detail: "root JSON value must be an object" }
+    }
+    let defs = AppConfig.defaults()
+    let host = try { cur.str_or("host", defs.host)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let port_u64 = try { cur.u64_or("port", defs.port.to_u64())? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    if port_u64 == 0 || port_u64 > 65535 {
+        fail .InvalidPort { port: port_u64 }
+    }
+    let secret = try { cur.str_or("secret", defs.secret)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let worker_domain = try { cur.str_or("worker_domain", defs.worker_domain)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let mode = try { cur.str_or("mode", defs.mode)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let bypass_mode = try { cur.str_or("bypass_mode", defs.bypass_mode)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let desync_profile = try { cur.str_or("desync_profile", defs.desync_profile)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let pool_size = try { cur.u64_or("pool_size", defs.pool_size)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let frag_tls = try { cur.bool_or("frag_tls", defs.frag_tls)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let builtin_desync = try { cur.bool_or("builtin_desync", defs.builtin_desync)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let tg_web_bypass = try { cur.bool_or("tg_web_bypass", defs.tg_web_bypass)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let auto_tune = try { cur.bool_or("auto_tune", defs.auto_tune)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let verbose = try { cur.bool_or("verbose", defs.verbose)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let log_max_mb = try { cur.u64_or("log_max_mb", defs.log_max_mb)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let autostart = try { cur.bool_or("autostart", defs.autostart)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let check_updates = try { cur.bool_or("check_updates", defs.check_updates)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let skipped_update_tag = try { cur.str_or("skipped_update_tag", defs.skipped_update_tag)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    let theme = try { cur.str_or("theme", defs.theme)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+
+    AppConfig {
+        host,
+        port: port_u64.to_u16(),
+        secret,
+        worker_domain,
+        mode,
+        bypass_mode,
+        desync_profile,
+        pool_size,
+        frag_tls,
+        builtin_desync,
+        tg_web_bypass,
+        auto_tune,
+        verbose,
+        log_max_mb,
+        autostart,
+        check_updates,
+        skipped_update_tag,
+        theme,
+    }
+}
+
+/// Serializes `AppConfig` as 2-space pretty-printed JSON compatible with Python `config.json`.
+pub fn format_app_config_json(cfg: AppConfig) -> str {
+    let compact = std.json.encode(cfg)
+    std.json.format_pretty(compact) ?? compact
+}
+
+/// Resolves the FreeTG configuration directory (`--config-dir` override, `%APPDATA%/FreeTG`,
+/// `$XDG_CONFIG_HOME/FreeTG`, or `$HOME/.config/FreeTG`).
+pub fn resolve_config_dir(override_dir: Option<str>) -> str needs { std.sys.Env } {
+    if override_dir is .Some(dir) && !dir.trim().is_empty() {
+        return dir.trim().clone()
+    }
+    if std.sys.Env.var("APPDATA") is .Some(appdata) && !appdata.trim().is_empty() {
+        return std.path.join(appdata.trim(), APP_NAME)
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.trim().is_empty() {
+        return std.path.join(xdg.trim(), APP_NAME)
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        return std.path.join(std.path.join(home.trim(), ".config"), APP_NAME)
+    }
+    PORTABLE_DIR_NAME
+}
+
+/// Returns the default `config.json` path inside `config_dir`.
+pub fn config_file_path(config_dir: str) -> str {
+    std.path.join(config_dir, "config.json")
+}
+
+priv fn generate_random_secret_hex() -> str needs { std.sys.Random } {
+    let raw_res = try std.sys.Random.bytes(16)
+    if raw_res is .Ok(raw) && raw.len() == 16 {
+        let arr: [u8; 16] = [0; 16]
+        for i in 0u64..16u64 {
+            arr[i] = raw[i]
+        }
+        return freetg.crypto.secret_to_hex(arr)
+    }
+    freetg.crypto.DEFAULT_SECRET
+}
+
+priv fn try_read_config_file(path: str) -> Option<AppConfig> needs { std.sys.Fs } {
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !exists {
+        return .None
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    match text_opt {
+        .Some(text) => (try parse_app_config_json(text)).ok(),
+        .None => .None,
+    }
+}
+
+/// Atomically persists `cfg` to `config_path`, preserving the previous valid JSON in
+/// `<config_path>.bak` so an interrupted write can never lose the user's MTProto secret.
+pub fn save_config_at(
+    config_path: str,
+    cfg: AppConfig,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(config_path)) is .Ok(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let bak_path = "${config_path}.bak"
+    if (try std.sys.Fs.exists(config_path)).ok() ?? false {
+        let existing_opt: Option<str> = try std.sys.Fs.read_text(config_path)
+        if existing_opt is .Some(existing) && existing.trim().starts_with("{") {
+            std.sys.Fs.write_atomic(bak_path, existing)?
+        }
+    }
+    let payload = format_app_config_json(cfg)
+    std.sys.Fs.write_atomic(config_path, payload)?
+}
+
+/// Loads `config.json` from `config_path`, falling back to `<config_path>.bak` (and restoring
+/// primary) if corrupted, or generating a fresh config with a random 16-byte secret.
+pub fn load_config_at(
+    config_path: str,
+) -> AppConfig needs { std.sys.Fs, std.sys.Random } {
+    if try_read_config_file(config_path) is .Some(cfg) {
+        return cfg
+    }
+    let bak_path = "${config_path}.bak"
+    if try_read_config_file(bak_path) is .Some(restored) {
+        let _ = (try save_config_at(config_path, restored)).is_ok()
+        return restored
+    }
+    let fresh = AppConfig.defaults()
+    fresh.secret = generate_random_secret_hex()
+    fresh
+}
+
+/// Converts a saved `AppConfig` into a validated `ProxyConfig`, mapping `bypass_mode`
+/// identically to `freetg/app_config.py:to_freetg_config`.
+pub fn to_proxy_config(
+    cfg: AppConfig,
+    stats_interval_secs: u64,
+) -> ProxyConfig fails { ConfigError } {
+    let domain = freetg.carousel.sanitize_worker_domain(cfg.worker_domain)
+    let mode_low = std.text.ascii_lower_str(cfg.mode.trim())
+    let mode = if mode_low == "v1" || mode_low == "v2" { mode_low } else { "auto" }
+
+    let bmode = std.text.ascii_lower_str(cfg.bypass_mode.trim())
+    let (frag_tls, prefer_port80_cf, allow_port80_fallback) = match bmode {
+        "port80" => (false, true, true),
+        "tls_frag" => (true, false, false),
+        "windivert" | "windivert1" | "direct" => (false, false, false),
+        _ => (cfg.frag_tls, false, true),
+    }
+
+    let secret_bytes = try { freetg.crypto.normalize_secret(cfg.secret)? } catch {
+        e => fail .InvalidSecret { detail: "$e" }
+    }
+    let secret_hex = freetg.crypto.secret_to_hex(secret_bytes)
+    let host_trimmed = cfg.host.trim()
+    let host = if host_trimmed.is_empty() { "127.0.0.1" } else { host_trimmed.clone() }
+    let clamped_pool = if cfg.pool_size > 10 { 10 } else { cfg.pool_size }
+    let port = if cfg.port == 0 { 1080u16 } else { cfg.port }
+
+    ProxyConfig {
+        host,
+        ports: [port],
+        secret_hex,
+        worker_domain: domain,
+        mode,
+        pool_size: clamped_pool,
+        frag_tls,
+        prefer_port80_cf,
+        allow_port80_fallback,
+        auto_tls_frag: false,
+        stats_interval_secs,
+        verbose: cfg.verbose,
+    }
+}
+
+/// Converts a `ProxyConfig` into the corresponding `CarouselConfig`.
+pub fn to_carousel_config(cfg: ProxyConfig) -> freetg.carousel.CarouselConfig {
+    freetg.carousel.CarouselConfig {
+        worker_domain: cfg.worker_domain.clone(),
+        pool_size: cfg.pool_size,
+        frag_tls: cfg.frag_tls,
+        prefer_port80_cf: cfg.prefer_port80_cf,
+        allow_port80_fallback: cfg.allow_port80_fallback,
+        auto_tls_frag: cfg.auto_tls_frag,
+    }
+}
+
+/// Maps wildcard bind addresses (`""`, `"0.0.0.0"`, `"::"`) to `"127.0.0.1"` for `tg://proxy` links.
+pub fn get_link_host(host: str) -> str {
+    let cleaned = host.trim()
+    if cleaned.is_empty() || cleaned == "0.0.0.0" || cleaned == "::" {
+        "127.0.0.1"
+    } else {
+        cleaned.clone()
+    }
+}
+
+/// Builds the Telegram Desktop one-click `tg://proxy?server=...&port=...&secret=dd...` URL.
+pub fn tg_proxy_url(host: str, port: u16, secret_hex: str) -> str {
+    let link_host = get_link_host(host)
+    let clean_secret = match (try freetg.crypto.normalize_secret(secret_hex)) {
+        .Ok(bytes) => freetg.crypto.secret_to_hex(bytes),
+        .Err(_) => freetg.crypto.DEFAULT_SECRET,
+    }
+    "tg://proxy?server=$link_host&port=$port&secret=dd$clean_secret"
+}
+
+/// Returns `true` if `(host, port)` can be bound right now on TCP.
+pub fn is_port_available(host: str, port: u16) -> bool needs { std.sys.Net } {
+    if port == 0 {
+        return false
+    }
+    let bind_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() }
+    let addr = match (try std.sys.SocketAddr.parse_ip(bind_host, port)) {
+        .Ok(a) => a,
+        .Err(_) => return false,
+    }
+    match (try std.sys.Net.listen(addr, std.sys.ListenOptions {})) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Returns the first available port in `PREFERRED_PORTS`, or an OS-assigned ephemeral port.
+pub fn find_free_port(host: str) -> u16 needs { std.sys.Net } {
+    let bind_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() }
+    for p in PREFERRED_PORTS {
+        if is_port_available(bind_host, p) {
+            return p
+        }
+    }
+    if (try std.sys.SocketAddr.parse_ip(bind_host, 0)) is .Ok(addr) {
+        if (try std.sys.Net.listen(addr, std.sys.ListenOptions {})) is .Ok(fd) {
+            let port = (try std.sys.Net.local_port(fd)).ok() ?? 1088u16
+            std.sys.Net.close_quiet(move fd)
+            if port > 0 {
+                return port
+            }
+        }
+    }
+    1088
+}

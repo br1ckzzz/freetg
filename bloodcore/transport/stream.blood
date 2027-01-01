@@ -73,12 +73,43 @@ pub fn split_client_hello_around_sni(record: [u8], sni: str) -> Option<u64> {
     .Some(cut)
 }
 
-priv fn send_fd_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { TransportError } {
+/// Non-blocking read poll outcome from `TransportStream.try_read_into`.
+@derive(Copy, Eq, Show)
+pub enum ReadStatus {
+    Bytes { count: u64 },
+    WouldBlock,
+    Eof,
+}
+
+priv fn send_fd_all(
+    fd: std.os.Fd,
+    data: [u8],
+) needs { std.sys.Net, std.tasks.Tasks } fails { TransportError } {
     if data.len() == 0 {
         return
     }
-    try { std.sys.Net.send(fd, data)? } catch {
-        e => fail map_io_err(e)
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let off: u64 = 0
+    while off < tx.len() {
+        let res = try std.sys.Net.send_from(fd, tx, off)
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    fail .Closed
+                }
+                off += n
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    try { std.tasks.sleep(std.time.millis(1))? } catch {
+                        std.tasks.Cancelled {} => fail .Closed
+                    }
+                    continue
+                }
+                fail map_io_err(e)
+            }
+        }
     }
 }
 
@@ -295,11 +326,21 @@ pub fn TransportStream.at_eof(s: TransportStream) -> bool {
     s.eof && s.rx_plain.is_empty()
 }
 
+/// Switches the underlying socket between non-blocking and blocking mode.
+pub fn TransportStream.set_nonblocking(
+    s: TransportStream,
+    on: bool,
+) needs { std.sys.Net } fails { TransportError } {
+    try { std.sys.Net.set_nonblocking(s.fd, on)? } catch {
+        e => fail map_io_err(e)
+    }
+}
+
 /// Writes all bytes in `data` to the underlying TCP or TLS stream.
 pub fn TransportStream.write_all(
     mut s: TransportStream,
     data: [u8],
-) needs { std.sys.Net, tls.Tls } fails { TransportError } {
+) needs { std.sys.Net, std.tasks.Tasks, tls.Tls } fails { TransportError } {
     if data.len() == 0 {
         return
     }
@@ -391,6 +432,103 @@ pub fn TransportStream.read_into(
         s.eof = true
     }
     got
+}
+
+/// Non-blocking single-step read into `out`. Returns `.WouldBlock` when no data is ready.
+pub fn TransportStream.try_read_into(
+    mut s: TransportStream,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+) -> ReadStatus needs { std.sys.Net, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    if max_bytes == 0 {
+        return .WouldBlock
+    }
+    if s.tls_conn is .Some(conn) {
+        if !s.rx_plain.is_empty() {
+            let take = if s.rx_plain.len() < max_bytes { s.rx_plain.len() } else { max_bytes }
+            out.push_bytes(s.rx_plain.view_range(0, take))
+            s.rx_plain.consume(take)
+            return .Bytes { count: take }
+        }
+        if s.eof {
+            return .Eof
+        }
+        loop {
+            s.open_scratch.clear()
+            s.tx_cipher.clear()
+            let opened = try {
+                tls.Tls.open_record(conn, mut s.rx_cipher, mut s.open_scratch, mut s.tx_cipher)?
+            } catch {
+                e => {
+                    if !s.tx_cipher.is_empty() {
+                        let _ = send_fd_best_effort(s.fd, s.tx_cipher.view_of())
+                        s.tx_cipher.clear()
+                    }
+                    fail map_tls_err(e)
+                }
+            }
+
+            if !s.tx_cipher.is_empty() {
+                send_fd_all(s.fd, s.tx_cipher.view_of())?
+                s.tx_cipher.clear()
+            }
+
+            match opened {
+                .Data => {
+                    if !s.open_scratch.is_empty() {
+                        s.rx_plain.push_bytes(s.open_scratch.view_of())
+                        s.open_scratch.clear()
+                        let take = if s.rx_plain.len() < max_bytes { s.rx_plain.len() } else { max_bytes }
+                        out.push_bytes(s.rx_plain.view_range(0, take))
+                        s.rx_plain.consume(take)
+                        return .Bytes { count: take }
+                    }
+                }
+                .Handled => {}
+                .PeerClosed => {
+                    s.eof = true
+                    return .Eof
+                }
+                .NeedMore => {
+                    s.recv_scratch.clear()
+                    let res = try std.sys.Net.recv_upto(s.fd, mut s.recv_scratch, 16384)
+                    match res {
+                        .Ok(0) => {
+                            s.eof = true
+                            return .Eof
+                        }
+                        .Ok(_) => {
+                            s.rx_cipher.push_bytes(s.recv_scratch.view_of())
+                        }
+                        .Err(e) => {
+                            if e.kind is .WouldBlock {
+                                return .WouldBlock
+                            }
+                            fail map_io_err(e)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if s.eof {
+        return .Eof
+    }
+    let res = try std.sys.Net.recv_upto(s.fd, mut out, max_bytes)
+    match res {
+        .Ok(0) => {
+            s.eof = true
+            .Eof
+        }
+        .Ok(n) => .Bytes { count: n },
+        .Err(e) => {
+            if e.kind is .WouldBlock {
+                return .WouldBlock
+            }
+            fail map_io_err(e)
+        }
+    }
 }
 
 /// Gracefully shuts down TLS (sending `close_notify` when established) and closes the socket.

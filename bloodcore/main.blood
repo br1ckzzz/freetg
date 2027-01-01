@@ -1,4 +1,4 @@
-/// Experimental FreeTG BloodCore CLI entry point.
+/// Experimental FreeTG BloodCore CLI entry point (parity with `run_freetg.py`).
 namespace freetg
 
 pub const VERSION: str = "0.1.0"
@@ -6,6 +6,266 @@ pub const VERSION: str = "0.1.0"
 @derive(Eq, Show)
 priv enum SelftestError {
     CheckFailed { detail: str },
+}
+
+@derive(Eq, Show)
+pub enum CliError {
+    MissingValue { flag: str },
+    InvalidValue { flag: str, value: str },
+    UnknownFlag { flag: str },
+}
+
+/// Parsed CLI options matching `run_freetg.py` plus BloodCore diagnostics.
+@derive(Eq, Show)
+pub struct CliOptions {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 1080
+    pub auto_port: bool = false
+    pub extra_ports: Vec<u16>
+    pub secret: str = freetg.crypto.DEFAULT_SECRET
+    pub worker_domain: str = ""
+    pub mode: str = "auto"
+    pub bypass_mode: str = "auto"
+    pub pool_size: u64 = freetg.carousel.DEFAULT_POOL_SIZE_PER_DC
+    pub frag_tls: bool = false
+    pub use_config: bool = false
+    pub config_dir: Option<str> = .None
+    pub portable: bool = false
+    pub stats_interval_secs: u64 = 30
+    pub verbose: bool = false
+    pub print_link_only: bool = false
+    pub save_config_only: bool = false
+    pub workers: u64 = 32
+}
+
+/// Top-level command parsed from command-line arguments.
+@derive(Eq, Show)
+pub enum CliCommand {
+    Help,
+    Version,
+    Selftest,
+    ProbeWs { ip: str, port: u16, host: str, frag_tls: bool },
+    ProbeDc { dc: u16, is_media: bool, worker_domain: str, prefer_port80_cf: bool, frag_tls: bool },
+    Serve { opts: CliOptions },
+}
+
+priv fn parse_port_arg(flag: str, raw: str) -> u16 fails { CliError } {
+    let val = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail .InvalidValue { flag: flag.clone(), value: raw.clone() }
+        std.Overflow { .. } => fail .InvalidValue { flag: flag.clone(), value: raw.clone() }
+    }
+    if val == 0 || val > 65535 {
+        fail .InvalidValue { flag: flag.clone(), value: raw.clone() }
+    }
+    val.to_u16()
+}
+
+priv fn parse_u64_arg(flag: str, raw: str) -> u64 fails { CliError } {
+    try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail .InvalidValue { flag: flag.clone(), value: raw.clone() }
+        std.Overflow { .. } => fail .InvalidValue { flag: flag.clone(), value: raw.clone() }
+    }
+}
+
+/// Parses command-line arguments (`std.os.args()`) into a typed `CliCommand`.
+pub fn parse_cli_args(args: Vec<str>) -> CliCommand fails { CliError } {
+    if args.len() > 0 {
+        let first = args[0]
+        if first == "-h" || first == "--help" {
+            return .Help
+        }
+        if first == "--version" {
+            return .Version
+        }
+        if first == "--selftest" {
+            return .Selftest
+        }
+        if first == "--probe-ws" {
+            if args.len() < 4 {
+                fail .MissingValue { flag: "--probe-ws <ip> <port> <host>" }
+            }
+            let port = parse_port_arg("--probe-ws", args[2])?
+            let frag_tls = args.len() >= 5 && args[4] == "--frag-tls"
+            return .ProbeWs {
+                ip: args[1].clone(),
+                port,
+                host: args[3].clone(),
+                frag_tls,
+            }
+        }
+        if first == "--probe-dc" {
+            if args.len() < 2 {
+                fail .MissingValue { flag: "--probe-dc <dc>" }
+            }
+            let dc = parse_u64_arg("--probe-dc", args[1])?.to_u16()
+            let is_media = false
+            let worker_domain = ""
+            let prefer_port80_cf = false
+            let frag_tls = false
+            let i: u64 = 2
+            while i < args.len() {
+                let flag = args[i]
+                if flag == "--media" {
+                    is_media = true
+                } else if flag == "--port80" {
+                    prefer_port80_cf = true
+                } else if flag == "--frag-tls" {
+                    frag_tls = true
+                } else if flag == "--worker" {
+                    if i + 1 >= args.len() {
+                        fail .MissingValue { flag: "--worker" }
+                    }
+                    i += 1
+                    worker_domain = args[i].clone()
+                } else {
+                    fail .UnknownFlag { flag: flag.clone() }
+                }
+                i += 1
+            }
+            return .ProbeDc { dc, is_media, worker_domain, prefer_port80_cf, frag_tls }
+        }
+    }
+
+    let opts = CliOptions { extra_ports: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        } else if arg == "--host" {
+            if i + 1 >= args.len() { fail .MissingValue { flag: "--host" } }
+            i += 1
+            opts.host = args[i].clone()
+        } else if arg == "--port" {
+            if i + 1 >= args.len() { fail .MissingValue { flag: "--port" } }
+            i += 1
+            opts.port = parse_port_arg("--port", args[i])?
+        } else if arg == "--auto-port" {
+            opts.auto_port = true
+        } else if arg == "--extra-port" {
+            if i + 1 >= args.len() { fail .MissingValue { flag: "--extra-port" } }
+            i += 1
+            let p = parse_port_arg("--extra-port", args[i])?
+            if !opts.extra_ports.contains(p) {
+                opts.extra_ports.push(p)
+            }
+        } else if arg == "--secret" {
+            if i + 1 >= args.len() { fail .MissingValue { flag: "--secret" } }
+            i += 1
+            opts.secret = args[i].clone()
+        } else if arg == "--worker-domain" {
+            if i + 1 >= args.len() { fail .MissingValue { flag: "--worker-domain" } }
+            i += 1
+            opts.worker_domain = args[i].clone()
+        } else if arg == "--mode" {
+            if i + 1 >= args.len() { fail .MissingValue { flag: "--mode" } }
+            i += 1
+            let m = std.text.ascii_lower_str(args[i].trim())
+            if m != "auto" && m != "v1" && m != "v2" {
+                fail .InvalidValue { flag: "--mode", value: args[i].clone() }
+            }
+            opts.mode = m
+        } else if arg == "--bypass-mode" {
+            if i + 1 >= args.len() { fail .MissingValue { flag: "--bypass-mode" } }
+            i += 1
+            let bm = std.text.ascii_lower_str(args[i].trim())
+            if bm != "auto" && bm != "port80" && bm != "tls_frag" && bm != "direct" {
+                fail .InvalidValue { flag: "--bypass-mode", value: args[i].clone() }
+            }
+            opts.bypass_mode = bm
+        } else if arg == "--pool-size" {
+            if i + 1 >= args.len() { fail .MissingValue { flag: "--pool-size" } }
+            i += 1
+            opts.pool_size = parse_u64_arg("--pool-size", args[i])?
+        } else if arg == "--frag-tls" {
+            opts.frag_tls = true
+        } else if arg == "--use-config" {
+            opts.use_config = true
+        } else if arg == "--config-dir" {
+            if i + 1 >= args.len() { fail .MissingValue { flag: "--config-dir" } }
+            i += 1
+            opts.config_dir = .Some(args[i].clone())
+        } else if arg == "--portable" {
+            opts.portable = true
+        } else if arg == "--stats-interval" {
+            if i + 1 >= args.len() { fail .MissingValue { flag: "--stats-interval" } }
+            i += 1
+            opts.stats_interval_secs = parse_u64_arg("--stats-interval", args[i])?
+        } else if arg == "-v" || arg == "--verbose" {
+            opts.verbose = true
+        } else if arg == "--print-link" {
+            opts.print_link_only = true
+        } else if arg == "--save-config" {
+            opts.save_config_only = true
+        } else if arg == "--workers" {
+            if i + 1 >= args.len() { fail .MissingValue { flag: "--workers" } }
+            i += 1
+            opts.workers = parse_u64_arg("--workers", args[i])?
+        } else {
+            fail .UnknownFlag { flag: arg.clone() }
+        }
+        i += 1
+    }
+    .Serve { opts }
+}
+
+/// Resolves `CliOptions` (optionally backed by `config.json`) into a runtime `ProxyConfig`.
+pub fn resolve_proxy_config(
+    opts: CliOptions,
+) -> (freetg.config.ProxyConfig, freetg.config.AppConfig, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } fails { freetg.config.ConfigError } {
+    let dir_override: Option<str> = if opts.config_dir.is_some() {
+        opts.config_dir.clone()
+    } else if opts.portable {
+        .Some(freetg.config.PORTABLE_DIR_NAME)
+    } else {
+        .None
+    }
+    let cfg_dir = freetg.config.resolve_config_dir(dir_override)
+    let cfg_path = freetg.config.config_file_path(cfg_dir)
+
+    if opts.use_config {
+        let saved = freetg.config.load_config_at(cfg_path)
+        let proxy = freetg.config.to_proxy_config(saved, opts.stats_interval_secs)?
+        if opts.auto_port && !proxy.ports.is_empty() && !freetg.config.is_port_available(proxy.host, proxy.ports[0]) {
+            proxy.ports[0] = freetg.config.find_free_port(proxy.host)
+        }
+        for ep in opts.extra_ports {
+            if !proxy.ports.contains(ep) {
+                proxy.ports.push(ep)
+            }
+        }
+        if opts.verbose {
+            proxy.verbose = true
+        }
+        return (proxy, saved, cfg_path)
+    }
+
+    let primary_port = if opts.auto_port && !freetg.config.is_port_available(opts.host, opts.port) {
+        freetg.config.find_free_port(opts.host)
+    } else {
+        opts.port
+    }
+    let ports: Vec<u16> = [primary_port]
+    for ep in opts.extra_ports {
+        if !ports.contains(ep) {
+            ports.push(ep)
+        }
+    }
+
+    let app_cfg = freetg.config.AppConfig {
+        host: opts.host.clone(),
+        port: primary_port,
+        secret: opts.secret.clone(),
+        worker_domain: freetg.carousel.sanitize_worker_domain(opts.worker_domain),
+        mode: opts.mode.clone(),
+        bypass_mode: opts.bypass_mode.clone(),
+        pool_size: opts.pool_size,
+        frag_tls: opts.frag_tls,
+        verbose: opts.verbose,
+    }
+    let proxy = freetg.config.to_proxy_config(app_cfg, opts.stats_interval_secs)?
+    proxy.ports = ports
+    (proxy, app_cfg, cfg_path)
 }
 
 priv fn run_crypto_selftest() needs { std.sys.Random } fails { SelftestError } {
@@ -198,10 +458,102 @@ priv fn run_carousel_selftest() fails { SelftestError } {
     }
 }
 
+priv fn run_config_and_proxy_selftest() fails { SelftestError } {
+    let def_cfg = freetg.config.AppConfig.defaults()
+    let json = freetg.config.format_app_config_json(def_cfg)
+    let parsed = try { freetg.config.parse_app_config_json(json)? } catch {
+        e => fail .CheckFailed { detail: "config_roundtrip: $e" }
+    }
+    if parsed != def_cfg {
+        fail .CheckFailed { detail: "config_mismatch" }
+    }
+    let proxy_cfg = try { freetg.config.to_proxy_config(parsed, 30)? } catch {
+        e => fail .CheckFailed { detail: "to_proxy_config: $e" }
+    }
+    let _ = freetg.config.to_carousel_config(proxy_cfg)
+    if freetg.config.get_link_host("0.0.0.0") != "127.0.0.1" {
+        fail .CheckFailed { detail: "link_host" }
+    }
+    if !freetg.config.tg_proxy_url("127.0.0.1", 1080, freetg.crypto.DEFAULT_SECRET).starts_with("tg://proxy?") {
+        fail .CheckFailed { detail: "tg_proxy_url" }
+    }
+    if freetg.config.APP_NAME != "FreeTG" || freetg.config.PREFERRED_PORTS.len() != 7 {
+        fail .CheckFailed { detail: "config_constants" }
+    }
+    if freetg.proxy.format_human_bytes(2048) != "2.0KB"
+        || freetg.proxy.MAX_RETRY_BUFFER != 65_536
+        || freetg.proxy.FIRST_CLIENT_READ_TIMEOUT_NS != 30_000_000_000
+        || freetg.proxy.INITIAL_UPSTREAM_REPLAY_TIMEOUT_NS != 3_500_000_000
+        || freetg.proxy.INITIAL_UPSTREAM_NOREPLAY_TIMEOUT_NS != 25_000_000_000
+        || freetg.proxy.WS_KEEPALIVE_NS != 35_000_000_000
+        || freetg.proxy.WS_MAX_SILENT_PINGS != 3
+        || freetg.proxy.HANDSHAKE_TIMEOUT_NS != 10_000_000_000
+    {
+        fail .CheckFailed { detail: "proxy_constants" }
+    }
+    let banner = freetg.proxy.format_startup_banner(proxy_cfg, [1080u16], VERSION)
+    if !banner.contains("tg://proxy?") {
+        fail .CheckFailed { detail: "startup_banner" }
+    }
+    let stats_line = freetg.proxy.format_stats_line(
+        freetg.proxy.ServerStats {},
+        freetg.carousel.CarouselStats {},
+        0,
+    )
+    if !stats_line.starts_with("stats:") {
+        fail .CheckFailed { detail: "stats_line" }
+    }
+}
+
 priv fn run_selftest() needs { std.sys.Random } fails { SelftestError } {
     run_crypto_selftest()?
     run_transport_selftest()?
     run_carousel_selftest()?
+    run_config_and_proxy_selftest()?
+}
+
+priv fn probe_ws_endpoint(
+    ip: str,
+    port: u16,
+    host: str,
+    use_tls: bool,
+    frag_tls: bool,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
+    let store = if use_tls {
+        try { tls.TrustStore.system()? } catch {
+            e => fail .Tls { detail: "system_roots: $e" }
+        }
+    } else {
+        tls.TrustStore.new()
+    }
+    let roots = Shared.new(move store)
+    defer Shared.release(move roots)
+
+    let cfg = freetg.transport.WsConnectConfig {
+        ip: ip.clone(),
+        port,
+        sni_host: host.clone(),
+        http_host: host.clone(),
+        path: "/apiws",
+        is_cf_direct: true,
+        use_tls,
+        frag_tls,
+        timeout_ms: 3000,
+    }
+    let ws = freetg.transport.WsStream.connect(cfg, roots)?
+    defer freetg.transport.WsStream.close(move ws)
+
+    let _ = ws.is_tls()
+    let _ = ws.is_closed()
+    let _ = ws.is_idle_healthy(std.sys.Clock.now(), 45_000_000_000)
+    let _ = ws.created_ns()
+    ws.send_ping()?
+    ws.send_binary(b"")?
+    ws.send_binary_batch([])?
+    let _ = ws.recv_message()?
+    let _ = ws.take_last_rtt_ns()
+    let _ = ws.bytes_tx()
+    let _ = ws.bytes_rx()
 }
 
 priv fn probe_carousel_dc(
@@ -262,59 +614,101 @@ priv fn probe_carousel_dc(
     summary
 }
 
-priv fn probe_ws_endpoint(
-    ip: str,
-    port: u16,
-    host: str,
-    use_tls: bool,
-    frag_tls: bool,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
-    let store = if use_tls {
-        try { tls.TrustStore.system()? } catch {
-            e => fail .Tls { detail: "system_roots: $e" }
-        }
-    } else {
-        tls.TrustStore.new()
+priv fn run_proxy_server(
+    cfg: freetg.config.ProxyConfig,
+    workers: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
+    let secret = try { freetg.crypto.normalize_secret(cfg.secret_hex)? } catch {
+        e => fail .Tls { detail: "invalid secret: $e" }
+    }
+    let store = try { tls.TrustStore.system()? } catch {
+        e => fail .Tls { detail: "system_roots: $e" }
     }
     let roots = Shared.new(move store)
-    defer Shared.release(move roots)
+    let pool = freetg.carousel.DcCarouselPool.new(freetg.config.to_carousel_config(cfg), move roots)
+    defer freetg.carousel.DcCarouselPool.close(move pool)
 
-    let cfg = freetg.transport.WsConnectConfig {
-        ip: ip.clone(),
-        port,
-        sni_host: host.clone(),
-        http_host: host.clone(),
-        path: "/apiws",
-        is_cf_direct: true,
-        use_tls,
-        frag_tls,
-        timeout_ms: 3000,
+    let listeners = Vec.new_linear<std.os.Fd>()
+    errdefer Vec.drain_with(move listeners) { move fd => std.sys.Net.close_quiet(move fd) }
+    let bound_ports: Vec<u16> = []
+    for port in cfg.ports {
+        let (fd, bound) = freetg.proxy.bind_listener_with_retry(cfg.host, port)?
+        Vec.push_linear(mut listeners, move fd)
+        bound_ports.push(bound)
     }
-    let ws = freetg.transport.WsStream.connect(cfg, roots)?
-    defer freetg.transport.WsStream.close(move ws)
 
-    let _ = ws.is_tls()
-    let _ = ws.is_closed()
-    let _ = ws.is_idle_healthy(std.sys.Clock.now(), 45_000_000_000)
-    let _ = ws.created_ns()
-    ws.send_ping()?
-    ws.send_binary(b"")?
-    ws.send_binary_batch([])?
-    let _ = ws.recv_message()?
-    let _ = ws.take_last_rtt_ns()
-    let _ = ws.bytes_tx()
-    let _ = ws.bytes_rx()
+    let banner = freetg.proxy.format_startup_banner(cfg, bound_ports.view_of(), VERSION)
+    let _ = (try std.sys.Stdio.write_out(banner)).is_ok()
+
+    let stats = Shared.new_mutex(freetg.proxy.ServerStats {})
+    defer Shared.release_mutex(move stats)
+    let stop_flag = Shared.new_atomic(false)
+    defer Shared.release_atomic(move stop_flag)
+
+    provide { freetg.carousel.StreamDialer.Live } {
+        freetg.proxy.serve_listeners(
+            move listeners,
+            secret,
+            pool,
+            stats,
+            stop_flag,
+            workers,
+            0,
+            cfg.stats_interval_secs,
+        )
+    }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.TlsRoots } fails { std.sys.IoError } {
-    let args = std.os.args()
-    if args.len() > 0 {
-        let cmd = args[0]
-        if cmd == "--version" {
-            std.sys.Stdio.write_out("freetg-bloodcore $VERSION\n")?
-            return 0
+priv fn usage_text() -> str {
+    """
+FreeTG BloodCore $VERSION - Native Carousel MTProto Proxy (parity with run_freetg.py)
+Usage:
+  freetg-bloodcore [proxy flags]
+  freetg-bloodcore --version | --selftest | --help
+  freetg-bloodcore --probe-ws <ip> <port> <host> [--frag-tls]
+  freetg-bloodcore --probe-dc <dc> [--media] [--worker <dom>] [--port80] [--frag-tls]
+
+Proxy flags:
+  --host <ip>              Listen IP (default: 127.0.0.1)
+  --port <port>            Primary listen port (default: 1080)
+  --auto-port              Pick a free port automatically if --port is occupied
+  --extra-port <port>      Additional listen port (repeatable)
+  --secret <hex>           32-char hex MTProto secret (or 34-char starting with dd)
+  --worker-domain <dom>    Optional Cloudflare Worker domain(s)
+  --mode auto|v1|v2        Worker protocol mode (default: auto)
+  --bypass-mode <mode>     auto | port80 | tls_frag | direct (default: auto)
+  --pool-size <n>          Pre-warmed sockets per DC (default: 3, 0 disables)
+  --frag-tls               Fragment TLS ClientHello around SNI
+  --use-config             Load saved FreeTG config.json as base settings
+  --config-dir <dir>       Override directory for config.json / config.json.bak
+  --portable               Use ./FreeTG_data for config.json
+  --stats-interval <sec>   Periodic stats interval in seconds (default: 30, 0 disables)
+  --workers <n>            Max concurrent client session workers (default: 32)
+  --print-link             Print tg://proxy connect link and exit
+  --save-config            Persist resolved config.json (with .bak) and exit
+  -v, --verbose            Verbose logging
+"""
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.TlsRoots } fails { std.sys.IoError } {
+    let parsed = try { parse_cli_args(std.os.args())? } catch {
+        e => {
+            std.sys.Stdio.eprintln("CLI_ERROR: $e")
+            std.sys.Stdio.write_out(usage_text())?
+            return 2
         }
-        if cmd == "--selftest" {
+    }
+
+    match parsed {
+        .Help => {
+            std.sys.Stdio.write_out(usage_text())?
+            0
+        }
+        .Version => {
+            std.sys.Stdio.write_out("freetg-bloodcore $VERSION\n")?
+            0
+        }
+        .Selftest => {
             let ok = try {
                 run_selftest()?
                 true
@@ -326,16 +720,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.
             }
             if ok {
                 std.sys.Stdio.write_out("FREETG_BLOODCORE_SELFTEST_OK\n")?
-                return 0
+                0
+            } else {
+                1
             }
-            return 1
         }
-        if cmd == "--probe-ws" && args.len() >= 4 {
-            let ip = args[1]
-            let port = (std.num.parse_u64(args[2]) ?? 443).to_u16()
-            let host = args[3]
+        .ProbeWs { ip, port, host, frag_tls } => {
             let use_tls = port != 80
-            let frag_tls = args.len() >= 5 && args[4] == "--frag-tls"
             let ok = provide { std.tasks.PoolTasks, tls.Unaudited } {
                 try {
                     probe_ws_endpoint(ip, port, host, use_tls, frag_tls)?
@@ -349,31 +740,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.
             }
             if ok {
                 std.sys.Stdio.write_out("PROBE_WS_OK\n")?
-                return 0
+                0
+            } else {
+                1
             }
-            return 1
         }
-        if cmd == "--probe-dc" && args.len() >= 2 {
-            let dc = (std.num.parse_u64(args[1]) ?? 2).to_u16()
-            let is_media = false
-            let worker_domain = ""
-            let prefer_port80_cf = false
-            let frag_tls = false
-            let i: u64 = 2
-            while i < args.len() {
-                let flag = args[i]
-                if flag == "--media" {
-                    is_media = true
-                } else if flag == "--port80" {
-                    prefer_port80_cf = true
-                } else if flag == "--frag-tls" {
-                    frag_tls = true
-                } else if flag == "--worker" && i + 1 < args.len() {
-                    i += 1
-                    worker_domain = args[i].clone()
-                }
-                i += 1
-            }
+        .ProbeDc { dc, is_media, worker_domain, prefer_port80_cf, frag_tls } => {
             let out: Option<str> = provide { std.tasks.PoolTasks, tls.Unaudited } {
                 try {
                     .Some(probe_carousel_dc(dc, is_media, worker_domain, prefer_port80_cf, frag_tls)?)
@@ -386,20 +758,143 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.
             }
             if out is .Some(line) {
                 std.sys.Stdio.write_out("$line\n")?
+                0
+            } else {
+                1
+            }
+        }
+        .Serve { opts } => {
+            let resolved = try resolve_proxy_config(opts)
+            let .Ok((proxy_cfg, app_cfg, cfg_path)) = resolved else {
+                if resolved is .Err(e) {
+                    std.sys.Stdio.eprintln("CONFIG_ERROR: $e")
+                }
+                return 1
+            }
+            if opts.save_config_only {
+                freetg.config.save_config_at(cfg_path, app_cfg)?
+                std.sys.Stdio.write_out("SAVED_CONFIG $cfg_path\n")?
                 return 0
             }
-            return 1
+            if opts.print_link_only {
+                for p in proxy_cfg.ports {
+                    let link = freetg.config.tg_proxy_url(proxy_cfg.host, p, proxy_cfg.secret_hex)
+                    std.sys.Stdio.write_out("$link\n")?
+                }
+                return 0
+            }
+
+            let ok = provide { std.tasks.PoolTasks, tls.Unaudited } {
+                try {
+                    run_proxy_server(proxy_cfg, opts.workers)?
+                    true
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("SERVER_FAILED: $e")
+                        false
+                    }
+                }
+            }
+            if ok { 0 } else { 1 }
         }
     }
-
-    std.sys.Stdio.write_out(
-        "FreeTG BloodCore $VERSION (experimental Stage 3: crypto + WS/TLS 1.3 + DcCarouselPool)\nUsage: freetg-bloodcore [--version | --selftest | --probe-ws <ip> <port> <host> [--frag-tls] | --probe-dc <dc> [--media] [--worker <dom>] [--port80] [--frag-tls]]\n",
-    )?
-    0
 }
 
 test "main_selftest_passes_under_fixed_random" {
     provide { std.sys.Random.Fixed } {
         run_selftest()?
+    }
+}
+
+test "main_cli_parse_and_resolve_config_parity" {
+    assert parse_cli_args(["--help"])? == .Help
+    assert parse_cli_args(["--version"])? == .Version
+    assert parse_cli_args(["--selftest"])? == .Selftest
+    assert parse_cli_args(["--probe-ws", "141.101.120.15", "443", "lovetrue.co.uk", "--frag-tls"])?
+        == .ProbeWs { ip: "141.101.120.15", port: 443, host: "lovetrue.co.uk", frag_tls: true }
+    assert parse_cli_args(["--probe-dc", "2", "--media", "--port80", "--worker", "my.workers.dev"])?
+        == .ProbeDc { dc: 2, is_media: true, worker_domain: "my.workers.dev", prefer_port80_cf: true, frag_tls: false }
+
+    let cmd = parse_cli_args([
+        "--host", "0.0.0.0",
+        "--port", "1080",
+        "--auto-port",
+        "--extra-port", "1088",
+        "--secret", "dd${freetg.crypto.DEFAULT_SECRET}",
+        "--worker-domain", "my.workers.dev",
+        "--mode", "v2",
+        "--bypass-mode", "tls_frag",
+        "--pool-size", "0",
+        "--stats-interval", "0",
+        "--config-dir", "/cfg/test",
+        "--print-link",
+        "-v",
+    ])?
+    let .Serve { opts } = cmd else {
+        assert false
+        return
+    }
+    assert opts.host == "0.0.0.0" && opts.port == 1080 && opts.auto_port
+    assert opts.extra_ports.len() == 1 && opts.extra_ports[0] == 1088
+    assert opts.mode == "v2" && opts.bypass_mode == "tls_frag" && opts.pool_size == 0
+    assert opts.print_link_only && opts.verbose
+
+    // Error cases
+    assert (try parse_cli_args(["--unknown-flag"])).is_err()
+    assert (try parse_cli_args(["--port", "99999"])).is_err()
+    assert (try parse_cli_args(["--mode", "v9"])).is_err()
+    assert (try parse_cli_args(["--bypass-mode", "nope"])).is_err()
+
+    // Full resolve_proxy_config with --use-config + --auto-port under MemFs + SimNet
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        std.tasks.Tasks.Deterministic,
+    } {
+        scope {
+            let t = fork {
+                let saved = freetg.config.AppConfig {
+                    host: "127.0.0.1",
+                    port: 1080,
+                    secret: "11223344556677889900aabbccddeeff",
+                    bypass_mode: "port80",
+                    pool_size: 2,
+                }
+                assert (try freetg.config.save_config_at("/cfg/test/config.json", saved)).is_ok()
+
+                if (try std.sys.SocketAddr.parse_ip("127.0.0.1", 1080)) is .Ok(addr) {
+                    if (try std.sys.Net.listen(addr, std.sys.ListenOptions {})) is .Ok(occupied) {
+                        defer std.sys.Net.close_quiet(move occupied)
+                        let cmd_res = try parse_cli_args([
+                            "--use-config",
+                            "--config-dir", "/cfg/test",
+                            "--auto-port",
+                            "--extra-port", "8443",
+                        ])
+                        if cmd_res is .Ok(.Serve { opts: use_opts }) {
+                            let res = try resolve_proxy_config(use_opts)
+                            assert res.is_ok()
+                            if res is .Ok((proxy_cfg, _, path)) {
+                                assert path == "/cfg/test/config.json"
+                                assert proxy_cfg.ports.len() == 2 && proxy_cfg.ports[0] == 1088 && proxy_cfg.ports[1] == 8443
+                                assert proxy_cfg.secret_hex == "11223344556677889900aabbccddeeff"
+                                assert proxy_cfg.prefer_port80_cf
+                            }
+                        } else {
+                            assert false
+                        }
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            }
+            std.tasks.Task.join_ok(move t)
+        }
     }
 }

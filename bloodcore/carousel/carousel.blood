@@ -41,7 +41,7 @@ pub fn StreamingSocket.endpoint(sock: StreamingSocket) -> Endpoint {
 pub fn StreamingSocket.send_ws(
     mut sock: StreamingSocket,
     data: [u8],
-) needs { std.sys.Net, std.sys.Random, tls.Tls } fails { freetg.transport.TransportError } {
+) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
     sock.ws.send_binary(data)?
 }
 
@@ -49,15 +49,30 @@ pub fn StreamingSocket.send_ws(
 pub fn StreamingSocket.send_ws_batch(
     mut sock: StreamingSocket,
     parts: Vec<Vec<u8>>,
-) needs { std.sys.Net, std.sys.Random, tls.Tls } fails { freetg.transport.TransportError } {
+) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
     sock.ws.send_binary_batch(parts)?
 }
 
 /// Sends a keepalive `WS PING` frame for RTT measurement.
 pub fn StreamingSocket.send_ping(
     mut sock: StreamingSocket,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { freetg.transport.TransportError } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
     sock.ws.send_ping()?
+}
+
+/// Switches the underlying socket between non-blocking and blocking mode.
+pub fn StreamingSocket.set_nonblocking(
+    sock: StreamingSocket,
+    on: bool,
+) needs { std.sys.Net } fails { freetg.transport.TransportError } {
+    sock.ws.set_nonblocking(on)?
+}
+
+/// Non-blocking poll for the next WebSocket message.
+pub fn StreamingSocket.try_recv_ws(
+    mut sock: StreamingSocket,
+) -> freetg.transport.WsPoll needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
+    sock.ws.try_recv_message()?
 }
 
 /// Receives the next complete WebSocket message (`.None` on clean EOF / WS CLOSE).
@@ -278,6 +293,20 @@ pub fn DcCarouselPool.mark_endpoint_failed(
 pub fn DcCarouselPool.record_live_rtt(pool: DcCarouselPool, rtt_ns: u64, dc: Option<u16>) {
     Shared.with_mutex(pool.state) { mut st =>
         st.record_live_rtt(rtt_ns, dc)
+    }
+}
+
+/// Records uploaded client bytes in cumulative `CarouselStats`.
+pub fn DcCarouselPool.record_bytes_tx(pool: DcCarouselPool, tx_bytes: u64) {
+    Shared.with_mutex(pool.state) { mut st =>
+        st.stats.bytes_tx += tx_bytes
+    }
+}
+
+/// Records one upstream retry in cumulative `CarouselStats`.
+pub fn DcCarouselPool.record_retry(pool: DcCarouselPool) {
+    Shared.with_mutex(pool.state) { mut st =>
+        st.stats.requests_retried += 1
     }
 }
 

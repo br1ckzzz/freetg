@@ -1,0 +1,745 @@
+/// Full-duplex MTProto `ClientSession` bridging a local Telegram TCP client to a
+/// `StreamingSocket` from `DcCarouselPool`.
+///
+/// Mirrors `freetg/session.py`:
+/// - `cancel_on_client_gone`: aborts pending upstream dials immediately if client closes;
+/// - 64 KiB replay buffer (`MAX_RETRY_BUFFER`) for transparent pre-first-byte retry;
+/// - Direct TG WS `< 24 KiB` mid-stream freeze detector -> 600 s Direct WS cooldown;
+/// - `MsgSplitter` for CF Direct / Direct TG WS vs atomic `relay_init + payload` for Workers;
+/// - 35 s WebSocket PING keepalive with live RTT updates.
+namespace freetg.proxy
+
+/// Maximum decrypted client bytes buffered for transparent retry before first downstream byte (64 KiB).
+pub const MAX_RETRY_BUFFER: u64 = 65_536
+
+/// Maximum wait for the client's first MTProto frame after the 64-byte obfs2 handshake (30 s).
+pub const FIRST_CLIENT_READ_TIMEOUT_NS: u64 = 30_000_000_000
+
+/// Upstream initial-response timeout when 64 KiB replay buffer is still valid (3.5 s).
+pub const INITIAL_UPSTREAM_REPLAY_TIMEOUT_NS: u64 = 3_500_000_000
+
+/// Upstream initial-response timeout once upload exceeded 64 KiB replay cap (25 s).
+pub const INITIAL_UPSTREAM_NOREPLAY_TIMEOUT_NS: u64 = 25_000_000_000
+
+/// WebSocket keepalive PING interval during idle periods (35 s).
+pub const WS_KEEPALIVE_NS: u64 = 35_000_000_000
+
+/// Maximum consecutive unanswered PINGs before closing a stalled WebSocket tunnel.
+pub const WS_MAX_SILENT_PINGS: u64 = 3
+
+/// Maximum wait to read the initial 64-byte MTProto obfuscated2 handshake (10 s).
+pub const HANDSHAKE_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// Non-blocking write of all bytes in `data` to `fd`, yielding on `WouldBlock`.
+pub fn send_fd_all_nb(
+    fd: std.os.Fd,
+    data: [u8],
+) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    if data.len() == 0 {
+        return true
+    }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let off: u64 = 0
+    while off < tx.len() {
+        match (try std.sys.Net.send_from(fd, tx, off)) {
+            .Ok(n) => {
+                if n == 0 {
+                    return false
+                }
+                off += n
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    let ok = try {
+                        std.tasks.sleep(std.time.millis(1))?
+                        true
+                    } catch {
+                        std.tasks.Cancelled {} => false
+                    }
+                    if !ok {
+                        return false
+                    }
+                    continue
+                }
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Reads exactly `need` bytes from a non-blocking `fd` within `timeout_ns`.
+/// Returns `.None` on EOF, I/O error, cancellation, or timeout.
+pub fn read_exact_timeout(
+    fd: std.os.Fd,
+    need: u64,
+    timeout_ns: u64,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let buf = std.bytes.Bytes.with_capacity(need)
+    let start_ns = std.sys.Clock.now()
+    while buf.len() < need {
+        let want = need - buf.len()
+        match (try std.sys.Net.recv_upto(fd, mut buf, want)) {
+            .Ok(0) => return .None,
+            .Ok(_) => continue,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    return .None
+                }
+                let now_ns = std.sys.Clock.now()
+                if now_ns >= start_ns + timeout_ns {
+                    return .None
+                }
+                let ok = try {
+                    std.tasks.sleep(std.time.millis(2))?
+                    true
+                } catch {
+                    std.tasks.Cancelled {} => false
+                }
+                if !ok {
+                    return .None
+                }
+            }
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv linear enum DialEvent {
+    Connected { sock: freetg.carousel.StreamingSocket }
+    DialFailed
+    ClientGone
+}
+
+priv fn dial_event_close(move ev: DialEvent) needs { std.sys.Net, tls.Tls } {
+    match move ev {
+        .Connected { sock } => freetg.carousel.StreamingSocket.close(move sock),
+        .DialFailed | .ClientGone => {}
+    }
+}
+
+priv fn send_dial_event(
+    ch: std.sync.Channel<DialEvent>,
+    move ev: DialEvent,
+) needs { std.sys.Net, tls.Tls } {
+    match ch.try_send(move ev) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => dial_event_close(move item),
+        .Err(.Closed { item }) => dial_event_close(move item),
+    }
+}
+
+priv fn send_fd_chan(ch: std.sync.Channel<std.os.Fd>, move fd: std.os.Fd) needs { std.sys.Net } {
+    match ch.try_send(move fd) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+    }
+}
+
+priv fn send_pool_chan(
+    ch: std.sync.Channel<freetg.carousel.DcCarouselPool>,
+    move pool: freetg.carousel.DcCarouselPool,
+) needs { std.sys.Net, tls.Tls } {
+    match ch.try_send(move pool) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => freetg.carousel.DcCarouselPool.release(move item),
+        .Err(.Closed { item }) => freetg.carousel.DcCarouselPool.release(move item),
+    }
+}
+
+priv fn run_dial_worker(
+    pool_ch: std.sync.Channel<freetg.carousel.DcCarouselPool>,
+    target: freetg.carousel.DcTarget,
+    use_idle: bool,
+    ev_ch: std.sync.Channel<DialEvent>,
+    done: std.sync.Atomic<bool>,
+) needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+    let .Ok(pool) = (try pool_ch.recv()) else {
+        return
+    }
+    defer freetg.carousel.DcCarouselPool.release(move pool)
+
+    let res = if use_idle {
+        try pool.acquire_stream_socket(target)
+    } else {
+        try pool.connect_stream_socket(target)
+    }
+    match move res {
+        .Ok(sock) => {
+            if done.load(.Acquire) {
+                freetg.carousel.StreamingSocket.close(move sock)
+                return
+            }
+            send_dial_event(ev_ch, .Connected { sock })
+        }
+        .Err(_) => {
+            if !done.load(.Acquire) {
+                send_dial_event(ev_ch, .DialFailed)
+            }
+        }
+    }
+}
+
+priv fn run_client_watcher(
+    fd_in: std.sync.Channel<std.os.Fd>,
+    fd_out: std.sync.Channel<std.os.Fd>,
+    prefetched: Shared<Mutex<Vec<u8>>>,
+    ev_ch: std.sync.Channel<DialEvent>,
+    done: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.tasks.Tasks, tls.Tls } {
+    let .Ok(fd) = (try fd_in.recv()) else {
+        return
+    }
+    defer send_fd_chan(fd_out, move fd)
+
+    let scratch = std.bytes.Bytes.new()
+    while !done.load(.Acquire) {
+        let can_buffer = Shared.with_mutex(prefetched) { mut p => p.len() < MAX_RETRY_BUFFER }
+        if can_buffer {
+            scratch.clear()
+            match (try std.sys.Net.recv_upto(fd, mut scratch, 16_384)) {
+                .Ok(0) => {
+                    send_dial_event(ev_ch, .ClientGone)
+                    return
+                }
+                .Ok(_) => {
+                    Shared.with_mutex(prefetched) { mut p =>
+                        p.push_bytes(scratch.view_of())
+                    }
+                    continue
+                }
+                .Err(e) => {
+                    if !(e.kind is .WouldBlock) {
+                        send_dial_event(ev_ch, .ClientGone)
+                        return
+                    }
+                }
+            }
+        }
+        let slept = try {
+            std.tasks.sleep(std.time.millis(2))?
+            true
+        } catch {
+            std.tasks.Cancelled {} => false
+        }
+        if !slept {
+            return
+        }
+    }
+}
+
+priv linear enum DialAcquireOutcome {
+    Connected {
+        client_fd: std.os.Fd
+        sock: freetg.carousel.StreamingSocket
+    }
+    ClientGone {
+        client_fd: Option<std.os.Fd>
+    }
+    Failed {
+        client_fd: Option<std.os.Fd>
+    }
+}
+
+/// Dials or acquires an upstream socket while watching `client_fd`; immediately cancels the
+/// upstream dial if the local Telegram client disconnects (`cancel_on_client_gone` parity).
+priv fn dial_cancel_on_client_gone(
+    move client_fd: std.os.Fd,
+    pool: freetg.carousel.DcCarouselPool,
+    target: freetg.carousel.DcTarget,
+    use_idle: bool,
+    prefetched: Shared<Mutex<Vec<u8>>>,
+) -> DialAcquireOutcome needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+    let fd_in = std.sync.Channel.new<std.os.Fd>(1)
+    let fd_out = std.sync.Channel.new<std.os.Fd>(1)
+    let pool_ch = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+    let ev_ch = std.sync.Channel.new<DialEvent>(2)
+    defer std.sync.Channel.close_drain(move fd_in) { move f => std.sys.Net.close_quiet(move f) }
+    defer std.sync.Channel.close_drain(move fd_out) { move f => std.sys.Net.close_quiet(move f) }
+    defer std.sync.Channel.close_drain(move pool_ch) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+    defer std.sync.Channel.close_drain(move ev_ch) { move ev => dial_event_close(move ev) }
+
+    send_fd_chan(fd_in, move client_fd)
+    send_pool_chan(pool_ch, freetg.carousel.DcCarouselPool.share(pool))
+    let done = std.sync.Atomic.new(false)
+    let pref_handle = Shared.share(prefetched)
+    defer Shared.release_mutex(move pref_handle)
+
+    let ev: DialEvent = scope {
+        let dial_task = fork { run_dial_worker(pool_ch, target, use_idle, ev_ch, done) }
+        let watch_task = fork { run_client_watcher(fd_in, fd_out, pref_handle, ev_ch, done) }
+
+        let first = try ev_ch.recv()
+        done.store(true, .Release)
+        match move first {
+            .Ok(.Connected { sock }) => {
+                std.tasks.Task.cancel(move watch_task)
+                std.tasks.Task.join_ok(move dial_task)
+                DialEvent.Connected { sock }
+            }
+            .Ok(.ClientGone) => {
+                std.tasks.Task.cancel(move dial_task)
+                std.tasks.Task.join_ok(move watch_task)
+                DialEvent.ClientGone
+            }
+            .Ok(.DialFailed) => {
+                std.tasks.Task.cancel(move watch_task)
+                std.tasks.Task.join_ok(move dial_task)
+                DialEvent.DialFailed
+            }
+            .Err(_) => {
+                std.tasks.Task.cancel(move dial_task)
+                std.tasks.Task.cancel(move watch_task)
+                DialEvent.DialFailed
+            }
+        }
+    }
+
+    let returned_fd_opt: Option<std.os.Fd> = match fd_out.try_recv() {
+        .Ok(f) => .Some(f),
+        .Err(_) => {
+            match fd_in.try_recv() {
+                .Ok(f) => .Some(f),
+                .Err(_) => .None,
+            }
+        }
+    }
+
+    match move ev {
+        .Connected { sock } => {
+            match move returned_fd_opt {
+                .Some(returned_fd) => DialAcquireOutcome.Connected { client_fd: returned_fd, sock },
+                .None => {
+                    freetg.carousel.StreamingSocket.close(move sock)
+                    DialAcquireOutcome.Failed { client_fd: .None }
+                }
+            }
+        }
+        .ClientGone => DialAcquireOutcome.ClientGone { client_fd: returned_fd_opt },
+        .DialFailed => DialAcquireOutcome.Failed { client_fd: returned_fd_opt },
+    }
+}
+
+priv fn wait_first_client_chunk(
+    client_fd: std.os.Fd,
+    prefetched: Shared<Mutex<Vec<u8>>>,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let buffered: Vec<u8> = Shared.with_mutex(prefetched) { mut p =>
+        std.mem.take(mut p)
+    }
+    if !buffered.is_empty() {
+        return .Some(buffered)
+    }
+
+    let buf = std.bytes.Bytes.new()
+    let start_ns = std.sys.Clock.now()
+    loop {
+        match (try std.sys.Net.recv_upto(client_fd, mut buf, 65_536)) {
+            .Ok(0) => return .None,
+            .Ok(_) => return .Some(std.bytes.Bytes.into_vec(move buf)),
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    return .None
+                }
+                let now_ns = std.sys.Clock.now()
+                if now_ns >= start_ns + FIRST_CLIENT_READ_TIMEOUT_NS {
+                    return .None
+                }
+                let ok = try {
+                    std.tasks.sleep(std.time.millis(2))?
+                    true
+                } catch {
+                    std.tasks.Cancelled {} => false
+                }
+                if !ok {
+                    return .None
+                }
+            }
+        }
+    }
+}
+
+priv fn send_split_ws(
+    mut ws: freetg.carousel.StreamingSocket,
+    mut splitter: freetg.crypto.MsgSplitter,
+    tg_data: [u8],
+    plain: [u8],
+) -> bool needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls } {
+    let parts = splitter.split(tg_data, plain)
+    if parts.is_empty() {
+        return true
+    }
+    if parts.len() > 1 {
+        (try ws.send_ws_batch(parts)).is_ok()
+    } else {
+        (try ws.send_ws(parts[0].view_of())).is_ok()
+    }
+}
+
+/// Runs the full-duplex MTProto <-> WebSocket streaming loop using `initial_ws`,
+/// with 64 KiB pre-first-byte retry, Direct TG WS `< 24 KiB` freeze detection,
+/// and 35 s keepalive PING/PONG RTT tracking. Always closes `client_fd` and sockets before exit.
+pub fn run_streaming_with_socket(
+    move client_fd: std.os.Fd,
+    mut hs: freetg.crypto.ClientHandshake,
+    pool: freetg.carousel.DcCarouselPool,
+    move initial_ws: freetg.carousel.StreamingSocket,
+    prefetched: Shared<Mutex<Vec<u8>>>,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+    let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).is_ok()
+    let first_opt = wait_first_client_chunk(client_fd, prefetched)
+    let .Some(first_chunk) = first_opt else {
+        freetg.carousel.StreamingSocket.close(move initial_ws)
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    pool.record_bytes_tx(first_chunk.len())
+    let pending_plain = hs.decryptor.apply_vec(first_chunk.view_of())
+    let can_replay = pending_plain.len() <= MAX_RETRY_BUFFER
+    let target = freetg.carousel.DcTarget {
+        dc: hs.dc_id,
+        is_test_dc: hs.is_test_dc,
+        is_media: hs.is_media,
+    }
+
+    let ws_slot = Vec.new_linear<freetg.carousel.StreamingSocket>()
+    Vec.push_linear(mut ws_slot, move initial_ws)
+    defer Vec.drain_with(move ws_slot) { move s => freetg.carousel.StreamingSocket.close(move s) }
+
+    let fd_slot = Vec.new_linear<std.os.Fd>()
+    Vec.push_linear(mut fd_slot, move client_fd)
+    defer Vec.drain_with(move fd_slot) { move f => std.sys.Net.close_quiet(move f) }
+
+    for attempt in 0u64..3u64 {
+        let .Ok(cur_fd) = (try Vec.pop_linear(mut fd_slot)) else {
+            return
+        }
+        let ws_opt: Option<freetg.carousel.StreamingSocket> = try Vec.pop_linear(mut ws_slot)
+        let ws = match move ws_opt {
+            .Some(s) => s,
+            .None => {
+                match dial_cancel_on_client_gone(move cur_fd, pool, target, false, prefetched) {
+                    .Connected { client_fd: next_fd, sock } => {
+                        cur_fd = next_fd
+                        sock
+                    }
+                    .ClientGone { client_fd: next_opt } | .Failed { client_fd: next_opt } => {
+                        if move next_opt is .Some(f) {
+                            std.sys.Net.close_quiet(move f)
+                        }
+                        return
+                    }
+                }
+            }
+        }
+
+        let _ = (try ws.set_nonblocking(true)).is_ok()
+        let relay_res = try freetg.crypto.generate_relay_init(hs.proto_tag, hs.dc_idx)
+        let .Ok(relay) = relay_res else {
+            freetg.carousel.StreamingSocket.close(move ws)
+            std.sys.Net.close_quiet(move cur_fd)
+            return
+        }
+        let tg_enc = relay.encryptor
+        let tg_dec = relay.decryptor
+
+        let splitter = freetg.crypto.MsgSplitter.new(hs.proto_tag)
+        let boot_tg = tg_enc.apply_vec(pending_plain.view_of())
+        let init_ok = if ws.is_cf_direct {
+            if (try ws.send_ws(relay.init_bytes)).is_ok() {
+                send_split_ws(mut ws, mut splitter, boot_tg.view_of(), pending_plain.view_of())
+            } else {
+                false
+            }
+        } else {
+            let combined = std.bytes.Bytes.with_capacity(64 + boot_tg.len())
+            combined.push_bytes(relay.init_bytes)
+            combined.push_bytes(boot_tg.view_of())
+            (try ws.send_ws(combined.view_of())).is_ok()
+        }
+
+        if !init_ok {
+            if ws.is_direct_tg {
+                pool.mark_direct_ws_failed(hs.dc_id)
+            } else {
+                pool.mark_endpoint_failed(ws.endpoint(), .EndpointDead)
+                if ws.is_cf_direct {
+                    pool.mark_domain_failed(ws.host)
+                }
+            }
+            freetg.carousel.StreamingSocket.close(move ws)
+            if attempt < 2 && can_replay {
+                pool.record_retry()
+                Vec.push_linear(mut fd_slot, move cur_fd)
+                continue
+            }
+            std.sys.Net.close_quiet(move cur_fd)
+            return
+        }
+
+        let received_downstream = false
+        let client_eof = false
+        let ws_closed = false
+        let ws_write_error = false
+        let direct_ws_marked = false
+        let stream_rx_bytes: u64 = 0
+        let silent_pings: u64 = 0
+        let idle_ticks: u64 = 0
+        let last_tx_ns = std.sys.Clock.now()
+        let last_rx_ns = last_tx_ns
+        let client_scratch = std.bytes.Bytes.new()
+
+        loop {
+            let did_work = false
+
+            // 1. Drain any prefetched bytes from watcher or read non-blocking from client_fd
+            let extra_prefetched: Vec<u8> = Shared.with_mutex(prefetched) { mut p =>
+                std.mem.take(mut p)
+            }
+            if !extra_prefetched.is_empty() {
+                did_work = true
+                pool.record_bytes_tx(extra_prefetched.len())
+                let plain = hs.decryptor.apply_vec(extra_prefetched.view_of())
+                if !received_downstream && can_replay {
+                    if pending_plain.len() + plain.len() <= MAX_RETRY_BUFFER {
+                        pending_plain.push_bytes(plain.view_of())
+                    } else {
+                        can_replay = false
+                        pending_plain.clear()
+                    }
+                }
+                let tg_data = tg_enc.apply_vec(plain.view_of())
+                let ok = if ws.is_cf_direct {
+                    send_split_ws(mut ws, mut splitter, tg_data.view_of(), plain.view_of())
+                } else {
+                    (try ws.send_ws(tg_data.view_of())).is_ok()
+                }
+                last_tx_ns = std.sys.Clock.now()
+                if !ok {
+                    ws_write_error = true
+                    break
+                }
+            }
+
+            client_scratch.clear()
+            match (try std.sys.Net.recv_upto(cur_fd, mut client_scratch, 65_536)) {
+                .Ok(0) => {
+                    client_eof = true
+                    if ws.is_cf_direct {
+                        if splitter.flush() is .Some(tail) {
+                            let _ = (try ws.send_ws(tail.view_of())).is_ok()
+                        }
+                    }
+                    break
+                }
+                .Ok(_) => {
+                    did_work = true
+                    pool.record_bytes_tx(client_scratch.len())
+                    let plain = hs.decryptor.apply_vec(client_scratch.view_of())
+                    if !received_downstream && can_replay {
+                        if pending_plain.len() + plain.len() <= MAX_RETRY_BUFFER {
+                            pending_plain.push_bytes(plain.view_of())
+                        } else {
+                            can_replay = false
+                            pending_plain.clear()
+                        }
+                    }
+                    let tg_data = tg_enc.apply_vec(plain.view_of())
+                    let ok = if ws.is_cf_direct {
+                        send_split_ws(mut ws, mut splitter, tg_data.view_of(), plain.view_of())
+                    } else {
+                        (try ws.send_ws(tg_data.view_of())).is_ok()
+                    }
+                    last_tx_ns = std.sys.Clock.now()
+                    if !ok {
+                        ws_write_error = true
+                        break
+                    }
+                }
+                .Err(e) => {
+                    if !(e.kind is .WouldBlock) {
+                        client_eof = true
+                        break
+                    }
+                }
+            }
+
+            // 2. Drain upstream WebSocket -> local Telegram client
+            loop {
+                let poll_res = try ws.try_recv_ws()
+                if ws.take_last_rtt_ns() is .Some(rtt) {
+                    pool.record_live_rtt(rtt, .Some(hs.dc_id))
+                }
+                match poll_res {
+                    .Ok(.Message { data }) => {
+                        did_work = true
+                        silent_pings = 0
+                        last_rx_ns = std.sys.Clock.now()
+                        if !received_downstream {
+                            received_downstream = true
+                            pending_plain.clear()
+                        }
+                        let n = data.len()
+                        stream_rx_bytes += n
+                        pool.record_traffic(true, 0, 0, n)
+                        let plain_dn = tg_dec.apply_vec(data.view_of())
+                        let out_dn = hs.encryptor.apply_vec(plain_dn.view_of())
+                        if !send_fd_all_nb(cur_fd, out_dn.view_of()) {
+                            client_eof = true
+                            break
+                        }
+                    }
+                    .Ok(.Pending) => break,
+                    .Ok(.Closed) | .Err(_) => {
+                        ws_closed = true
+                        break
+                    }
+                }
+            }
+            if client_eof || ws_closed || ws_write_error {
+                break
+            }
+
+            // 3. Initial response timeout & keepalive PING timers
+            let now_ns = std.sys.Clock.now()
+            if !received_downstream {
+                let threshold = if can_replay {
+                    INITIAL_UPSTREAM_REPLAY_TIMEOUT_NS
+                } else {
+                    INITIAL_UPSTREAM_NOREPLAY_TIMEOUT_NS
+                }
+                if now_ns >= last_tx_ns + threshold {
+                    if ws.is_direct_tg {
+                        if !direct_ws_marked {
+                            direct_ws_marked = true
+                            pool.mark_direct_ws_failed(hs.dc_id)
+                        }
+                    } else {
+                        pool.mark_endpoint_failed(ws.endpoint(), .EndpointDead)
+                        if ws.is_cf_direct {
+                            pool.mark_domain_failed(ws.host)
+                        }
+                    }
+                    ws_closed = true
+                    break
+                }
+            } else if now_ns >= last_rx_ns + WS_KEEPALIVE_NS {
+                silent_pings += 1
+                if silent_pings > WS_MAX_SILENT_PINGS {
+                    if ws.is_direct_tg
+                        && !direct_ws_marked
+                        && !client_eof
+                        && stream_rx_bytes > 0
+                        && stream_rx_bytes < freetg.carousel.DIRECT_WS_FREEZE_THRESHOLD
+                    {
+                        direct_ws_marked = true
+                        pool.mark_direct_ws_failed(hs.dc_id)
+                    }
+                    ws_closed = true
+                    break
+                }
+                if (try ws.send_ping()).is_err() {
+                    ws_write_error = true
+                    break
+                }
+                last_rx_ns = now_ns
+                did_work = true
+            }
+
+            if did_work {
+                idle_ticks = 0
+            } else {
+                idle_ticks += 1
+                let sleep_ms: i64 = if idle_ticks < 20 { 1 } else if idle_ticks < 80 { 5 } else { 10 }
+                let slept = try {
+                    std.tasks.sleep(std.time.millis(sleep_ms))?
+                    true
+                } catch {
+                    std.tasks.Cancelled {} => false
+                }
+                if !slept {
+                    break
+                }
+            }
+        }
+
+        // Direct TG WS mid-stream < 24 KiB freeze detection
+        if (ws_closed || ws_write_error)
+            && ws.is_direct_tg
+            && !direct_ws_marked
+            && !client_eof
+            && stream_rx_bytes > 0
+            && stream_rx_bytes < freetg.carousel.DIRECT_WS_FREEZE_THRESHOLD
+        {
+            direct_ws_marked = true
+            pool.mark_direct_ws_failed(hs.dc_id)
+        }
+
+        let should_retry = !received_downstream && can_replay && !client_eof && attempt < 2
+        if should_retry {
+            pool.record_retry()
+            if ws.is_direct_tg {
+                if !direct_ws_marked {
+                    direct_ws_marked = true
+                    pool.mark_direct_ws_failed(hs.dc_id)
+                }
+            } else {
+                pool.mark_endpoint_failed(ws.endpoint(), .EndpointDead)
+                if ws.is_cf_direct {
+                    pool.mark_domain_failed(ws.host)
+                }
+            }
+        } else if (ws_closed || ws_write_error)
+            && !received_downstream
+            && !client_eof
+            && ws.is_direct_tg
+            && !direct_ws_marked
+        {
+            pool.mark_direct_ws_failed(hs.dc_id)
+        }
+
+        freetg.carousel.StreamingSocket.close(move ws)
+        if !should_retry {
+            std.sys.Net.close_quiet(move cur_fd)
+            break
+        }
+        Vec.push_linear(mut fd_slot, move cur_fd)
+    }
+}
+
+/// Runs a complete `ClientSession`: acquires an upstream socket (cancelling immediately if the
+/// client disconnects) and bridges full-duplex MTProto traffic until either side closes.
+pub fn run_client_session(
+    move client_fd: std.os.Fd,
+    mut hs: freetg.crypto.ClientHandshake,
+    pool: freetg.carousel.DcCarouselPool,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+    let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).is_ok()
+    let target = freetg.carousel.DcTarget {
+        dc: hs.dc_id,
+        is_test_dc: hs.is_test_dc,
+        is_media: hs.is_media,
+    }
+    let prefetched = Shared.new_mutex<Vec<u8>>([])
+    defer Shared.release_mutex(move prefetched)
+
+    let acquired = dial_cancel_on_client_gone(move client_fd, pool, target, true, prefetched)
+    match move acquired {
+        .Connected { client_fd: live_fd, sock } => {
+            run_streaming_with_socket(move live_fd, mut hs, pool, move sock, prefetched)
+        }
+        .ClientGone { client_fd: gone_opt } => {
+            if move gone_opt is .Some(f) {
+                std.sys.Net.close_quiet(move f)
+            }
+        }
+        .Failed { client_fd: fail_opt } => {
+            if move fail_opt is .Some(f) {
+                std.sys.Net.close_quiet(move f)
+            }
+        }
+    }
+}

@@ -31,7 +31,11 @@
   - **2-Arm Staggered Happy Eyeballs (`350 ms`)** с ранним запуском Arm 2 при быстром отказе, отменой проигравшего и нулевыми утечками линейных сокетов;
   - мульти-Worker HTTP 429 cooldown до `00:00 UTC` + линейный idle-пул (`Vec.new_linear`, TTL 45s) и отсутствие слепого авто-отката на CF Port 80 при таймауте Port 443;
   - 12 детерминированных VM-тестов (`Tasks.Deterministic` + `SimClock` + `ScriptedDialer`) и CLI-команда `--probe-dc`.
-- [ ] **Этап 4 — TCP-сервер, `ClientSession`, CLI (`run_freetg.py` parity) и `config.json`**
+- [x] **Этап 4 — TCP-сервер, `ClientSession`, CLI (`run_freetg.py` parity) и `config.json` (`freetg.config`, `freetg.proxy`):**
+  - `freetg.config`: чтение/запись общего `config.json` с атомарным `.bak`-резервированием и автовосстановлением при повреждении, маппинг `bypass_mode` (`auto` / `port80` / `tls_frag` / `direct`), генерация `tg://proxy` ссылок и подбор свободного порта (`is_port_available`, `find_free_port`);
+  - `freetg.proxy`: `ClientSession` (полнодуплексный неблокирующий мост TCP ↔ WS, `cancel_on_client_gone` при обрыве клиента во время dial, 64 KiB retry-буфер до первого ответного байта, детектор заморозки Direct TG WS `< 24 KiB` → 600s cooldown, `MsgSplitter` для CF Direct vs атомарный `relay_init + payload` для Worker, 35s WS PING keepalive с RTT);
+  - `TcpProxyServer`: многопортовый TCP-листенер (`TCP_NODELAY` автоматически в `std.sys.Net`, ретраи на `EADDRINUSE`), структурный пул воркеров (`scope` + `fork`), стартовый баннер и периодическая статистика;
+  - полный CLI-паритет с `run_freetg.py` (`--host`, `--port`, `--auto-port`, `--extra-port`, `--secret`, `--worker-domain`, `--mode`, `--bypass-mode`, `--pool-size`, `--frag-tls`, `--use-config`, `--config-dir`, `--portable`, `--stats-interval`, `--print-link`, `--save-config`, `-v`) + детерминированные VM-тесты на `MemFs` и `SimNet`.
 
 ## Команды разработки
 

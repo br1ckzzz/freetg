@@ -4,6 +4,14 @@ namespace freetg.transport
 /// Minimum reported PONG RTT floor (1 ms = 1_000_000 ns), matching Python `carousel.py`.
 priv const MIN_RTT_NS: u64 = 1_000_000
 
+/// Non-blocking WebSocket receive poll outcome from `WsStream.try_recv_message`.
+@derive(Eq, Show)
+pub enum WsPoll {
+    Message { data: Vec<u8> },
+    Pending,
+    Closed,
+}
+
 /// Connection options for dialing an upstream WebSocket endpoint (TG Direct WS, CF Pool, or Worker).
 @derive(Eq, Show)
 pub struct WsConnectConfig {
@@ -138,7 +146,7 @@ pub fn WsStream.connect(
 pub fn WsStream.send_binary(
     mut ws: WsStream,
     data: [u8],
-) needs { std.sys.Net, std.sys.Random, tls.Tls } fails { TransportError } {
+) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
     if ws.closed {
         fail .Closed
     }
@@ -154,7 +162,7 @@ pub fn WsStream.send_binary(
 pub fn WsStream.send_binary_batch(
     mut ws: WsStream,
     parts: Vec<Vec<u8>>,
-) needs { std.sys.Net, std.sys.Random, tls.Tls } fails { TransportError } {
+) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
     if ws.closed {
         fail .Closed
     }
@@ -186,7 +194,7 @@ pub fn WsStream.send_binary_batch(
 /// Sends a keepalive `WS PING` frame and records the send timestamp for RTT calculation.
 pub fn WsStream.send_ping(
     mut ws: WsStream,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
     if ws.closed {
         return
     }
@@ -209,7 +217,7 @@ priv fn send_control_reply(
     mut ws: WsStream,
     opcode: u8,
     payload: [u8],
-) -> bool needs { std.sys.Net, std.sys.Random, tls.Tls } {
+) -> bool needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls } {
     if (try random_mask()) is .Ok(mask) {
         ws.tx_buf.clear()
         encode_ws_client_frame(opcode, payload, mask, mut ws.tx_buf)
@@ -283,6 +291,82 @@ pub fn WsStream.recv_message(
         }
     }
     .None
+}
+
+/// Switches the underlying transport socket between non-blocking and blocking mode.
+pub fn WsStream.set_nonblocking(
+    ws: WsStream,
+    on: bool,
+) needs { std.sys.Net } fails { TransportError } {
+    ws.stream.set_nonblocking(on)?
+}
+
+/// Non-blocking WebSocket receive poll. Automatically answers `PING`, tracks `PONG` RTT,
+/// reassembles continuation frames, and returns `.Pending` on `WouldBlock`.
+pub fn WsStream.try_recv_message(
+    mut ws: WsStream,
+) -> WsPoll needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    while !ws.closed {
+        let frame = loop {
+            match decode_ws_frame(ws.rx_buf.view_of(), MAX_WS_FRAME)? {
+                .Incomplete => {
+                    match ws.stream.try_read_into(mut ws.rx_buf, 16_384)? {
+                        .Eof => {
+                            ws.closed = true
+                            return .Closed
+                        }
+                        .WouldBlock => return .Pending,
+                        .Bytes { .. } => {}
+                    }
+                }
+                .Frame(f) => {
+                    ws.rx_buf.consume(f.consumed)
+                    ws.bytes_rx += f.consumed
+                    break f
+                }
+            }
+        }
+
+        if frame.opcode == WS_OP_CLOSE {
+            ws.closed = true
+            let close_len = if frame.payload.len() >= 2 { 2 } else { 0 }
+            let _ = send_control_reply(mut ws, WS_OP_CLOSE, frame.payload.view_of()[0..close_len])
+            return .Closed
+        }
+
+        if frame.opcode == WS_OP_PING {
+            let _ = send_control_reply(mut ws, WS_OP_PONG, frame.payload.view_of())
+            continue
+        }
+
+        if frame.opcode == WS_OP_PONG {
+            if ws.ping_sent_ns is .Some(sent_ns) {
+                let now_ns = std.sys.Clock.now()
+                let delta = if now_ns > sent_ns { now_ns - sent_ns } else { 0 }
+                let rtt = if delta > MIN_RTT_NS { delta } else { MIN_RTT_NS }
+                ws.last_rtt_ns = .Some(rtt)
+                ws.ping_sent_ns = .None
+            }
+            continue
+        }
+
+        if frame.opcode == WS_OP_CONT || frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY {
+            if frame.fin && ws.frag_buf.is_empty() {
+                return .Message { data: frame.payload }
+            }
+            if ws.frag_buf.len() + frame.payload.len() > MAX_WS_FRAME {
+                fail .WsFrameTooLarge { len: ws.frag_buf.len() + frame.payload.len() }
+            }
+            ws.frag_buf.push_bytes(frame.payload.view_of())
+            if !frame.fin {
+                continue
+            }
+            let msg = ws.frag_buf.view_of().to_vec()
+            ws.frag_buf.clear()
+            return .Message { data: msg }
+        }
+    }
+    .Closed
 }
 
 /// Takes and clears the most recently measured `WS PING/PONG` RTT in nanoseconds.
