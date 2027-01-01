@@ -620,9 +620,11 @@ test "carousel_idle_pool_reuse_separation_expiry_and_flush" {
         defer DcCarouselPool.close(move pool)
         defer DcCarouselPool.release(move shared_pool)
 
-        let s_ctrl = make_dummy_socket(2, "149.154.167.220", "kws2.web.telegram.org", true)?
+        let (s_ctrl, srv_ctrl) = make_live_socket(2, "149.154.167.220", "kws2.web.telegram.org")?
+        defer std.sys.Net.close_quiet(move srv_ctrl)
         assert shared_pool.return_idle_socket(move s_ctrl, DcTarget { dc: 2 })
-        let s_med = make_dummy_socket(2, "149.154.167.220", "kws2-1.web.telegram.org", true)?
+        let (s_med, srv_med) = make_live_socket(2, "149.154.167.220", "kws2-1.web.telegram.org")?
+        defer std.sys.Net.close_quiet(move srv_med)
         assert shared_pool.return_idle_socket(move s_med, DcTarget { dc: 2, is_media: true })
         assert pool.active_idle_count() == 2
 
@@ -649,6 +651,328 @@ test "carousel_idle_pool_reuse_separation_expiry_and_flush" {
             // Flush closes and clears all parked idle sockets
             pool.flush_stream_idle()
             assert pool.active_idle_count() == 0
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 1
+        }
+    } }
+}
+
+priv fn make_live_socket(
+    dc: u16,
+    cf_ip: str,
+    host: str,
+) -> (StreamingSocket, std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let (c_fd, s_fd) = std.sim.SimNet.pair()?
+    let stream = freetg.transport.TransportStream.from_plain_fd(move c_fd)
+    let ws = freetg.transport.WsStream.from_upgraded_stream(move stream, std.bytes.Bytes.new())
+    let sock = StreamingSocket.from_ws(
+        move ws,
+        DialRequest {
+            dc,
+            dst_ip: resolve_dc_ip(dc, false),
+            cf_ip: cf_ip.clone(),
+            cf_port: 443,
+            sni_host: host.clone(),
+            http_host: host.clone(),
+            path: "/apiws",
+            is_cf_direct: true,
+            is_direct_tg: true,
+            use_tls: true,
+            frag_tls: false,
+            timeout_ms: CONNECT_TIMEOUT_MS,
+        },
+    )
+    (sock, s_fd)
+}
+
+priv fn rtt_seed_state(fast_idx_start: u64, fast_count: u64) -> CarouselState {
+    let st = CarouselState.new(CarouselConfig {})
+    for i in 0u64..fast_count {
+        let ip = CF_ANYCAST_IPS[fast_idx_start + i].clone()
+        st.mark_endpoint_ok(Endpoint { ip, port: 443 }, (i + 1) * 10_000_000, .None)
+    }
+    st
+}
+
+test "carousel_pick_cf_ip_prioritizes_low_rtt_75_percent_and_explores_25" {
+    // 3 known-fast IPs (idx 4, 9, 2 with RTT 10/20/30 ms); all other IPs unknown.
+    let st = CarouselState.new(CarouselConfig {})
+    st.mark_endpoint_ok(Endpoint { ip: CF_ANYCAST_IPS[4].clone(), port: 443 }, 10_000_000, .None)
+    st.mark_endpoint_ok(Endpoint { ip: CF_ANYCAST_IPS[9].clone(), port: 443 }, 20_000_000, .None)
+    st.mark_endpoint_ok(Endpoint { ip: CF_ANYCAST_IPS[2].clone(), port: 443 }, 30_000_000, .None)
+    let fast: Vec<str> = [CF_ANYCAST_IPS[4].clone(), CF_ANYCAST_IPS[9].clone(), CF_ANYCAST_IPS[2].clone()]
+
+    let picks: Vec<str> = []
+    for _ in 0u64..8u64 {
+        picks.push(st.pick_cf_ip(443, .None, 0))
+    }
+    // Picks 1-3 and 5-7 cycle the sorted fast set; picks 4 and 8 explore round-robin.
+    assert picks[0] == CF_ANYCAST_IPS[4]
+    assert picks[1] == CF_ANYCAST_IPS[9]
+    assert picks[2] == CF_ANYCAST_IPS[2]
+    assert picks[3] == CF_ANYCAST_IPS[0]
+    assert picks[4] == CF_ANYCAST_IPS[4]
+    assert picks[5] == CF_ANYCAST_IPS[9]
+    assert picks[6] == CF_ANYCAST_IPS[2]
+    assert picks[7] == CF_ANYCAST_IPS[1]
+    let fast_hits: u64 = 0
+    for p in picks {
+        if fast.contains(p) {
+            fast_hits += 1
+        }
+    }
+    assert fast_hits == 6
+
+    // Top-K is capped at 6: 8 known-fast IPs (idx 5..12), 16 picks -> 12 hit only the 6 fastest.
+    let st2 = rtt_seed_state(5, 8)
+    let top6: Vec<str> = []
+    for i in 0u64..6u64 {
+        top6.push(CF_ANYCAST_IPS[5 + i].clone())
+    }
+    let top_hits: u64 = 0
+    for _ in 0u64..16u64 {
+        let p = st2.pick_cf_ip(443, .None, 0)
+        assert p != CF_ANYCAST_IPS[11] && p != CF_ANYCAST_IPS[12]
+        if top6.contains(p) {
+            top_hits += 1
+        } else {
+            // Non-top-6 picks are exploration picks over the rest of the pool (idx 0..3 first).
+            assert p == CF_ANYCAST_IPS[0] || p == CF_ANYCAST_IPS[1] || p == CF_ANYCAST_IPS[2] || p == CF_ANYCAST_IPS[3]
+        }
+    }
+    assert top_hits == 12
+
+    // Without any RTT samples selection stays pure round-robin (backwards compatible).
+    let st3 = CarouselState.new(CarouselConfig {})
+    for i in 0u64..15u64 {
+        assert st3.pick_cf_ip(443, .None, 0) == CF_ANYCAST_IPS[i]
+    }
+    assert st3.pick_cf_ip(443, .None, 0) == CF_ANYCAST_IPS[0]
+}
+
+test "carousel_pick_cf_ip_excluding_and_cooldown_skips_failed_endpoints" {
+    let st = rtt_seed_state(0, 3)
+    let excluded: Set<Endpoint> = Set.new()
+    excluded.insert(Endpoint { ip: CF_ANYCAST_IPS[0].clone(), port: 443 })
+    for _ in 0u64..12u64 {
+        let p = st.pick_cf_ip_excluding(443, .None, excluded, 0)
+        assert p != CF_ANYCAST_IPS[0]
+    }
+    // exclude_ip (Happy Eyeballs Arm 2) is honoured together with the excluded set.
+    for _ in 0u64..12u64 {
+        let p = st.pick_cf_ip_excluding(443, .Some(CF_ANYCAST_IPS[1].clone()), excluded, 0)
+        assert p != CF_ANYCAST_IPS[0] && p != CF_ANYCAST_IPS[1]
+    }
+    // Cooled-down endpoints are skipped even when they have the best RTT history.
+    let st2 = rtt_seed_state(0, 2)
+    st2.mark_endpoint_failed(Endpoint { ip: CF_ANYCAST_IPS[0].clone(), port: 443 }, .EndpointDead, 100)
+    for _ in 0u64..12u64 {
+        assert st2.pick_cf_ip(443, .None, 200) != CF_ANYCAST_IPS[0]
+    }
+    // If every endpoint is excluded, selection still returns something rather than trapping.
+    let all: Set<Endpoint> = Set.new()
+    for ip in CF_ANYCAST_IPS {
+        all.insert(Endpoint { ip: ip.clone(), port: 443 })
+    }
+    let fallback = st.pick_cf_ip_excluding(443, .None, all, 0)
+    assert !fallback.is_empty()
+}
+
+test "carousel_pick_endpoint_prioritizes_low_rtt_75_percent_and_respects_exclude" {
+    let st = CarouselState.new(CarouselConfig {})
+    st.mark_endpoint_ok(Endpoint { ip: CF_ANYCAST_IPS[6].clone(), port: 443 }, 5_000_000, .None)
+    st.mark_endpoint_ok(Endpoint { ip: CF_ANYCAST_IPS[7].clone(), port: 443 }, 15_000_000, .None)
+    let fast: Vec<str> = [CF_ANYCAST_IPS[6].clone(), CF_ANYCAST_IPS[7].clone()]
+    let fast_hits: u64 = 0
+    let none_excl: Set<Endpoint> = Set.new()
+    for _ in 0u64..8u64 {
+        let ep = st.pick_endpoint(none_excl, 0)
+        if fast.contains(ep.ip) {
+            fast_hits += 1
+        }
+    }
+    assert fast_hits == 6
+
+    // Excluding the fastest endpoint forces selection onto the next-fastest / explored ones.
+    let excl: Set<Endpoint> = Set.new()
+    excl.insert(Endpoint { ip: CF_ANYCAST_IPS[6].clone(), port: 443 })
+    for _ in 0u64..12u64 {
+        let ep = st.pick_endpoint(excl, 0)
+        assert ep.ip != CF_ANYCAST_IPS[6]
+    }
+
+    // No RTT samples: pure round-robin over healthy endpoints (backwards compatible).
+    let st2 = CarouselState.new(CarouselConfig {})
+    for i in 0u64..15u64 {
+        assert st2.pick_endpoint(none_excl, 0).ip == CF_ANYCAST_IPS[i]
+    }
+}
+
+test "carousel_connect_stream_socket_excluding_skips_excluded_endpoints" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Succeed { delay_ms: 5 }, // 1: public CF, first 3 IPs excluded
+            .Succeed { delay_ms: 5 }, // 2: DC2 with Direct WS gateway excluded -> public CF
+            .Succeed { delay_ms: 5 }, // 3: custom Worker with first 2 endpoints excluded
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool)
+
+        let ex_cf: Set<Endpoint> = Set.new()
+        for i in 0u64..3u64 {
+            ex_cf.insert(Endpoint { ip: CF_ANYCAST_IPS[i].clone(), port: 443 })
+        }
+        let ex_direct: Set<Endpoint> = Set.new()
+        ex_direct.insert(Endpoint { ip: "149.154.167.220", port: 443 })
+
+        provide { ScriptedDialer(mock_st) } {
+            let s1 = pool.connect_stream_socket_excluding(DcTarget { dc: 1 }, ex_cf)?
+            assert !s1.is_direct_tg
+            assert s1.cf_ip == CF_ANYCAST_IPS[3]
+            StreamingSocket.close(move s1)
+
+            let s2 = pool.connect_stream_socket_excluding(DcTarget { dc: 2 }, ex_direct)?
+            assert !s2.is_direct_tg
+            StreamingSocket.close(move s2)
+        }
+
+        let wpool = make_test_pool(CarouselConfig { worker_domain: "my.workers.dev", pool_size: 0 })
+        defer DcCarouselPool.close(move wpool)
+        let ex_w: Set<Endpoint> = Set.new()
+        ex_w.insert(Endpoint { ip: CF_ANYCAST_IPS[0].clone(), port: 443 })
+        ex_w.insert(Endpoint { ip: CF_ANYCAST_IPS[1].clone(), port: 443 })
+        provide { ScriptedDialer(mock_st) } {
+            let s3 = wpool.connect_stream_socket_excluding(DcTarget { dc: 2 }, ex_w)?
+            assert s3.host == "my.workers.dev"
+            assert s3.cf_ip == CF_ANYCAST_IPS[2]
+            StreamingSocket.close(move s3)
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 3
+            assert !m.dials[0].req.is_direct_tg
+            assert m.dials[0].req.cf_ip == CF_ANYCAST_IPS[3]
+            assert !m.dials[1].req.is_direct_tg
+            assert m.dials[1].req.cf_ip != "149.154.167.220"
+            assert m.dials[1].req.http_host.starts_with("kws2.")
+            assert m.dials[2].req.cf_ip == CF_ANYCAST_IPS[2]
+            assert m.dials[2].req.http_host == "my.workers.dev"
+        }
+    } }
+}
+
+test "carousel_prewarm_one_populates_idle_pool_up_to_pool_size" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Succeed { delay_ms: 5 },
+            .Succeed { delay_ms: 5 },
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 2 })
+        defer DcCarouselPool.close(move pool)
+
+        let t_ctrl = DcTarget { dc: 2 }
+        let t_media = DcTarget { dc: 2, is_media: true }
+        let targets = pool.prewarm_targets()
+        assert targets.len() == 5
+        assert targets[0] == t_ctrl
+        assert targets[1] == t_media
+        assert targets[2] == DcTarget { dc: 4 }
+        assert targets[3] == DcTarget { dc: 4, is_media: true }
+        assert targets[4] == DcTarget { dc: 203 }
+        assert pool.active_idle_count() == 0
+
+        provide { ScriptedDialer(mock_st) } {
+            assert pool.prewarm_one(t_ctrl)
+            assert pool.active_idle_count() == 1
+            assert pool.prewarm_targets().len() == 5
+            assert pool.prewarm_one(t_ctrl)
+            assert pool.active_idle_count() == 2
+            // DC2 control bucket is now full: dropped from targets and prewarm_one is a no-op.
+            let after = pool.prewarm_targets()
+            assert after.len() == 4
+            assert !after.contains(t_ctrl)
+            assert !pool.prewarm_one(t_ctrl)
+            assert pool.active_idle_count() == 2
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 2
+        }
+
+        // pool_size == 0 disables pre-warming entirely.
+        let off = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move off)
+        assert off.prewarm_targets().is_empty()
+        provide { ScriptedDialer(mock_st) } {
+            assert !off.prewarm_one(t_ctrl)
+        }
+        assert off.active_idle_count() == 0
+    } }
+}
+
+test "carousel_pop_idle_socket_detects_and_rotates_closed_idle_socket" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Succeed { delay_ms: 5 }, // fresh dial after the only idle socket turned out dead
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 3 })
+        defer DcCarouselPool.close(move pool)
+        let target = DcTarget { dc: 2 }
+
+        // Dead idle socket (peer already closed) parked first, live one parked second.
+        let dead = make_dummy_socket(2, "149.154.167.220", "dead.example", true)?
+        assert pool.return_idle_socket(move dead, target)
+        let (alive, srv_alive) = make_live_socket(2, "149.154.167.220", "alive.example")?
+        defer std.sys.Net.close_quiet(move srv_alive)
+        assert pool.return_idle_socket(move alive, target)
+        assert pool.active_idle_count() == 2
+
+        provide { ScriptedDialer(mock_st) } {
+            // Dead socket is detected via non-blocking probe, rotated, and the live one is returned.
+            let got = pool.acquire_stream_socket(target)?
+            assert got.host == "alive.example"
+            assert !got.is_closed()
+            assert pool.stats().sockets_rotated == 1
+            assert pool.active_idle_count() == 0
+            StreamingSocket.close(move got)
+
+            // Only a dead idle socket available -> rotated and a fresh dial is used instead.
+            let dead2 = make_dummy_socket(2, "149.154.167.220", "dead2.example", true)?
+            assert pool.return_idle_socket(move dead2, target)
+            let fresh = pool.acquire_stream_socket(target)?
+            assert fresh.host != "dead2.example"
+            assert pool.stats().sockets_rotated == 2
+            assert pool.active_idle_count() == 0
+            StreamingSocket.close(move fresh)
         }
 
         Shared.with_mutex(mock_st) { mut m =>

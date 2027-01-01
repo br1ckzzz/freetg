@@ -665,6 +665,121 @@ pub fn CarouselState.pick_public_domain(
     dom
 }
 
+priv fn is_excluded_ip(ip: str, exclude_ip: Option<str>) -> bool {
+    match exclude_ip {
+        .Some(ex) => ip == ex,
+        .None => false,
+    }
+}
+
+/// Deterministic RTT-prioritized selector: prefers the top-K (up to 6) lowest-RTT healthy
+/// candidates on 3 of every 4 picks (`cursor % 4 != 0`) and explores all candidates
+/// round-robin on every 4th pick (`cursor % 4 == 0`).
+priv fn select_rtt_candidate_index(
+    mut cursor: u64,
+    candidate_count: u64,
+    mut known_fast: Vec<(u64, u64)>,
+) -> u64 {
+    let cur = cursor
+    cursor += 1
+    if !known_fast.is_empty() && (cursor % 4) != 0 {
+        known_fast.sort_by { a, b =>
+            if a.0 < b.0 {
+                Ordering.Less
+            } else if a.0 > b.0 {
+                Ordering.Greater
+            } else if a.1 < b.1 {
+                Ordering.Less
+            } else if a.1 > b.1 {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+        let top_k = if known_fast.len() < 6 { known_fast.len() } else { 6 }
+        let fast_slot = cur - (cur / 4)
+        return known_fast[fast_slot % top_k].1
+    }
+    if known_fast.is_empty() {
+        cur % candidate_count
+    } else {
+        (cur / 4) % candidate_count
+    }
+}
+
+/// Picks the next healthy CF Anycast IP for `cf_port`, prioritizing known-fast RTT endpoints
+/// on 3 of every 4 picks and avoiding `exclude_ip` and any `(ip, cf_port)` in `excluded`.
+pub fn CarouselState.pick_cf_ip_excluding(
+    mut st: CarouselState,
+    cf_port: u16,
+    exclude_ip: Option<str>,
+    excluded: Set<Endpoint>,
+    now_ns: u64,
+) -> str {
+    let healthy_allowed: Vec<str> = []
+    for ip in CF_ANYCAST_IPS {
+        if is_excluded_ip(ip, exclude_ip) {
+            continue
+        }
+        let ep = Endpoint { ip: ip.clone(), port: cf_port }
+        if excluded.contains(ep) {
+            continue
+        }
+        let ok = match st.endpoint_cooldown.get_view(ep) {
+            .Some(until_ns) => now_ns >= until_ns,
+            .None => true,
+        }
+        if ok {
+            healthy_allowed.push(ip.clone())
+        }
+    }
+
+    let candidates: Vec<str> = if !healthy_allowed.is_empty() {
+        healthy_allowed
+    } else {
+        let any_allowed: Vec<str> = []
+        for ip in CF_ANYCAST_IPS {
+            if is_excluded_ip(ip, exclude_ip) {
+                continue
+            }
+            let ep = Endpoint { ip: ip.clone(), port: cf_port }
+            if !excluded.contains(ep) {
+                any_allowed.push(ip.clone())
+            }
+        }
+        if !any_allowed.is_empty() {
+            any_allowed
+        } else {
+            let not_excluded: Vec<str> = []
+            for ip in CF_ANYCAST_IPS {
+                let ep = Endpoint { ip: ip.clone(), port: cf_port }
+                if !excluded.contains(ep) {
+                    not_excluded.push(ip.clone())
+                }
+            }
+            if !not_excluded.is_empty() {
+                not_excluded
+            } else {
+                let fallback: Vec<str> = []
+                for ip in CF_ANYCAST_IPS {
+                    fallback.push(ip.clone())
+                }
+                fallback
+            }
+        }
+    }
+
+    let known_fast: Vec<(u64, u64)> = []
+    for i in 0u64..candidates.len() {
+        let ep = Endpoint { ip: candidates[i].clone(), port: cf_port }
+        if st.endpoint_rtt_ns.get_view(ep) is .Some(rtt) {
+            known_fast.push((rtt, i))
+        }
+    }
+    let idx = select_rtt_candidate_index(mut st.cf_ip_cursor, candidates.len(), mut known_fast)
+    candidates[idx].clone()
+}
+
 /// Picks the next healthy CF Anycast IP for `cf_port`, optionally avoiding `exclude_ip`
 /// (used by 2-Arm Staggered Happy Eyeballs so Arm 1 and Arm 2 race distinct IPs).
 pub fn CarouselState.pick_cf_ip(
@@ -673,45 +788,17 @@ pub fn CarouselState.pick_cf_ip(
     exclude_ip: Option<str>,
     now_ns: u64,
 ) -> str {
-    let healthy: Vec<str> = []
-    for ip in CF_ANYCAST_IPS {
-        let ep = Endpoint { ip: ip.clone(), port: cf_port }
-        let ok = match st.endpoint_cooldown.get_view(ep) {
-            .Some(until_ns) => now_ns >= until_ns,
-            .None => true,
-        }
-        if ok {
-            healthy.push(ip.clone())
-        }
-    }
-
-    let pool_len = if !healthy.is_empty() { healthy.len() } else { CF_ANYCAST_IPS.len() }
-    for _ in 0u64..pool_len {
-        let idx = st.cf_ip_cursor % pool_len
-        st.cf_ip_cursor += 1
-        let ip = if !healthy.is_empty() { healthy[idx].clone() } else { CF_ANYCAST_IPS[idx].clone() }
-        let excluded = match exclude_ip {
-            .Some(ex) => ip == ex,
-            .None => false,
-        }
-        if !excluded || pool_len == 1 {
-            return ip
-        }
-    }
-    if !healthy.is_empty() {
-        healthy[0].clone()
-    } else {
-        CF_ANYCAST_IPS[0].clone()
-    }
+    st.pick_cf_ip_excluding(cf_port, exclude_ip, Set.new(), now_ns)
 }
 
-/// Picks a healthy endpoint from `st.endpoints`, excluding any endpoint in `exclude`.
+/// Picks a healthy endpoint from `st.endpoints`, prioritizing known-fast RTT endpoints on
+/// 3 of every 4 picks and excluding any endpoint in `exclude`.
 pub fn CarouselState.pick_endpoint(
     mut st: CarouselState,
     exclude: Set<Endpoint>,
     now_ns: u64,
 ) -> Endpoint {
-    let candidates: Vec<Endpoint> = []
+    let healthy_allowed: Vec<Endpoint> = []
     for ep in st.endpoints {
         if exclude.contains(ep) {
             continue
@@ -721,17 +808,34 @@ pub fn CarouselState.pick_endpoint(
             .None => true,
         }
         if ok {
-            candidates.push(ep.clone())
+            healthy_allowed.push(ep.clone())
         }
     }
-    if !candidates.is_empty() {
-        let ep = candidates[st.rr_cursor % candidates.len()].clone()
-        st.rr_cursor += 1
-        return ep
+
+    let candidates: Vec<Endpoint> = if !healthy_allowed.is_empty() {
+        healthy_allowed
+    } else {
+        let any_allowed: Vec<Endpoint> = []
+        for ep in st.endpoints {
+            if !exclude.contains(ep) {
+                any_allowed.push(ep.clone())
+            }
+        }
+        if !any_allowed.is_empty() {
+            any_allowed
+        } else {
+            st.endpoints.clone()
+        }
     }
-    let ep = st.endpoints[st.rr_cursor % st.endpoints.len()].clone()
-    st.rr_cursor += 1
-    ep
+
+    let known_fast: Vec<(u64, u64)> = []
+    for i in 0u64..candidates.len() {
+        if st.endpoint_rtt_ns.get_view(candidates[i]) is .Some(rtt) {
+            known_fast.push((rtt, i))
+        }
+    }
+    let idx = select_rtt_candidate_index(mut st.rr_cursor, candidates.len(), mut known_fast)
+    candidates[idx].clone()
 }
 
 /// Computes a live `PoolHealth` telemetry summary.
