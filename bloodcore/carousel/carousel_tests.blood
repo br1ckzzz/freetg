@@ -980,3 +980,610 @@ test "carousel_pop_idle_socket_detects_and_rotates_closed_idle_socket" {
         }
     } }
 }
+
+test "carousel_cf_tspu_freeze_detector_and_auto_frag_promotion" {
+    assert CF_FREEZE_MIN_BYTES == 4_096
+    assert CF_FREEZE_MAX_BYTES == 32_768
+    assert CF_TSPU_FREEZE_COOLDOWN_NS == 300_000_000_000
+    assert CF_FREEZE_ADAPT_THRESHOLD == 3
+    assert CF_PUBLIC_DOMAINS_HOST == "raw.githubusercontent.com"
+    assert CF_PUBLIC_DOMAINS_PATH == "/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt"
+
+    let st = CarouselState.new(CarouselConfig {})
+    let ep1 = Endpoint { ip: CF_ANYCAST_IPS[0].clone(), port: 443 }
+    let ep1_p80 = Endpoint { ip: CF_ANYCAST_IPS[0].clone(), port: 80 }
+    let ep2 = Endpoint { ip: CF_ANYCAST_IPS[1].clone(), port: 443 }
+    let ep3 = Endpoint { ip: CF_ANYCAST_IPS[2].clone(), port: 443 }
+    let ep4 = Endpoint { ip: CF_ANYCAST_IPS[3].clone(), port: 443 }
+
+    // Seed an RTT on ep1 to verify freeze clears it and applies 5-min cooldown.
+    st.mark_endpoint_ok(ep1, 12_000_000, .Some(2))
+    assert st.endpoint_rtt_ns.contains(ep1)
+
+    // 1st distinct IP -> no promo.
+    assert !st.record_cf_tspu_freeze(ep1, 1_000)
+    assert !st.endpoint_rtt_ns.contains(ep1)
+    assert st.endpoint_cooldown.get_view(ep1) == .Some(1_000 + CF_TSPU_FREEZE_COOLDOWN_NS)
+    assert st.cf_tspu_frozen_ips.len() == 1
+    assert !st.config.frag_tls
+    assert !st.auto_frag_promoted
+
+    // Duplicate IP (same port and different port) -> still no promo.
+    assert !st.record_cf_tspu_freeze(ep1, 2_000)
+    assert !st.record_cf_tspu_freeze(ep1_p80, 3_000)
+    assert st.cf_tspu_frozen_ips.len() == 1
+    assert !st.config.frag_tls
+    assert !st.auto_frag_promoted
+
+    // 2nd distinct IP -> still no promo.
+    assert !st.record_cf_tspu_freeze(ep2, 4_000)
+    assert st.cf_tspu_frozen_ips.len() == 2
+    assert !st.config.frag_tls
+    assert !st.auto_frag_promoted
+
+    // 3rd distinct IP -> promotes frag_tls & auto_frag_promoted!
+    assert st.record_cf_tspu_freeze(ep3, 5_000)
+    assert st.cf_tspu_frozen_ips.len() == 3
+    assert st.config.frag_tls
+    assert st.auto_frag_promoted
+
+    // 4th distinct IP -> already promoted, returns false.
+    assert !st.record_cf_tspu_freeze(ep4, 6_000)
+    assert st.cf_tspu_frozen_ips.len() == 4
+    assert st.config.frag_tls
+
+    // clear_all_cooldowns resets cf_tspu_frozen_ips and endpoint_cooldown.
+    st.clear_all_cooldowns()
+    assert st.cf_tspu_frozen_ips.len() == 0
+    assert st.endpoint_cooldown.len() == 0
+
+    // prefer_port80_cf=true must never auto-promote frag_tls.
+    let st_p80 = CarouselState.new(CarouselConfig { prefer_port80_cf: true })
+    assert !st_p80.record_cf_tspu_freeze(Endpoint { ip: CF_ANYCAST_IPS[0].clone(), port: 80 }, 10)
+    assert !st_p80.record_cf_tspu_freeze(Endpoint { ip: CF_ANYCAST_IPS[1].clone(), port: 80 }, 20)
+    assert !st_p80.record_cf_tspu_freeze(Endpoint { ip: CF_ANYCAST_IPS[2].clone(), port: 80 }, 30)
+    assert !st_p80.config.frag_tls
+    assert !st_p80.auto_frag_promoted
+
+    // DcCarouselPool wrapper exercises the same promotion path under SimClock.
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool)
+        assert !pool.record_cf_tspu_freeze(Endpoint { ip: CF_ANYCAST_IPS[4].clone(), port: 443 })
+        assert !pool.record_cf_tspu_freeze(Endpoint { ip: CF_ANYCAST_IPS[5].clone(), port: 443 })
+        assert !pool.config().frag_tls
+        assert pool.record_cf_tspu_freeze(Endpoint { ip: CF_ANYCAST_IPS[6].clone(), port: 443 })
+        assert pool.config().frag_tls
+        assert pool.get_pool_health().endpoints_healthy == 12
+    } }
+}
+
+test "carousel_cache_hydration_export_and_cold_start_fast_ip" {
+    // State-level seed_fast_endpoints & export_fast_endpoints invariants.
+    let st = CarouselState.new(CarouselConfig {})
+    let live_ep = Endpoint { ip: CF_ANYCAST_IPS[7].clone(), port: 443 }
+    st.mark_endpoint_ok(live_ep, 8_000_000, .Some(2))
+
+    st.seed_fast_endpoints([
+        EndpointRttEntry { ip: CF_ANYCAST_IPS[7].clone(), port: 443, rtt_ms: 99 },  // must not overwrite live 8 ms
+        EndpointRttEntry { ip: CF_ANYCAST_IPS[10].clone(), port: 443, rtt_ms: 14 },
+        EndpointRttEntry { ip: "203.0.113.55", port: 443, rtt_ms: 21 },              // custom worker IP added to endpoints
+        EndpointRttEntry { ip: "203.0.113.99", port: 80, rtt_ms: 5 },                // port 80 not added to 443 endpoints
+    ])
+    assert st.endpoint_rtt_ns.get_view(live_ep) == .Some(8_000_000)
+    assert st.endpoints.len() == 16
+    assert st.endpoints.contains(Endpoint { ip: "203.0.113.55", port: 443 })
+    assert !st.endpoints.contains(Endpoint { ip: "203.0.113.99", port: 80 })
+
+    // Cooled-down endpoint is excluded from export_fast_endpoints.
+    st.endpoint_cooldown.insert(Endpoint { ip: "203.0.113.99", port: 80 }, 10_000)
+    let exported = st.export_fast_endpoints(2, 5_000)
+    assert exported.len() == 2
+    assert exported[0] == EndpointRttEntry { ip: CF_ANYCAST_IPS[7].clone(), port: 443, rtt_ms: 8 }
+    assert exported[1] == EndpointRttEntry { ip: CF_ANYCAST_IPS[10].clone(), port: 443, rtt_ms: 14 }
+
+    // Cold-start pick_cf_ip immediately prefers seeded fastest IP!
+    let cold_st = CarouselState.new(CarouselConfig {})
+    cold_st.seed_fast_endpoints([
+        EndpointRttEntry { ip: CF_ANYCAST_IPS[12].clone(), port: 443, rtt_ms: 11 },
+        EndpointRttEntry { ip: CF_ANYCAST_IPS[4].clone(), port: 443, rtt_ms: 28 },
+    ])
+    assert cold_st.pick_cf_ip(443, .None, 0) == CF_ANYCAST_IPS[12]
+    assert cold_st.pick_cf_ip(443, .None, 0) == CF_ANYCAST_IPS[4]
+
+    // Pool-level seed_cache + snapshot_fast_endpoints + snapshot_public_domains + cold-start dial.
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Succeed { delay_ms: 10 },
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool)
+
+        pool.seed_cache(
+            ["cached-top.example.org", "pclead.co.uk", "CACHED-SECOND.example.org", "cached-top.example.org"],
+            [
+                EndpointRttEntry { ip: CF_ANYCAST_IPS[11].clone(), port: 443, rtt_ms: 9 },
+                EndpointRttEntry { ip: CF_ANYCAST_IPS[2].clone(), port: 443, rtt_ms: 24 },
+            ],
+        )
+
+        let doms = pool.snapshot_public_domains()
+        assert doms.len() == 21
+        assert doms[0] == "cached-top.example.org"
+        assert doms[1] == "cached-second.example.org"
+        for d in doms {
+            assert !is_blocked_public_domain(d)
+        }
+
+        let fast = pool.snapshot_fast_endpoints(10)
+        assert fast.len() == 2
+        assert fast[0] == EndpointRttEntry { ip: CF_ANYCAST_IPS[11].clone(), port: 443, rtt_ms: 9 }
+        assert fast[1] == EndpointRttEntry { ip: CF_ANYCAST_IPS[2].clone(), port: 443, rtt_ms: 24 }
+
+        provide { ScriptedDialer(mock_st) } {
+            let sock = pool.connect_stream_socket(DcTarget { dc: 1 })?
+            assert sock.cf_ip == CF_ANYCAST_IPS[11]
+            assert sock.host == "kws1.cached-top.example.org"
+            StreamingSocket.close(move sock)
+        }
+    } }
+}
+
+test "carousel_resolve_worker_endpoints_with_memory_dns" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        std.sys.Dns.Memory,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sys.DnsTable.set("one.workers.dev", [
+            "198.51.100.10",
+            "2001:db8::1",
+            CF_ANYCAST_IPS[0].clone(),
+            "198.51.100.11",
+        ])
+        std.sys.DnsTable.set("two.workers.dev", [
+            "198.51.100.11",
+            "198.51.100.12",
+            "::1",
+        ])
+        std.sys.DnsTable.set_error("example.workers.dev", .NotFound { host: "example.workers.dev" })
+
+        let pool = make_test_pool(CarouselConfig {
+            worker_domain: "one.workers.dev, two.workers.dev, example.workers.dev",
+            pool_size: 0,
+        })
+        defer DcCarouselPool.close(move pool)
+
+        assert pool.get_pool_health().endpoints_total == 15
+        let added = pool.resolve_worker_endpoints()
+        assert added == 3
+        assert pool.get_pool_health().endpoints_total == 18
+
+        // Second call is idempotent (all newly added IPs are deduplicated).
+        assert pool.resolve_worker_endpoints() == 0
+        assert pool.get_pool_health().endpoints_total == 18
+
+        // Pool without custom workers adds 0 endpoints.
+        let plain_pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move plain_pool)
+        assert plain_pool.resolve_worker_endpoints() == 0
+    } }
+}
+
+priv linear struct StagedProbeSocket {
+    fd: std.os.Fd
+}
+
+priv fn staged_probe_close(move s: StagedProbeSocket) needs { std.sys.Net } {
+    let StagedProbeSocket { fd } = s
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv layer ProbeChannelDialer(
+    ch: std.sync.Channel<StagedProbeSocket>,
+    dials: Shared<Mutex<Vec<DialRequest>>>,
+): StreamDialer needs { std.sys.Net, std.sys.Clock } {
+    fn dial(
+        req: DialRequest,
+        roots: Shared<tls.TrustStore>,
+    ) -> StreamingSocket fails { freetg.transport.TransportError } {
+        let _ = roots
+        Shared.with_mutex(dials) { mut ds => ds.push(req.clone()) }
+        match ch.try_recv() {
+            .Ok(StagedProbeSocket { fd }) => {
+                let stream = freetg.transport.TransportStream.from_plain_fd(move fd)
+                let ws = freetg.transport.WsStream.from_upgraded_stream(move stream, std.bytes.Bytes.new())
+                StreamingSocket.from_ws(move ws, req)
+            }
+            .Err(_) => fail .Closed,
+        }
+    }
+}
+
+priv fn probe_send_all(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let empty: [u8] = []
+    let off: u64 = 0
+    while off < data.len() {
+        match (try std.sys.Net.send_vectored2(fd, data[off..data.len()], empty)) {
+            .Ok(0) => return false,
+            .Ok(n) => off += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    return false
+                }
+                let ok = try {
+                    std.tasks.sleep(std.time.millis(1))?
+                    true
+                } catch {
+                    std.tasks.Cancelled {} => false
+                }
+                if !ok {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn probe_read_ws_frame_into(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    mut out: std.bytes.Bytes,
+) -> Option<freetg.transport.WsFrameMeta> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let start_ns = std.sys.Clock.now()
+    loop {
+        out.clear()
+        match (try freetg.transport.decode_ws_frame_into(rx.view_of(), freetg.transport.MAX_WS_FRAME, mut out)) {
+            .Ok(.Frame(m)) => {
+                rx.consume(m.consumed)
+                return .Some(m)
+            }
+            .Ok(.Incomplete) => {
+                match (try std.sys.Net.recv_upto(fd, mut rx, 4_096)) {
+                    .Ok(0) => return .None,
+                    .Ok(_) => continue,
+                    .Err(e) => {
+                        if !(e.kind is .WouldBlock) {
+                            return .None
+                        }
+                        if std.sys.Clock.now() >= start_ns + 10_000_000_000 {
+                            return .None
+                        }
+                        let ok = try {
+                            std.tasks.sleep(std.time.millis(10))?
+                            true
+                        } catch {
+                            std.tasks.Cancelled {} => false
+                        }
+                        if !ok {
+                            return .None
+                        }
+                    }
+                }
+            }
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+
+priv fn probe_derive_dc_ciphers(
+    relay_init: [u8],
+) -> (freetg.crypto.Aes256Ctr, freetg.crypto.Aes256Ctr) {
+    let enc_key: [u8; 32] = [0; 32]
+    let enc_iv: [u8; 16] = [0; 16]
+    let dec_key: [u8; 32] = [0; 32]
+    let dec_iv: [u8; 16] = [0; 16]
+    for i in 0u64..32u64 {
+        enc_key[i] = relay_init[8 + i]
+        dec_key[i] = relay_init[55 - i]
+    }
+    for i in 0u64..16u64 {
+        enc_iv[i] = relay_init[40 + i]
+        dec_iv[i] = relay_init[23 - i]
+    }
+    let srv_dec = freetg.crypto.Aes256Ctr.new(enc_key, enc_iv)
+    srv_dec.advance(64)
+    let srv_enc = freetg.crypto.Aes256Ctr.new(dec_key, dec_iv)
+    (srv_dec, srv_enc)
+}
+
+priv fn run_mock_tg_dc_probe_server(
+    srv_ch: std.sync.Channel<std.os.Fd>,
+    freeze_at_bytes: u64,
+    valid_packets: std.sync.Atomic<u64>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let .Ok(fd) = (try srv_ch.recv()) else { return }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let rx = std.bytes.Bytes.with_capacity(4_096)
+    let frame_buf = std.bytes.Bytes.with_capacity(512)
+    let .Some(m_init) = probe_read_ws_frame_into(fd, mut rx, mut frame_buf) else { return }
+    if m_init.payload_len < 64 {
+        return
+    }
+    let (srv_dec, srv_enc) = probe_derive_dc_ciphers(frame_buf.view_range(0, 64))
+    defer srv_dec.wipe()
+    defer srv_enc.wipe()
+
+    let total_plain: u64 = 0
+    // Build a valid MTProto resPQ reply containing constructor bytes [0x63, 0x24, 0x16, 0x05].
+    let res_pq_plain: [u8; 28] = [
+        24, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        4, 0, 0, 0,
+        0x63, 0x24, 0x16, 0x05,
+    ]
+    let reply_enc = std.bytes.Bytes.with_capacity(32)
+    let wire = std.bytes.Bytes.with_capacity(64)
+
+    loop {
+        let .Some(meta) = probe_read_ws_frame_into(fd, mut rx, mut frame_buf) else { return }
+        if meta.opcode == freetg.transport.WS_OP_CLOSE {
+            return
+        }
+        let plen = meta.payload_len
+        srv_dec.apply_bytes_in_place(mut frame_buf, 0, plen)
+        let plain = frame_buf.view_range(0, plen)
+        // Verify padded MTProto req_pq_multi: 4B len (292) + 8B auth_key_id(0) + 8B msg_id + 4B len(20) + 4B 0xBE7E8EF1 + 16B nonce + 252B pad.
+        if plen == 296
+            && plain[0] == 0x24 && plain[1] == 0x01 && plain[2] == 0 && plain[3] == 0
+            && plain[20] == 20 && plain[21] == 0 && plain[22] == 0 && plain[23] == 0
+            && plain[24] == 0xf1 && plain[25] == 0x8e && plain[26] == 0x7e && plain[27] == 0xbe
+        {
+            let prev = valid_packets.load(.Acquire)
+            valid_packets.store(prev + 1, .Release)
+        }
+        total_plain += plen
+        if freeze_at_bytes > 0 && total_plain >= freeze_at_bytes {
+            // Simulate TSPU mid-stream blackhole freeze: stop replying until probe times out and closes.
+            while !stop_flag.load(.Acquire) {
+                let slept = try {
+                    std.tasks.sleep(std.time.millis(50))?
+                    true
+                } catch {
+                    std.tasks.Cancelled {} => false
+                }
+                if !slept {
+                    return
+                }
+            }
+            return
+        }
+        reply_enc.clear()
+        srv_enc.apply_into(res_pq_plain, mut reply_enc)
+        wire.clear()
+        freetg.transport.encode_ws_server_frame(freetg.transport.WS_OP_BINARY, true, reply_enc.view_of(), mut wire)
+        if !probe_send_all(fd, wire.view_of()) {
+            return
+        }
+    }
+}
+
+priv fn stage_probe_pair(
+    up_ch: std.sync.Channel<StagedProbeSocket>,
+    srv_ch: std.sync.Channel<std.os.Fd>,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let (c_fd, s_fd) = std.sim.SimNet.pair()?
+    match up_ch.try_send(StagedProbeSocket { fd: c_fd }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => staged_probe_close(move item),
+    }
+    match srv_ch.try_send(move s_fd) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+    }
+}
+
+test "carousel_probe_deep_stream_succeeds_over_22kb_stream" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(101)
+        let up_ch = std.sync.Channel.new<StagedProbeSocket>(2)
+        let srv_ch = std.sync.Channel.new<std.os.Fd>(2)
+        defer std.sync.Channel.close_drain(move up_ch) { move s => staged_probe_close(move s) }
+        defer std.sync.Channel.close_drain(move srv_ch) { move f => std.sys.Net.close_quiet(move f) }
+        stage_probe_pair(up_ch, srv_ch)?
+
+        let dials = Shared.new_mutex<Vec<DialRequest>>([])
+        defer Shared.release_mutex(move dials)
+        let valid_pkts = std.sync.Atomic.new(0u64)
+        let stop_flag = std.sync.Atomic.new(false)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool)
+
+        provide { ProbeChannelDialer(up_ch, dials) } {
+            scope {
+                let t_srv = fork { run_mock_tg_dc_probe_server(srv_ch, 0, valid_pkts, stop_flag) }
+                let res = pool.probe_deep_stream(2, 22_000)
+                stop_flag.store(true, .Release)
+                std.tasks.Task.join_ok(move t_srv)
+
+                assert res.ok
+                assert res.bytes_sent >= 22_000
+                assert res.detail.is_empty()
+                assert valid_pkts.load(.Acquire) >= 75
+            }
+        }
+    } }
+}
+
+test "carousel_probe_deep_stream_detects_tspu_freeze_on_direct_ws" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(202)
+
+        // Direct TG WS (DC 2) freezes after ~16 KB -> marks Direct WS failed (600 s cooldown).
+        let up_ch1 = std.sync.Channel.new<StagedProbeSocket>(2)
+        let srv_ch1 = std.sync.Channel.new<std.os.Fd>(2)
+        defer std.sync.Channel.close_drain(move up_ch1) { move s => staged_probe_close(move s) }
+        defer std.sync.Channel.close_drain(move srv_ch1) { move f => std.sys.Net.close_quiet(move f) }
+        stage_probe_pair(up_ch1, srv_ch1)?
+        let dials1 = Shared.new_mutex<Vec<DialRequest>>([])
+        defer Shared.release_mutex(move dials1)
+        let valid1 = std.sync.Atomic.new(0u64)
+        let stop1 = std.sync.Atomic.new(false)
+
+        let pool1 = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool1)
+
+        provide { ProbeChannelDialer(up_ch1, dials1) } {
+            scope {
+                let t_srv = fork { run_mock_tg_dc_probe_server(srv_ch1, 16_384, valid1, stop1) }
+                let res = pool1.probe_deep_stream(2, 22_000)
+                stop1.store(true, .Release)
+                std.tasks.Task.join_ok(move t_srv)
+
+                assert !res.ok
+                assert res.bytes_sent >= 16_384
+                assert res.bytes_sent < 22_000
+                assert !res.detail.is_empty()
+            }
+            // Verify DC2 Direct WS is now cooled down (next dial must skip Direct WS and use CF Pool).
+            let (c_fd, s_fd) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move s_fd)
+            match up_ch1.try_send(StagedProbeSocket { fd: c_fd }) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => staged_probe_close(move item),
+            }
+            let next_sock = pool1.connect_stream_socket(DcTarget { dc: 2 })?
+            assert !next_sock.is_direct_tg
+            StreamingSocket.close(move next_sock)
+        }
+    } }
+}
+
+test "carousel_probe_deep_stream_detects_tspu_freeze_on_cf_pool" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(203)
+
+        // CF Pool (DC 1) freezes after ~16 KB -> calls record_cf_tspu_freeze on that CF endpoint.
+        let up_ch2 = std.sync.Channel.new<StagedProbeSocket>(2)
+        let srv_ch2 = std.sync.Channel.new<std.os.Fd>(2)
+        defer std.sync.Channel.close_drain(move up_ch2) { move s => staged_probe_close(move s) }
+        defer std.sync.Channel.close_drain(move srv_ch2) { move f => std.sys.Net.close_quiet(move f) }
+        stage_probe_pair(up_ch2, srv_ch2)?
+        let dials2 = Shared.new_mutex<Vec<DialRequest>>([])
+        defer Shared.release_mutex(move dials2)
+        let valid2 = std.sync.Atomic.new(0u64)
+        let stop2 = std.sync.Atomic.new(false)
+
+        let pool2 = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool2)
+        assert pool2.get_pool_health().endpoints_healthy == 15
+
+        provide { ProbeChannelDialer(up_ch2, dials2) } {
+            scope {
+                let t_srv = fork { run_mock_tg_dc_probe_server(srv_ch2, 16_384, valid2, stop2) }
+                let res = pool2.probe_deep_stream(1, 22_000)
+                stop2.store(true, .Release)
+                std.tasks.Task.join_ok(move t_srv)
+
+                assert !res.ok
+                assert res.bytes_sent >= 16_384
+                assert res.bytes_sent < 22_000
+                assert pool2.get_pool_health().endpoints_healthy == 14
+            }
+        }
+    } }
+}
+
+test "carousel_probe_deep_stream_retries_first_packet_failure_excluding_endpoint" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(303)
+        let up_ch = std.sync.Channel.new<StagedProbeSocket>(3)
+        let srv_ch = std.sync.Channel.new<std.os.Fd>(2)
+        defer std.sync.Channel.close_drain(move up_ch) { move s => staged_probe_close(move s) }
+        defer std.sync.Channel.close_drain(move srv_ch) { move f => std.sys.Net.close_quiet(move f) }
+
+        // Attempt 1: server closes immediately on first packet.
+        let (c1, s1) = std.sim.SimNet.pair()?
+        std.sys.Net.close_quiet(move s1)
+        match up_ch.try_send(StagedProbeSocket { fd: c1 }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => staged_probe_close(move item),
+        }
+        // Attempt 2: live mock DC responder succeeds over 22 KB on a different CF endpoint.
+        stage_probe_pair(up_ch, srv_ch)?
+
+        let dials = Shared.new_mutex<Vec<DialRequest>>([])
+        defer Shared.release_mutex(move dials)
+        let valid_pkts = std.sync.Atomic.new(0u64)
+        let stop_flag = std.sync.Atomic.new(false)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool)
+
+        provide { ProbeChannelDialer(up_ch, dials) } {
+            scope {
+                let t_srv = fork { run_mock_tg_dc_probe_server(srv_ch, 0, valid_pkts, stop_flag) }
+                let res = pool.probe_deep_stream(1, 22_000)
+                stop_flag.store(true, .Release)
+                std.tasks.Task.join_ok(move t_srv)
+
+                assert res.ok
+                assert res.bytes_sent >= 22_000
+                assert valid_pkts.load(.Acquire) >= 75
+            }
+        }
+
+        Shared.with_mutex(dials) { mut ds =>
+            assert ds.len() == 2
+            assert ds[0].cf_ip != ds[1].cf_ip
+        }
+    } }
+}

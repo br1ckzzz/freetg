@@ -329,6 +329,93 @@ pub fn DcCarouselPool.mark_endpoint_failed(
     }
 }
 
+/// Records a mid-stream Cloudflare TSPU freeze on `ep` and auto-promotes `frag_tls` after
+/// `CF_FREEZE_ADAPT_THRESHOLD` distinct IPs freeze. Returns `true` iff this call promoted `frag_tls`.
+pub fn DcCarouselPool.record_cf_tspu_freeze(
+    pool: DcCarouselPool,
+    ep: Endpoint,
+) -> bool needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    Shared.with_mutex(pool.state) { mut st =>
+        st.record_cf_tspu_freeze(ep, now_ns)
+    }
+}
+
+/// Hydrates the pool with cached public CF domains and fast-node RTT entries on cold start.
+pub fn DcCarouselPool.seed_cache(
+    pool: DcCarouselPool,
+    domains: Vec<str>,
+    fast_endpoints: Vec<EndpointRttEntry>,
+) {
+    Shared.with_mutex(pool.state) { mut st =>
+        if !domains.is_empty() {
+            st.seed_public_domains(domains)
+        }
+        if !fast_endpoints.is_empty() {
+            st.seed_fast_endpoints(fast_endpoints)
+        }
+    }
+}
+
+/// Returns healthy endpoints with recorded EWMA RTTs sorted ascending by RTT, capped at `limit`.
+pub fn DcCarouselPool.snapshot_fast_endpoints(
+    pool: DcCarouselPool,
+    limit: u64,
+) -> Vec<EndpointRttEntry> needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    Shared.with_mutex(pool.state) { mut st =>
+        st.export_fast_endpoints(limit, now_ns)
+    }
+}
+
+/// Returns the current list of non-blocklisted public CF domains.
+pub fn DcCarouselPool.snapshot_public_domains(pool: DcCarouselPool) -> Vec<str> {
+    Shared.with_mutex(pool.state) { mut st =>
+        st.export_public_domains()
+    }
+}
+
+/// Resolves configured custom Worker domains via `std.sys.Dns`, appends newly discovered
+/// IPv4 `(ip, 443)` endpoints to `st.endpoints`, and returns how many were added.
+pub fn DcCarouselPool.resolve_worker_endpoints(
+    pool: DcCarouselPool,
+) -> u64 needs { std.sys.Dns } {
+    let domains = Shared.with_mutex(pool.state) { mut st => st.worker_domains.clone() }
+    if domains.is_empty() {
+        return 0
+    }
+    let discovered: Vec<str> = []
+    for w_dom in domains {
+        if (try std.sys.Dns.resolve(w_dom)) is .Ok(addrs) {
+            for addr in addrs {
+                let ip = addr.trim().clone()
+                if !ip.is_empty() && ip.contains(".") && !ip.contains(":") {
+                    discovered.push(ip)
+                }
+            }
+        }
+    }
+    if discovered.is_empty() {
+        return 0
+    }
+    Shared.with_mutex(pool.state) { mut st =>
+        let existing: Set<Endpoint> = Set.new()
+        for ep in st.endpoints {
+            let _ = existing.insert(ep.clone())
+        }
+        let added: u64 = 0
+        for ip in discovered {
+            let ep = Endpoint { ip: ip.clone(), port: 443 }
+            if !existing.contains(ep) {
+                let _ = existing.insert(ep.clone())
+                st.endpoints.push(ep)
+                added += 1
+            }
+        }
+        added
+    }
+}
+
 /// Updates live RTT telemetry from a WebSocket `PING/PONG` exchange.
 pub fn DcCarouselPool.record_live_rtt(pool: DcCarouselPool, rtt_ns: u64, dc: Option<u16>) {
     Shared.with_mutex(pool.state) { mut st =>
@@ -1382,4 +1469,297 @@ pub fn DcCarouselPool.acquire_stream_socket(
         }
     }
     sock
+}
+
+/// Result of `DcCarouselPool.probe_deep_stream` (>22 KiB TSPU mid-stream freeze self-test).
+@derive(Eq, Show)
+pub struct DeepProbeResult {
+    pub ok: bool
+    pub bytes_sent: u64
+    pub detail: str
+}
+
+priv const DEEP_PROBE_DEFAULT_TARGET_BYTES: u64 = 22_000
+priv const DEEP_PROBE_REPLY_TIMEOUT_NS: u64 = 4_000_000_000
+priv const DEEP_PROBE_POLL_MIN_NS: u64 = 5_000_000
+priv const DEEP_PROBE_POLL_MAX_NS: u64 = 100_000_000
+priv const DEEP_PROBE_REQ_PQ_MULTI: u32 = 0xbe7e_8ef1
+priv const DEEP_PROBE_PAD_LEN: u64 = 252
+priv const DEEP_PROBE_RES_PQ_BYTES: [u8; 4] = [0x63, 0x24, 0x16, 0x05]
+
+priv enum ProbeRecvOutcome {
+    Message { len: u64 }
+    Closed
+    TimedOut
+    Failed { detail: str }
+}
+
+priv enum DeepProbeAttempt {
+    Done { res: DeepProbeResult }
+    RetryFirstPacket { exclude: Endpoint, err_detail: str }
+}
+
+priv fn recv_ws_with_deadline(
+    mut sock: StreamingSocket,
+    mut out: std.bytes.Bytes,
+    timeout_ns: u64,
+) -> ProbeRecvOutcome needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls } {
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + timeout_ns
+    let poll_step = DEEP_PROBE_POLL_MIN_NS
+    loop {
+        out.clear()
+        match (try sock.try_recv_ws_into(mut out)) {
+            .Ok(.Message { len }) => return .Message { len },
+            .Ok(.Closed) => return .Closed,
+            .Ok(.Pending) => {
+                let now_ns = std.sys.Clock.now()
+                if now_ns >= deadline_ns {
+                    return .TimedOut
+                }
+                let rem = deadline_ns - now_ns
+                let step = if rem < poll_step { rem } else { poll_step }
+                let slept = try {
+                    std.tasks.sleep(std.time.nanos(step))?
+                    true
+                } catch {
+                    std.tasks.Cancelled {} => false
+                }
+                if !slept {
+                    return .Failed { detail: "probe cancelled" }
+                }
+                if poll_step < DEEP_PROBE_POLL_MAX_NS {
+                    let doubled = poll_step * 2
+                    poll_step = if doubled < DEEP_PROBE_POLL_MAX_NS { doubled } else { DEEP_PROBE_POLL_MAX_NS }
+                }
+            }
+            .Err(err) => return .Failed { detail: "$err" },
+        }
+    }
+    .TimedOut
+}
+
+priv fn record_probe_midstream_failure(
+    pool: DcCarouselPool,
+    dc: u16,
+    is_direct_tg: bool,
+    ep: Endpoint,
+    sent: u64,
+) needs { std.sys.Clock } {
+    if is_direct_tg {
+        pool.mark_direct_ws_failed(dc)
+    } else if sent >= CF_FREEZE_MIN_BYTES && sent <= CF_FREEZE_MAX_BYTES {
+        let _ = pool.record_cf_tspu_freeze(ep)
+    }
+}
+
+priv fn run_deep_probe_attempt(
+    pool: DcCarouselPool,
+    dc: u16,
+    target_bytes: u64,
+    attempt: u64,
+    move sock: StreamingSocket,
+) -> DeepProbeAttempt needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls } {
+    defer StreamingSocket.close(move sock)
+
+    let ep = sock.endpoint()
+    let is_direct_tg = sock.is_direct_tg
+    let is_cf_direct = sock.is_cf_direct
+
+    if (try sock.set_nonblocking(true)) is .Err(err) {
+        if attempt == 0 {
+            return .RetryFirstPacket { exclude: ep, err_detail: "$err" }
+        }
+        return .Done { res: DeepProbeResult { ok: false, bytes_sent: 0, detail: "$err" } }
+    }
+
+    let relay_res = try freetg.crypto.generate_relay_init(.Secure, dc.to_i16())
+    let .Ok(relay) = relay_res else {
+        return .Done {
+            res: DeepProbeResult { ok: false, bytes_sent: 0, detail: "relay_init rng failure" },
+        }
+    }
+    let init_bytes = relay.init_bytes
+    let tg_enc = relay.encryptor
+    let tg_dec = relay.decryptor
+    defer tg_enc.wipe()
+    defer tg_dec.wipe()
+
+    if is_cf_direct {
+        if (try sock.send_ws(init_bytes)) is .Err(err) {
+            if is_direct_tg {
+                pool.mark_direct_ws_failed(dc)
+            } else {
+                pool.mark_endpoint_failed(ep, classify_transport_error(err))
+            }
+            if attempt == 0 {
+                return .RetryFirstPacket { exclude: ep, err_detail: "$err" }
+            }
+            return .Done { res: DeepProbeResult { ok: false, bytes_sent: 0, detail: "$err" } }
+        }
+    }
+
+    let wall_ns = std.time.wall_ns()
+    let wall_secs: u64 = if wall_ns > 0 { (wall_ns / 1_000_000_000).to_u64() } else { 1_700_000_000 }
+    let base_ts: u64 = (wall_secs << 32) & 0xffff_ffff_ffff_fffc
+
+    let sent: u64 = 0
+    let seq: u64 = 0
+    let framed = std.bytes.Bytes.with_capacity(296)
+    let first_wire = std.bytes.Bytes.with_capacity(360)
+    let rx_msg = std.bytes.Bytes.with_capacity(512)
+
+    while sent < target_bytes {
+        let rnd_len = 16 + DEEP_PROBE_PAD_LEN
+        let rnd_res = try std.sys.Random.bytes(rnd_len)
+        let .Ok(rnd) = rnd_res else {
+            return .Done {
+                res: DeepProbeResult { ok: false, bytes_sent: sent, detail: "random bytes failed" },
+            }
+        }
+        if rnd.len() != rnd_len {
+            return .Done {
+                res: DeepProbeResult { ok: false, bytes_sent: sent, detail: "short random bytes" },
+            }
+        }
+
+        let msg_id = base_ts + seq * 4
+        seq += 1
+
+        // MTProto Secure padded req_pq_multi: 4B len + 40B unencrypted req_body + 252B random padding.
+        framed.clear()
+        framed.push_u32_le((40 + DEEP_PROBE_PAD_LEN).to_u32())
+        framed.push_u64_le(0u64)
+        framed.push_u64_le(msg_id)
+        framed.push_u32_le(20u32)
+        framed.push_u32_le(DEEP_PROBE_REQ_PQ_MULTI)
+        framed.push_bytes(rnd.view_of()[0..16])
+        framed.push_bytes(rnd.view_of()[16..rnd_len])
+
+        let framed_len = framed.len()
+        tg_enc.apply_bytes_in_place(mut framed, 0, framed_len)
+        let send_res = if seq == 1 && !is_cf_direct {
+            first_wire.clear()
+            first_wire.push_bytes(init_bytes)
+            first_wire.push_bytes(framed.view_of())
+            try sock.send_ws(first_wire.view_of())
+        } else {
+            try sock.send_ws(framed.view_of())
+        }
+        if send_res is .Err(err) {
+            record_probe_midstream_failure(pool, dc, is_direct_tg, ep, sent)
+            if seq <= 1 && attempt == 0 {
+                return .RetryFirstPacket { exclude: ep, err_detail: "$err" }
+            }
+            return .Done { res: DeepProbeResult { ok: false, bytes_sent: sent, detail: "$err" } }
+        }
+        sent += framed_len
+
+        match recv_ws_with_deadline(mut sock, mut rx_msg, DEEP_PROBE_REPLY_TIMEOUT_NS) {
+            .Closed => {
+                record_probe_midstream_failure(pool, dc, is_direct_tg, ep, sent)
+                if seq == 1 && attempt == 0 {
+                    return .RetryFirstPacket {
+                        exclude: ep,
+                        err_detail: "connection closed on first packet",
+                    }
+                }
+                let kb = if sent >= 1024 { sent / 1024 } else { 1 }
+                return .Done {
+                    res: DeepProbeResult {
+                        ok: false,
+                        bytes_sent: sent,
+                        detail: "connection closed at ${kb} KB",
+                    },
+                }
+            }
+            .TimedOut => {
+                if is_direct_tg {
+                    pool.mark_direct_ws_failed(dc)
+                } else if sent >= CF_FREEZE_MIN_BYTES && sent <= CF_FREEZE_MAX_BYTES {
+                    let _ = pool.record_cf_tspu_freeze(ep)
+                } else if seq == 1 && attempt == 0 {
+                    pool.mark_endpoint_failed(ep, .EndpointDead)
+                }
+                if seq == 1 && attempt == 0 {
+                    return .RetryFirstPacket { exclude: ep, err_detail: "first reply timeout" }
+                }
+                if seq <= 1 {
+                    return .Done {
+                        res: DeepProbeResult {
+                            ok: false,
+                            bytes_sent: sent,
+                            detail: "first reply timeout",
+                        },
+                    }
+                }
+                let kb = sent / 1024
+                return .Done {
+                    res: DeepProbeResult {
+                        ok: false,
+                        bytes_sent: sent,
+                        detail: "TSPU freeze timeout at ${kb} KB",
+                    },
+                }
+            }
+            .Failed { detail } => {
+                record_probe_midstream_failure(pool, dc, is_direct_tg, ep, sent)
+                if seq <= 1 && attempt == 0 {
+                    return .RetryFirstPacket { exclude: ep, err_detail: detail }
+                }
+                return .Done { res: DeepProbeResult { ok: false, bytes_sent: sent, detail } }
+            }
+            .Message { len } => {
+                tg_dec.apply_bytes_in_place(mut rx_msg, 0, len)
+                let plain = rx_msg.view_range(0, len)
+                let pos = std.bytes.find(plain, 0, plain.len(), DEEP_PROBE_RES_PQ_BYTES)
+                if pos == plain.len() {
+                    return .Done {
+                        res: DeepProbeResult {
+                            ok: false,
+                            bytes_sent: sent,
+                            detail: "unexpected reply at step $seq",
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    .Done { res: DeepProbeResult { ok: true, bytes_sent: sent, detail: "" } }
+}
+
+/// Verifies that a single WebSocket tunnel transfers `>= target_bytes` (default 22 KB) of
+/// MTProto `req_pq_multi` / `resPQ` traffic without hitting a TSPU 16-19 KB mid-stream freeze.
+pub fn DcCarouselPool.probe_deep_stream(
+    pool: DcCarouselPool,
+    dc: u16,
+    target_bytes: u64,
+) -> DeepProbeResult needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls, StreamDialer } {
+    let target = if target_bytes > 0 { target_bytes } else { DEEP_PROBE_DEFAULT_TARGET_BYTES }
+    let excluded: Set<Endpoint> = Set.new()
+    let last_err = "no response from DC"
+
+    for attempt in 0u64..2u64 {
+        let sock_res = try pool.connect_stream_socket_excluding(DcTarget { dc }, excluded)
+        match move sock_res {
+            .Err(err) => {
+                last_err = "$err"
+                if attempt == 1 {
+                    return DeepProbeResult { ok: false, bytes_sent: 0, detail: last_err }
+                }
+            }
+            .Ok(sock) => {
+                match run_deep_probe_attempt(pool, dc, target, attempt, move sock) {
+                    .Done { res } => return res,
+                    .RetryFirstPacket { exclude, err_detail } => {
+                        let _ = excluded.insert(exclude)
+                        last_err = err_detail
+                    }
+                }
+            }
+        }
+    }
+
+    DeepProbeResult { ok: false, bytes_sent: 0, detail: last_err }
 }

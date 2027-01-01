@@ -20,9 +20,19 @@ pub const HAPPY_EYEBALLS_STAGGER_MS: i64 = 350
 pub const DIRECT_WS_COOLDOWN_NS: u64 = 600_000_000_000
 pub const ENDPOINT_COOLDOWN_NS: u64 = 30_000_000_000
 pub const CF_DOMAIN_COOLDOWN_NS: u64 = 180_000_000_000
+pub const CF_TSPU_FREEZE_COOLDOWN_NS: u64 = 300_000_000_000
 
 /// Mid-stream byte threshold below which a Direct TG WS drop triggers 10-minute cooldown (24 KiB).
 pub const DIRECT_WS_FREEZE_THRESHOLD: u64 = 24_576
+
+/// Universal Cloudflare Pool TSPU freeze detection window (4 KiB..=32 KiB) and auto-adaptation threshold.
+pub const CF_FREEZE_MIN_BYTES: u64 = 4_096
+pub const CF_FREEZE_MAX_BYTES: u64 = 32_768
+pub const CF_FREEZE_ADAPT_THRESHOLD: u64 = 3
+
+/// Upstream host and path for Flowseal's public Cloudflare proxy domain list.
+pub const CF_PUBLIC_DOMAINS_HOST: str = "raw.githubusercontent.com"
+pub const CF_PUBLIC_DOMAINS_PATH: str = "/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt"
 
 /// Built-in pool of 15 Cloudflare Anycast IPs (exact parity with `freetg/carousel.py`).
 pub const CF_ANYCAST_IPS: [str; 15] = [
@@ -342,6 +352,14 @@ pub struct Endpoint {
     pub port: u16
 }
 
+/// Serializable fast-node RTT cache entry for cold-start carousel hydration and export.
+@derive(Eq, Show, std.Json)
+pub struct EndpointRttEntry {
+    pub ip: str
+    pub port: u16
+    pub rtt_ms: u64
+}
+
 /// Cumulative runtime counters for the carousel pool.
 @derive(Copy, Eq, Show)
 pub struct CarouselStats {
@@ -412,6 +430,8 @@ pub struct CarouselState {
     pub direct_ws_cooldown: Map<u16, u64>
     pub worker_cooldown: Map<str, u64>
     pub worker_no_port80: Set<str>
+    pub cf_tspu_frozen_ips: Set<str>
+    pub auto_frag_promoted: bool
     pub tls_timeout_streak: u64
     pub rr_cursor: u64
     pub cf_domain_cursor: u64
@@ -447,6 +467,8 @@ pub fn CarouselState.new(move cfg: CarouselConfig) -> CarouselState {
         direct_ws_cooldown: Map.new(),
         worker_cooldown: Map.new(),
         worker_no_port80: Set.new(),
+        cf_tspu_frozen_ips: Set.new(),
+        auto_frag_promoted: false,
         tls_timeout_streak: 0,
         rr_cursor: 0,
         cf_domain_cursor: 0,
@@ -542,6 +564,149 @@ pub fn CarouselState.mark_endpoint_failed(
     let _ = st.endpoint_rtt_ns.remove(ep)
 }
 
+/// Records a mid-stream Cloudflare TSPU freeze on `ep`, puts `ep` on 5-minute cooldown,
+/// removes its RTT sample, and auto-promotes `config.frag_tls = true` once
+/// `CF_FREEZE_ADAPT_THRESHOLD` distinct IPs have frozen.
+/// Returns `true` iff this call promoted `frag_tls`.
+pub fn CarouselState.record_cf_tspu_freeze(
+    mut st: CarouselState,
+    ep: Endpoint,
+    now_ns: u64,
+) -> bool {
+    st.endpoint_cooldown.insert(ep.clone(), now_ns + CF_TSPU_FREEZE_COOLDOWN_NS)
+    let _ = st.endpoint_rtt_ns.remove(ep)
+    let _ = st.cf_tspu_frozen_ips.insert(ep.ip.clone())
+    if !st.config.frag_tls
+        && !st.config.prefer_port80_cf
+        && st.cf_tspu_frozen_ips.len() >= CF_FREEZE_ADAPT_THRESHOLD
+    {
+        st.config.frag_tls = true
+        st.auto_frag_promoted = true
+        return true
+    }
+    false
+}
+
+/// Merges cached public CF domains ahead of existing and built-in fallback domains,
+/// skipping blocklisted and duplicate entries.
+pub fn CarouselState.seed_public_domains(mut st: CarouselState, domains: Vec<str>) {
+    let merged: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for raw in domains {
+        let dom = std.text.ascii_lower_str(raw.trim())
+        if dom.is_empty() || dom.starts_with("#") || !dom.contains(".") || is_blocked_public_domain(dom) {
+            continue
+        }
+        if !seen.contains(dom) {
+            seen.insert(dom.clone())
+            merged.push(dom)
+        }
+    }
+    for existing in st.public_domains {
+        let dom = std.text.ascii_lower_str(existing.trim())
+        if !dom.is_empty() && !is_blocked_public_domain(dom) && !seen.contains(dom) {
+            seen.insert(dom.clone())
+            merged.push(dom)
+        }
+    }
+    for fb in CF_FALLBACK_DOMAINS {
+        if !is_blocked_public_domain(fb) && !seen.contains(fb) {
+            seen.insert(fb.clone())
+            merged.push(fb.clone())
+        }
+    }
+    if !merged.is_empty() {
+        st.public_domains = merged
+    }
+}
+
+/// Seeds cached fast-node RTTs (`rtt_ms * 1_000_000`) without overwriting live measurements,
+/// and ensures custom Worker `(ip, 443)` entries are present in `st.endpoints`.
+pub fn CarouselState.seed_fast_endpoints(mut st: CarouselState, entries: Vec<EndpointRttEntry>) {
+    for entry in entries {
+        let ip = entry.ip.trim().clone()
+        if ip.is_empty() || entry.port == 0 {
+            continue
+        }
+        let ep = Endpoint { ip, port: entry.port }
+        let ms = if entry.rtt_ms == 0 {
+            1
+        } else if entry.rtt_ms > 3_600_000 {
+            3_600_000
+        } else {
+            entry.rtt_ms
+        }
+        if !st.endpoint_rtt_ns.contains(ep) {
+            st.endpoint_rtt_ns.insert(ep.clone(), ms * 1_000_000)
+        }
+        if ep.port == 443 && !st.endpoints.contains(ep) {
+            st.endpoints.push(ep)
+        }
+    }
+}
+
+/// Exports healthy endpoints with recorded RTTs sorted ascending by RTT (in ms, min 1 ms),
+/// capped at `limit`.
+pub fn CarouselState.export_fast_endpoints(
+    st: CarouselState,
+    limit: u64,
+    now_ns: u64,
+) -> Vec<EndpointRttEntry> {
+    if limit == 0 {
+        return []
+    }
+    let ranked: Vec<(u64, Endpoint)> = []
+    for ep in st.endpoint_rtt_ns.keys_view() {
+        let healthy = match st.endpoint_cooldown.get_view(ep) {
+            .Some(until_ns) => now_ns >= until_ns,
+            .None => true,
+        }
+        if !healthy {
+            continue
+        }
+        if st.endpoint_rtt_ns.get_view(ep) is .Some(rtt_ns) {
+            ranked.push((rtt_ns, ep.clone()))
+        }
+    }
+    ranked.sort_by { a, b =>
+        if a.0 < b.0 {
+            Ordering.Less
+        } else if a.0 > b.0 {
+            Ordering.Greater
+        } else if a.1.ip < b.1.ip {
+            Ordering.Less
+        } else if a.1.ip > b.1.ip {
+            Ordering.Greater
+        } else if a.1.port < b.1.port {
+            Ordering.Less
+        } else if a.1.port > b.1.port {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let count = if ranked.len() < limit { ranked.len() } else { limit }
+    let out: Vec<EndpointRttEntry> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let (rtt_ns, ep) = ranked[i].clone()
+        let ms = (rtt_ns + 500_000) / 1_000_000
+        let rtt_ms = if ms > 0 { ms } else { 1 }
+        out.push(EndpointRttEntry { ip: ep.ip, port: ep.port, rtt_ms })
+    }
+    out
+}
+
+/// Exports the current list of non-blocklisted public CF domains.
+pub fn CarouselState.export_public_domains(st: CarouselState) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in st.public_domains {
+        if !is_blocked_public_domain(d) {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
 /// Puts a public CF domain (stripping `kws<dc>` subdomain) on 180s cooldown.
 pub fn CarouselState.mark_domain_failed(mut st: CarouselState, host: str, now_ns: u64) {
     let base = strip_kws_subdomain(host)
@@ -615,11 +780,12 @@ pub fn CarouselState.available_worker_domains(st: CarouselState, now_ns: u64) ->
     out
 }
 
-/// Resets transient endpoint, public-domain, and Direct WS cooldowns (e.g. after OS wake-up).
+/// Resets transient endpoint, public-domain, Direct WS, and CF TSPU freeze state (e.g. after OS wake-up).
 pub fn CarouselState.clear_all_cooldowns(mut st: CarouselState) {
     st.endpoint_cooldown = Map.new()
     st.cf_domain_cooldown = Map.new()
     st.direct_ws_cooldown = Map.new()
+    st.cf_tspu_frozen_ips = Set.new()
     st.network_state = .Ok
 }
 
