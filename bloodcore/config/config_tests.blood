@@ -96,7 +96,8 @@ test "config_bypass_mode_mapping_and_proxy_url" {
     let p80 = to_proxy_config(base, 15)?
     assert p80.host == "0.0.0.0"
     assert p80.ports.len() == 1 && p80.ports[0] == 1088
-    assert p80.secret_hex == freetg.crypto.DEFAULT_SECRET
+    assert p80.secret.eq_str(freetg.crypto.DEFAULT_SECRET)
+    assert p80.secret_hex() == freetg.crypto.DEFAULT_SECRET
     assert p80.worker_domain == "one.workers.dev, two.workers.dev"
     assert p80.mode == "v2"
     assert p80.pool_size == 10
@@ -117,6 +118,36 @@ test "config_bypass_mode_mapping_and_proxy_url" {
     assert get_link_host("192.168.1.5") == "192.168.1.5"
     assert tg_proxy_url("0.0.0.0", 1088, freetg.crypto.DEFAULT_SECRET)
         == "tg://proxy?server=127.0.0.1&port=1088&secret=dd${freetg.crypto.DEFAULT_SECRET}"
+}
+
+test "config_proxy_config_show_redacts_secret" {
+    let raw_secret = "deadbeef0123456789abcdef01234567"
+    let cfg = AppConfig {
+        host: "127.0.0.1",
+        port: 1088,
+        secret: raw_secret.clone(),
+        worker_domain: "my.workers.dev",
+    }
+    let proxy_cfg = to_proxy_config(cfg, 30)?
+
+    let shown = std.text.show(proxy_cfg)
+    let interp = "$proxy_cfg"
+    assert !shown.contains(raw_secret)
+    assert !interp.contains(raw_secret)
+    assert shown.contains("<REDACTED>")
+    assert interp.contains("<REDACTED>")
+
+    // Explicit secret access and tg://proxy URL generation still work identically.
+    assert proxy_cfg.secret.eq_str(raw_secret)
+    assert proxy_cfg.secret_hex() == raw_secret
+    assert tg_proxy_url(proxy_cfg.host, proxy_cfg.ports[0], proxy_cfg.secret_hex())
+        == "tg://proxy?server=127.0.0.1&port=1088&secret=dd$raw_secret"
+
+    // AppConfig JSON remains 100% compatible with Python config.json.
+    let json = format_app_config_json(cfg)
+    assert json.contains(raw_secret)
+    let reparsed = parse_app_config_json(json)?
+    assert reparsed == cfg
 }
 
 test "config_port_probing_in_simnet" {

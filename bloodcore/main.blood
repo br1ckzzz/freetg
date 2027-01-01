@@ -614,11 +614,45 @@ priv fn probe_carousel_dc(
     summary
 }
 
+priv fn run_signal_watcher(
+    stop_flag: Shared<std.sync.Atomic<bool>>,
+    done: std.sync.Atomic<bool>,
+) needs { std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    let watcher_res = try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])
+    let .Ok(watcher) = watcher_res else {
+        return
+    }
+    defer {
+        let _ = (try std.sys.Signals.close(move watcher)).is_ok()
+    }
+
+    while !done.load(.Acquire) && !(stop_flag.with { f => f.load(.Acquire) }) {
+        match (try std.sys.Signals.try_recv(watcher)) {
+            .Ok(.Some(sig)) => {
+                std.sys.Stdio.eprintln("[server] received signal $sig, shutting down cleanly...")
+                stop_flag.with { f => f.store(true, .Release) }
+                return
+            }
+            .Ok(.None) => {}
+            .Err(_) => return,
+        }
+        let slept = try {
+            std.tasks.sleep(std.time.millis(50))?
+            true
+        } catch {
+            std.tasks.Cancelled {} => false
+        }
+        if !slept {
+            return
+        }
+    }
+}
+
 priv fn run_proxy_server(
     cfg: freetg.config.ProxyConfig,
     workers: u64,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
-    let secret = try { freetg.crypto.normalize_secret(cfg.secret_hex)? } catch {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
+    let secret = try { freetg.crypto.normalize_secret(cfg.secret_hex())? } catch {
         e => fail .Tls { detail: "invalid secret: $e" }
     }
     let store = try { tls.TrustStore.system()? } catch {
@@ -644,19 +678,37 @@ priv fn run_proxy_server(
     defer Shared.release_mutex(move stats)
     let stop_flag = Shared.new_atomic(false)
     defer Shared.release_atomic(move stop_flag)
+    let sig_stop_flag = Shared.share(stop_flag)
+    defer Shared.release_atomic(move sig_stop_flag)
+    let sig_done = std.sync.Atomic.new(false)
+    let prewarm_mode = if cfg.pool_size > 0 {
+        freetg.proxy.PrewarmMode.Enabled
+    } else {
+        freetg.proxy.PrewarmMode.Disabled
+    }
 
     provide { freetg.carousel.StreamDialer.Live } {
-        freetg.proxy.serve_listeners(
-            move listeners,
-            secret,
-            pool,
-            stats,
-            stop_flag,
-            workers,
-            0,
-            cfg.stats_interval_secs,
-        )
+        scope {
+            let sig_task = fork { run_signal_watcher(sig_stop_flag, sig_done) }
+            freetg.proxy.serve_listeners(
+                move listeners,
+                secret,
+                pool,
+                stats,
+                stop_flag,
+                workers,
+                0,
+                cfg.stats_interval_secs,
+                prewarm_mode,
+            )
+            sig_done.store(true, .Release)
+            std.tasks.Task.cancel(move sig_task)
+        }
     }
+
+    let final_srv = Shared.with_mutex(stats) { mut s => s }
+    let final_line = freetg.proxy.format_stats_line(final_srv, pool.stats(), pool.active_idle_count())
+    std.sys.Stdio.eprintln("[server] shutdown complete | $final_line")
 }
 
 priv fn usage_text() -> str {
@@ -690,7 +742,7 @@ Proxy flags:
 """
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.TlsRoots } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError } {
     let parsed = try { parse_cli_args(std.os.args())? } catch {
         e => {
             std.sys.Stdio.eprintln("CLI_ERROR: $e")
@@ -778,7 +830,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Rand
             }
             if opts.print_link_only {
                 for p in proxy_cfg.ports {
-                    let link = freetg.config.tg_proxy_url(proxy_cfg.host, p, proxy_cfg.secret_hex)
+                    let link = freetg.config.tg_proxy_url(proxy_cfg.host, p, proxy_cfg.secret_hex())
                     std.sys.Stdio.write_out("$link\n")?
                 }
                 return 0
@@ -881,7 +933,7 @@ test "main_cli_parse_and_resolve_config_parity" {
                             if res is .Ok((proxy_cfg, _, path)) {
                                 assert path == "/cfg/test/config.json"
                                 assert proxy_cfg.ports.len() == 2 && proxy_cfg.ports[0] == 1088 && proxy_cfg.ports[1] == 8443
-                                assert proxy_cfg.secret_hex == "11223344556677889900aabbccddeeff"
+                                assert proxy_cfg.secret.eq_str("11223344556677889900aabbccddeeff")
                                 assert proxy_cfg.prefer_port80_cf
                             }
                         } else {
@@ -897,4 +949,38 @@ test "main_cli_parse_and_resolve_config_parity" {
             std.tasks.Task.join_ok(move t)
         }
     }
+}
+
+test "main_signal_watcher_sets_stop_flag_and_closes_watcher" {
+    provide {
+        std.sim.SimClockStore(),
+        std.tasks.Tasks.Deterministic,
+        std.sys.Stdio.Null,
+        std.sys.Signals.Test,
+    } { provide { std.tasks.SimClock } {
+        let stop_flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop_flag)
+        let watcher_stop = Shared.share(stop_flag)
+        defer Shared.release_atomic(move watcher_stop)
+        let done = std.sync.Atomic.new(false)
+
+        scope {
+            let t = fork { run_signal_watcher(watcher_stop, done) }
+            for _ in 0u64..40u64 {
+                if std.sys.Signals.Test.is_watching(.Int) && std.sys.Signals.Test.is_watching(.Term) {
+                    break
+                }
+                let _ = try std.tasks.sleep(std.time.millis(5))
+            }
+            assert std.sys.Signals.Test.is_watching(.Int)
+            assert std.sys.Signals.Test.is_watching(.Term)
+            assert !(stop_flag.with { f => f.load(.Acquire) })
+
+            std.sys.Signals.Test.inject(.Int)
+            std.tasks.Task.join_ok(move t)
+        }
+
+        assert stop_flag.with { f => f.load(.Acquire) }
+        assert std.sys.Signals.Test.open_count() == 0
+    } }
 }

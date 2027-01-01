@@ -388,6 +388,9 @@ pub fn run_streaming_with_socket(
     move initial_ws: freetg.carousel.StreamingSocket,
     prefetched: Shared<Mutex<Vec<u8>>>,
 ) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+    defer hs.decryptor.wipe()
+    defer hs.encryptor.wipe()
+
     let verbose = pool.config().verbose
     let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).is_ok()
     let first_opt = wait_first_client_chunk(client_fd, prefetched)
@@ -429,7 +432,14 @@ pub fn run_streaming_with_socket(
                         cur_fd = next_fd
                         sock
                     }
-                    .ClientGone { client_fd: next_opt } | .Failed { client_fd: next_opt } => {
+                    .ClientGone { client_fd: next_opt } => {
+                        if move next_opt is .Some(f) {
+                            std.sys.Net.close_quiet(move f)
+                        }
+                        return
+                    }
+                    .Failed { client_fd: next_opt } => {
+                        pool.record_traffic(false, 0, 0, 0)
                         if move next_opt is .Some(f) {
                             std.sys.Net.close_quiet(move f)
                         }
@@ -442,24 +452,30 @@ pub fn run_streaming_with_socket(
         let _ = (try ws.set_nonblocking(true)).is_ok()
         let relay_res = try freetg.crypto.generate_relay_init(hs.proto_tag, hs.dc_idx)
         let .Ok(relay) = relay_res else {
+            pool.record_traffic(false, 0, 0, 0)
             freetg.carousel.StreamingSocket.close(move ws)
             std.sys.Net.close_quiet(move cur_fd)
             return
         }
-        let tg_enc = relay.encryptor
-        let tg_dec = relay.decryptor
+        let freetg.crypto.RelayInit {
+            init_bytes: relay_init_bytes,
+            encryptor: tg_enc,
+            decryptor: tg_dec,
+        } = relay
+        defer tg_enc.wipe()
+        defer tg_dec.wipe()
 
         let splitter = freetg.crypto.MsgSplitter.new(hs.proto_tag)
         let boot_tg = tg_enc.apply_vec(pending_plain.view_of())
         let init_ok = if ws.is_cf_direct {
-            if (try ws.send_ws(relay.init_bytes)).is_ok() {
+            if (try ws.send_ws(relay_init_bytes)).is_ok() {
                 send_split_ws(mut ws, mut splitter, boot_tg.view_of(), pending_plain.view_of())
             } else {
                 false
             }
         } else {
             let combined = std.bytes.Bytes.with_capacity(64 + boot_tg.len())
-            combined.push_bytes(relay.init_bytes)
+            combined.push_bytes(relay_init_bytes)
             combined.push_bytes(boot_tg.view_of())
             (try ws.send_ws(combined.view_of())).is_ok()
         }
@@ -482,6 +498,7 @@ pub fn run_streaming_with_socket(
                 Vec.push_linear(mut fd_slot, move cur_fd)
                 continue
             }
+            pool.record_traffic(false, 0, 0, 0)
             std.sys.Net.close_quiet(move cur_fd)
             return
         }
@@ -715,6 +732,9 @@ pub fn run_streaming_with_socket(
 
         freetg.carousel.StreamingSocket.close(move ws)
         if !should_retry {
+            if !received_downstream && !client_eof && (ws_closed || ws_write_error) {
+                pool.record_traffic(false, 0, 0, 0)
+            }
             std.sys.Net.close_quiet(move cur_fd)
             break
         }
@@ -729,6 +749,9 @@ pub fn run_client_session(
     mut hs: freetg.crypto.ClientHandshake,
     pool: freetg.carousel.DcCarouselPool,
 ) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+    defer hs.decryptor.wipe()
+    defer hs.encryptor.wipe()
+
     let verbose = pool.config().verbose
     let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).is_ok()
     let target = freetg.carousel.DcTarget {
@@ -754,6 +777,7 @@ pub fn run_client_session(
             }
         }
         .Failed { client_fd: fail_opt } => {
+            pool.record_traffic(false, 0, 0, 0)
             if verbose { std.sys.Stdio.eprintln("[session] DC${hs.dc_id} dial failed") }
             if move fail_opt is .Some(f) {
                 std.sys.Net.close_quiet(move f)

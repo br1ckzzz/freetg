@@ -3,6 +3,6 @@ Package {
     version: "0.1.0"
     entry: "freetg.main"
     toolchain: "0.0.30"
-    caps: [.Stdio, .Env, .Random, .Clock, .Fs, .Net, .Scheduler]
+    caps: [.Stdio, .Env, .Random, .Clock, .Fs, .Net, .Scheduler, .Process]
     deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
 }

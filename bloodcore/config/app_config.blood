@@ -44,11 +44,12 @@ pub struct AppConfig {
 }
 
 /// Runtime proxy server configuration (equivalent of Python `FreeTGConfig`).
-@derive(Eq, Show)
+/// Stores the MTProto secret inside `std.Redacted<str>` so `Show`/`dbg` never leak it.
+@derive(Show)
 pub struct ProxyConfig {
     pub host: str = "127.0.0.1"
     pub ports: Vec<u16>
-    pub secret_hex: str = freetg.crypto.DEFAULT_SECRET
+    pub secret: std.Redacted<str>
     pub worker_domain: str = ""
     pub mode: str = "auto"
     pub pool_size: u64 = freetg.carousel.DEFAULT_POOL_SIZE_PER_DC
@@ -58,6 +59,28 @@ pub struct ProxyConfig {
     pub auto_tls_frag: bool = false
     pub stats_interval_secs: u64 = 30
     pub verbose: bool = false
+}
+
+impl Eq for ProxyConfig {
+    fn eq(a: ProxyConfig, b: ProxyConfig) -> bool {
+        a.host == b.host
+            && a.ports == b.ports
+            && a.secret.eq_str(b.secret.expose().to_owned())
+            && a.worker_domain == b.worker_domain
+            && a.mode == b.mode
+            && a.pool_size == b.pool_size
+            && a.frag_tls == b.frag_tls
+            && a.prefer_port80_cf == b.prefer_port80_cf
+            && a.allow_port80_fallback == b.allow_port80_fallback
+            && a.auto_tls_frag == b.auto_tls_frag
+            && a.stats_interval_secs == b.stats_interval_secs
+            && a.verbose == b.verbose
+    }
+}
+
+/// Explicitly exposes the normalized 32-char hex MTProto secret for crypto / `tg://proxy` links.
+pub fn ProxyConfig.secret_hex(cfg: ProxyConfig) -> str {
+    cfg.secret.expose().to_owned()
 }
 
 /// Returns a default `AppConfig` matching `freetg/app_config.py:DEFAULT_CONFIG`.
@@ -277,7 +300,7 @@ pub fn to_proxy_config(
     ProxyConfig {
         host,
         ports: [port],
-        secret_hex,
+        secret: std.Redacted.new(move secret_hex),
         worker_domain: domain,
         mode,
         pool_size: clamped_pool,
