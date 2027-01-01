@@ -1,7 +1,14 @@
 /// Experimental FreeTG BloodCore CLI entry point (parity with `run_freetg.py`).
 namespace freetg
 
-pub const VERSION: str = "0.5.0"
+pub const VERSION: str = "0.6.0"
+
+/// Hardware-accelerated AES-256-CTR backend backed by AWS-LC `EVP_aes_256_ctr()` (AES-NI / ARMv8 CE).
+priv layer AwsLcAesAccel: freetg.crypto.Aes256CtrAccel needs { freetg_awslc.Sys } {
+    fn xor_blocks(key: [u8; 32], mut counter: [u8; 16], mut data: [u8]) -> bool {
+        freetg_awslc.aes256_ctr_xor_blocks(key, mut counter, mut data)
+    }
+}
 
 @derive(Eq, Show)
 priv enum SelftestError {
@@ -670,6 +677,46 @@ priv fn run_selftest() needs { std.sys.Random, freetg.crypto.Aes256CtrAccel } fa
     run_config_and_proxy_selftest()?
 }
 
+priv fn run_awslc_aes_parity_selftest() needs { freetg_awslc.Sys, freetg.crypto.Aes256CtrAccel } fails { SelftestError } {
+    let key: [u8; 32] = [0; 32]
+    for i in 0u64..32u64 {
+        key[i] = ((i * 19 + 7) & 0xff).to_u8()
+    }
+    let iv: [u8; 16] = [0; 16]
+    for i in 0u64..16u64 {
+        iv[i] = ((i * 23 + 0xf0) & 0xff).to_u8()
+    }
+
+    // Verify direct AWS-LC block acceleration succeeds on 64-byte aligned input.
+    let direct_ctr = iv
+    let direct_buf: [u8; 64] = [0x5a; 64]
+    if !freetg_awslc.aes256_ctr_xor_blocks(key, mut direct_ctr, mut direct_buf) {
+        fail .CheckFailed { detail: "awslc_aes_xor_blocks" }
+    }
+
+    // Verify streaming parity between pure-Blood software AES-256-CTR and AwsLcAesAccel
+    // across an unaligned head (5 bytes) + >=64-byte aligned middle + unaligned tail.
+    let sample: [u8; 128] = [0; 128]
+    for i in 0u64..128u64 {
+        sample[i] = ((i * 41 + 13) & 0xff).to_u8()
+    }
+    let hw = freetg.crypto.Aes256Ctr.new(key, iv)
+    hw.advance(5)
+    let hw_out = hw.apply_vec(sample)
+    hw.wipe()
+
+    let sw_out = provide { freetg.crypto.Aes256CtrAccel.Software } {
+        let sw = freetg.crypto.Aes256Ctr.new(key, iv)
+        sw.advance(5)
+        let out = sw.apply_vec(sample)
+        sw.wipe()
+        out
+    }
+    if !sw_out.view_of().eq(hw_out.view_of()) {
+        fail .CheckFailed { detail: "awslc_aes_parity" }
+    }
+}
+
 priv fn probe_ws_endpoint(
     ip: str,
     port: u16,
@@ -1018,7 +1065,7 @@ Proxy flags:
 """
 }
 
-pub fn main() -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, std.sys.Signals, freetg.crypto.Aes256CtrAccel } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError } {
     let parsed = try { parse_cli_args(std.os.args())? } catch {
         e => {
             std.sys.Stdio.eprintln("CLI_ERROR: $e")
@@ -1037,13 +1084,16 @@ pub fn main() -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio,
             0
         }
         .Selftest => {
-            let ok = try {
-                run_selftest()?
-                true
-            } catch {
-                e => {
-                    std.sys.Stdio.eprintln("FREETG_BLOODCORE_SELFTEST_FAILED: $e")
-                    false
+            let ok = provide { freetg_awslc.Sys, AwsLcAesAccel } {
+                try {
+                    run_selftest()?
+                    run_awslc_aes_parity_selftest()?
+                    true
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("FREETG_BLOODCORE_SELFTEST_FAILED: $e")
+                        false
+                    }
                 }
             }
             if ok {
@@ -1055,7 +1105,7 @@ pub fn main() -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         }
         .ProbeWs { ip, port, host, frag_tls, frag_strategy } => {
             let use_tls = port != 80
-            let ok = provide { std.tasks.PoolTasks, tls.Unaudited } {
+            let ok = provide { std.tasks.PoolTasks, freetg_awslc.Sys, freetg_awslc.TlsLive, AwsLcAesAccel } {
                 try {
                     probe_ws_endpoint(ip, port, host, use_tls, frag_tls, frag_strategy)?
                     true
@@ -1074,7 +1124,7 @@ pub fn main() -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio,
             }
         }
         .ProbeDc { dc, is_media, worker_domain, prefer_port80_cf, frag_tls, frag_strategy } => {
-            let out: Option<str> = provide { std.tasks.PoolTasks, tls.Unaudited } {
+            let out: Option<str> = provide { std.tasks.PoolTasks, freetg_awslc.Sys, freetg_awslc.TlsLive, AwsLcAesAccel } {
                 try {
                     .Some(probe_carousel_dc(dc, is_media, worker_domain, prefer_port80_cf, frag_tls, frag_strategy)?)
                 } catch {
@@ -1092,7 +1142,7 @@ pub fn main() -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio,
             }
         }
         .ProbeDeep { dc, target_bytes, worker_domain, prefer_port80_cf, frag_tls, frag_strategy } => {
-            let res: freetg.carousel.DeepProbeResult = provide { std.tasks.PoolTasks, tls.Unaudited } {
+            let res: freetg.carousel.DeepProbeResult = provide { std.tasks.PoolTasks, freetg_awslc.Sys, freetg_awslc.TlsLive, AwsLcAesAccel } {
                 try {
                     probe_carousel_deep(dc, target_bytes, worker_domain, prefer_port80_cf, frag_tls, frag_strategy)?
                 } catch {
@@ -1138,7 +1188,7 @@ pub fn main() -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio,
             }
             let cache_path = freetg.config.carousel_cache_path(cfg_dir)
 
-            let ok = provide { std.tasks.PoolTasks, tls.Unaudited } {
+            let ok = provide { std.tasks.PoolTasks, freetg_awslc.Sys, freetg_awslc.TlsLive, AwsLcAesAccel } {
                 try {
                     run_proxy_server(
                         proxy_cfg,
@@ -1168,7 +1218,7 @@ test "main_selftest_passes_under_fixed_random" {
 }
 
 test "main_cli_parse_and_resolve_config_parity" {
-    assert VERSION == "0.5.0"
+    assert VERSION == "0.6.0"
     assert parse_cli_args(["--help"])? == .Help
     assert parse_cli_args(["--version"])? == .Version
     assert parse_cli_args(["--selftest"])? == .Selftest

@@ -1,0 +1,4 @@
+Workspace {
+    members: [".", "awslc"]
+    toolchain: "0.0.30"
+}

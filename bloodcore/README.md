@@ -1,4 +1,4 @@
-# FreeTG BloodCore (`v0.5.0`)
+# FreeTG BloodCore (`v0.6.0`)
 
 Нативное ядро FreeTG на языке [Blood](https://github.com/anomalyco/blood) (`v0.0.30`), развиваемое параллельно с Python-реализацией в ветке `exp/bloodcore`.
 
@@ -14,14 +14,15 @@
 
 | Модуль | Назначение |
 |---|---|
-| `crypto/` (`freetg.crypto`) | Чистый Blood `AES-256-CTR` (FIPS 197, zero-alloc, `wipe()` через `volatile_zero`), `obfuscated2` (`try_handshake`, `generate_relay_init`), `MsgSplitter`, фрейминг Abridged / Intermediate / Secure Padded. |
+| `awslc/` (`freetg_awslc`) | Автономный C11 FFI-пакет поверх статически линкуемого AWS-LC (`v5.19.0-1`, SHA-256 verified): аудируемый TLS 1.2 + TLS 1.3 клиент (`TlsLive: tls.Tls`) через memory BIO со строгой проверкой X.509/SAN и аппаратный `AES-256-CTR` (`EVP_aes_256_ctr`, AES-NI / ARMv8 CE). |
+| `crypto/` (`freetg.crypto`) | `AES-256-CTR` (FIPS 197, zero-alloc, `wipe()` через `volatile_zero`, с подключаемым сервисом `Aes256CtrAccel`: чистый Blood в VM-тестах и AWS-LC AES-NI в нативной сборке), `obfuscated2` (`try_handshake`, `generate_relay_init`), `MsgSplitter`, фрейминг Abridged / Intermediate / Secure Padded. |
 | `transport/` (`freetg.transport`) | Линейный `TransportStream` (`Plain` Port 80 `ws://` / `Tls` Port 443 `wss://` поверх `tls.Tls`), Anti-DPI v2 стратегии фрагментации `ClientHello`, zero-alloc RFC 6455 `WsStream` с `Poll` FD, `http_get.blood` для HTTPS-обновления доменов. |
 | `carousel/` (`freetg.carousel`) | `DcCarouselPool` (15 Cloudflare Anycast IP + 19 встроенных доменов + декодер Flowseal Caesar), 3-раундовый 2-Arm Staggered Happy Eyeballs (`350 ms`), hot-DC пре-прогрев (`5 min` окно), TSPU auto-adaptation, изоляция Direct TG WS (включая постоянный skip при TLS Alert 70), `probe_deep_stream`, live-хуки `set_live_bypass` и `handle_system_resume`. |
 | `config/` (`freetg.config`) | Общий `config.json` с атомарным `.bak`-восстановлением, персистентный `carousel_cache.json`, ротируемый лог `proxy.log` с редакцией секретов (`rotating_log.blood`), JSONL IPC-протокол `--control-stdio` (`ipc_protocol.blood`). |
 | `proxy/` (`freetg.proxy`) | Многопортовый `std.sys.Poll`-сервер (`TcpProxyServer`), полнодуплексная `ClientSession` с dual-FD `Poll`-помпой, 64 KiB retry-буфером, WS `PING` keepalive (`35s`), пре-вормером и фоновым обновлением доменов/кеша. |
 | `main.blood` (`freetg`) | CLI, `--selftest`, `--probe-ws`, `--probe-dc`, `--probe-deep`, `--control-stdio`, `--log-dir`, обработка `SIGINT`/`SIGTERM`. |
 
-> **Примечание по TLS-бэкенду:** весь `transport/` завязан на абстрактный сервис `tls.Tls`. По умолчанию используется чистый Blood `tls.Unaudited` (TLS 1.3). Для production-сборки с аудируемым AWS-LC достаточно добавить `blood pkg add tls.awslc --caps Fs,Random --allow-ffi` и переключить `provide` в `main.blood` на `tls.awslc.Sys, tls.awslc.Live`.
+> **TLS и крипто-бэкенд (`v0.6.0`):** продакшен-бинарник (`freetg.main`) использует аудируемый AWS-LC (`freetg_awslc.TlsLive` — TLS 1.2 + TLS 1.3, разблокирующий прямой маршрут `Direct TG WS` без `TLS Alert 70`) и аппаратное ускорение `AES-256-CTR` (AES-NI / ARMv8 CE через `AwsLcAesAccel`). Все 106+ детерминированных VM-тестов (`blood test freetg --engine vm`) продолжают работать полностью в чистом Blood (`tls.Disabled` / `Aes256CtrAccel.Software`), а FFI-шим проверяется нативным набором `blood test freetg_awslc --engine native`.
 
 ## Этапы (Stages 1–8)
 
@@ -38,6 +39,10 @@
   - JSONL-протокол `--control-stdio` (`ready`, `stats`, `probe_result`, `ack` ← `shutdown`, `resume`, `stats`, `set_bypass`, `probe_deep`);
   - гибридная интеграция в Windows GUI (`freetg/bloodcore_bridge.py`, ключ `engine` в `config.json`);
   - GitHub Actions CI (`.github/workflows/bloodcore.yml`).
+- [x] **Этап 5.5 (`v0.6.0`) — Аудируемый AWS-LC TLS 1.2/1.3 и аппаратный AES-NI:**
+  - автономный C11 FFI-пакет `bloodcore/awslc/` (`freetg_awslc`: `TlsLive` поверх memory BIO с поддержкой TLS 1.2 и TLS 1.3 + `aes256_ctr_xor_blocks` на `EVP_aes_256_ctr`);
+  - подключаемый сервис `freetg.crypto.Aes256CtrAccel` (`Software` в VM-тестах, `AwsLcAesAccel` в нативном `freetg.main`);
+  - Windows PE `VERSIONINFO` метаданные (`FreeTG BloodCore 0.6.0`), прямые `Direct TG WS` соединения по TLS 1.2 без `Alert 70`, CI-проверка `freetg_awslc` + `freetg`.
 
 ## CLI-флаги
 
@@ -88,7 +93,10 @@ blood check
 blood lint
 
 # Детерминированные тесты в VM (не требуют компиляции LLVM)
-blood test --engine vm
+blood test freetg --engine vm
+
+# Нативные FFI-тесты AWS-LC (TLS 1.2/1.3 + AES-NI)
+blood test freetg_awslc --engine native
 
 # Релизная нативная сборка .exe (требует LLVM/Clang 16+)
 blood build freetg.main -o freetg-bloodcore.exe --release
@@ -102,7 +110,8 @@ blood build freetg.main -o freetg-bloodcore.exe --release
 cd bloodcore
 blood check
 blood lint
-blood test --engine vm
+blood test freetg --engine vm
+blood test freetg_awslc --engine native
 blood build freetg.main -o freetg-bloodcore --release
 ./freetg-bloodcore --version
 ./freetg-bloodcore --selftest

@@ -78,7 +78,8 @@ pub fn format_startup_banner(
     out.push_str("  FreeTG BloodCore ")
     out.push_str(version)
     out.push_str(" - Native Carousel MTProto Proxy\n")
-    out.push_str("  AES backend   : Blood pure-AES-256-CTR (zero-GC)\n")
+    out.push_str("  AES backend   : AWS-LC AES-NI (hardware, zero-GC)\n")
+    out.push_str("  TLS backend   : AWS-LC TLS 1.2/1.3 (audited)\n")
     let worker_label = if cfg.worker_domain.is_empty() {
         "public CF pool (19+ domains, Direct TG WS)"
     } else {

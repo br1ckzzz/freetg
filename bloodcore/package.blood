@@ -1,8 +1,16 @@
 Package {
     name: "freetg_bloodcore"
-    version: "0.1.0"
+    version: "0.6.0"
     entry: "freetg.main"
-    toolchain: "0.0.30"
     caps: [.Stdio, .Env, .Random, .Clock, .Fs, .Net, .Scheduler, .Process]
-    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+    windows: Windows {
+        product: "FreeTG BloodCore"
+        description: "Native Carousel MTProto Proxy (AWS-LC TLS 1.2/1.3 & AES-NI)"
+        company: "FreeTG"
+    }
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "freetg_awslc", source: .Path { path: "awslc" }, allow_ffi: true, caps: [.Fs, .Random] }
+    ]
+    ffi: Ffi {}
 }

@@ -74,15 +74,22 @@ jobs:
           echo "$dir" >> "$GITHUB_PATH"
           "$dir/blood" --version
 
-      - name: Check and lint BloodCore
+      - name: Check and lint BloodCore workspace
         working-directory: bloodcore
         run: |
           blood check
           blood lint
 
+      - name: Check, lint, and run native AWS-LC FFI test suite
+        working-directory: bloodcore/awslc
+        run: |
+          blood check
+          blood lint
+          blood test freetg_awslc --engine native
+
       - name: Run BloodCore VM test suite
         working-directory: bloodcore
-        run: blood test --engine vm
+        run: blood test freetg --engine vm
 
       - name: Build release binary and run selftest
         working-directory: bloodcore

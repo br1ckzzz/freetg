@@ -13,7 +13,6 @@ Package {
     name: "freetg_awslc"
     version: "0.1.0"
     src: "."
-    toolchain: "0.0.30"
     caps: [.Fs, .Random]
     test_caps: [.Net, .Clock, .Scheduler]
     deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]

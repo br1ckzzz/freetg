@@ -2260,19 +2260,22 @@ test "proxy_retry_excludes_failed_endpoint_via_per_session_excluded_eps" {
 
 test "proxy_startup_banner_shows_active_frag_strategy" {
     let base = freetg.config.to_proxy_config(freetg.config.AppConfig {}, 30)?
-    assert format_startup_banner(base, [1080u16], "0.4.0").contains("Bypass        : direct/auto")
+    let base_banner = format_startup_banner(base, [1080u16], "0.6.0")
+    assert base_banner.contains("AES backend   : AWS-LC AES-NI (hardware, zero-GC)")
+    assert base_banner.contains("TLS backend   : AWS-LC TLS 1.2/1.3 (audited)")
+    assert base_banner.contains("Bypass        : direct/auto")
 
     let p_sni = freetg.config.to_proxy_config(freetg.config.AppConfig { bypass_mode: "tls_frag" }, 30)?
-    assert format_startup_banner(p_sni, [1080u16], "0.4.0").contains("Bypass        : TLS ClientHello Frag")
+    assert format_startup_banner(p_sni, [1080u16], "0.6.0").contains("Bypass        : TLS ClientHello Frag")
 
     let p_rec = freetg.config.to_proxy_config(freetg.config.AppConfig { bypass_mode: "tls_record_split" }, 30)?
-    assert format_startup_banner(p_rec, [1080u16], "0.4.0").contains("Bypass        : TLS Record Split 2")
+    assert format_startup_banner(p_rec, [1080u16], "0.6.0").contains("Bypass        : TLS Record Split 2")
 
     let p_mc = freetg.config.to_proxy_config(freetg.config.AppConfig { bypass_mode: "tls_multi_cut" }, 30)?
-    assert format_startup_banner(p_mc, [1080u16], "0.4.0").contains("Bypass        : TLS Multi-Cut SNI")
+    assert format_startup_banner(p_mc, [1080u16], "0.6.0").contains("Bypass        : TLS Multi-Cut SNI")
 
     let p_80 = freetg.config.to_proxy_config(freetg.config.AppConfig { bypass_mode: "port80" }, 30)?
-    assert format_startup_banner(p_80, [1080u16], "0.4.0").contains("Bypass        : CF Port 80 (ws)")
+    assert format_startup_banner(p_80, [1080u16], "0.6.0").contains("Bypass        : CF Port 80 (ws)")
 }
 
 test "proxy_cf_pool_midstream_freeze_auto_promotes_record_split2" {
