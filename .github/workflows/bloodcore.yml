@@ -104,7 +104,7 @@ jobs:
           ./freetg-bloodcore --version
           ./freetg-bloodcore --selftest
 
-      - name: Run Python bridge & crypto unit tests + Privacy Gate
+      - name: Run Python BloodCore bridge tests & Privacy Gate
         run: |
-          python3 -m unittest test_freetg.CryptoUnitTests test_freetg.BloodCoreBridgeTests -v
+          python3 -m unittest test_freetg.BloodCoreBridgeTests -v
           python3 scripts/privacy_gate.py

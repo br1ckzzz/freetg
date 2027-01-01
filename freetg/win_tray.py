@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import ctypes
-import ctypes.wintypes as wintypes
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
+
+if sys.platform == "win32":
+    import ctypes.wintypes as wintypes
+else:  # pragma: no cover
+    wintypes = None
 
 MenuItem = Tuple[Optional[str], Optional[Callable[[], None]], bool]
 

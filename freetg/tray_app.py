@@ -13,12 +13,21 @@ import struct
 import sys
 import threading
 import time
-import tkinter as tk
 from copy import deepcopy
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import webbrowser
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+    _TK_FRAME_BASE = tk.Frame
+except ImportError:  # pragma: no cover - headless Linux CI without python3-tk
+    tk = None  # type: ignore[assignment]
+    filedialog = None  # type: ignore[assignment]
+    messagebox = None  # type: ignore[assignment]
+    ttk = None  # type: ignore[assignment]
+    _TK_FRAME_BASE = object
 
 from . import __version__
 from .app_config import (
@@ -457,7 +466,7 @@ def _plural_sockets(n: int) -> str:
     return f"{n} сокетов"
 
 
-class _WrapFrame(tk.Frame):
+class _WrapFrame(_TK_FRAME_BASE):
     """Responsive flow container that wraps child buttons smoothly when window narrows."""
 
     def __init__(self, master: tk.Misc, *, bg: str = _CARD_BG, hgap: int = 8, vgap: int = 6) -> None:
@@ -495,7 +504,7 @@ class _WrapFrame(tk.Frame):
             self.configure(height=total_h)
 
 
-class _ScrollableFrame(tk.Frame):
+class _ScrollableFrame(_TK_FRAME_BASE):
     """Vertical scrollable viewport with auto-hiding scrollbar when content fits."""
 
     def __init__(self, master: tk.Misc, *, bg: str = _BG) -> None:
