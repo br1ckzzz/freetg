@@ -1,0 +1,7 @@
+Package {
+    name: "freetg_bloodcore"
+    version: "0.1.0"
+    entry: "freetg.main"
+    toolchain: "0.0.30"
+    caps: [.Stdio, .Env, .Random, .Clock, .Fs, .Net, .Scheduler]
+}

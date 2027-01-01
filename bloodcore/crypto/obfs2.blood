@@ -1,0 +1,347 @@
+/// MTProto obfuscated2 handshake parsing, client-secret normalization, and upstream relay init.
+namespace freetg.crypto
+
+/// Size of an obfuscated2 handshake header in bytes.
+pub const HANDSHAKE_LEN: u64 = 64
+
+/// Byte offsets within the 64-byte obfuscated2 header.
+pub const SKIP_LEN: u64 = 8
+pub const PREKEY_LEN: u64 = 32
+pub const IV_LEN: u64 = 16
+pub const PROTO_TAG_POS: u64 = 56
+pub const DC_IDX_POS: u64 = 60
+
+/// Length of a decoded MTProto proxy secret in bytes (32 hex chars).
+pub const SECRET_LEN: u64 = 16
+
+/// Default development secret matching `freetg/server.py`.
+pub const DEFAULT_SECRET: str = "f1e2d3c4b5a69788796a5b4c3d2e1f00"
+
+priv const MAX_RELAY_INIT_ATTEMPTS: u64 = 64
+
+/// Supported MTProto transport framing tags embedded at bytes `56..60` of obfuscated2.
+@derive(Copy, Eq, Show)
+pub enum ProtoTag {
+    Abridged,
+    Intermediate,
+    Secure,
+}
+
+/// Returns the 4-byte wire tag for `tag`.
+pub fn ProtoTag.bytes(tag: ProtoTag) -> [u8; 4] {
+    match tag {
+        .Abridged => [0xef, 0xef, 0xef, 0xef],
+        .Intermediate => [0xee, 0xee, 0xee, 0xee],
+        .Secure => [0xdd, 0xdd, 0xdd, 0xdd],
+    }
+}
+
+/// Parses a 4-byte MTProto framing tag.
+pub fn ProtoTag.from_bytes(b: [u8]) -> Option<ProtoTag> {
+    if b.len() != 4 { return .None }
+    if b[0] == 0xef && b[1] == 0xef && b[2] == 0xef && b[3] == 0xef {
+        return .Some(.Abridged)
+    }
+    if b[0] == 0xee && b[1] == 0xee && b[2] == 0xee && b[3] == 0xee {
+        return .Some(.Intermediate)
+    }
+    if b[0] == 0xdd && b[1] == 0xdd && b[2] == 0xdd && b[3] == 0xdd {
+        return .Some(.Secure)
+    }
+    .None
+}
+
+/// Parsed local client obfuscated2 handshake and bidirectional AES-256-CTR ciphers.
+pub struct ClientHandshake {
+    pub dc_id: u16
+    pub dc_idx: i16
+    pub is_media: bool
+    pub is_test_dc: bool
+    pub proto_tag: ProtoTag
+    pub decryptor: Aes256Ctr
+    pub encryptor: Aes256Ctr
+}
+
+/// Generated 64-byte obfuscated2 handshake and ciphers for an upstream Telegram DC or test client.
+pub struct RelayInit {
+    pub init_bytes: [u8; 64]
+    pub encryptor: Aes256Ctr
+    pub decryptor: Aes256Ctr
+}
+
+/// Parses a 32-char hex MTProto secret or a 34-char `dd...` prefixed secret.
+pub fn normalize_secret(secret_hex: str) -> [u8; 16] fails { CryptoError } {
+    let trimmed = std.text.ascii_lower_str(secret_hex.trim())
+    let hex_body: view str = if trimmed.len() == 34 && trimmed.starts_with("dd") {
+        trimmed[2..34]
+    } else {
+        trimmed[0..trimmed.len()]
+    }
+    if hex_body.len() != 32 {
+        fail .InvalidSecret
+    }
+    let out: [u8; 16] = [0; 16]
+    let decoded = try { std.enc.hex_decode(hex_body, mut out)? } catch {
+        std.Malformed { .. } => fail .InvalidSecret
+    }
+    if decoded != SECRET_LEN {
+        fail .InvalidSecret
+    }
+    out
+}
+
+/// Formats a 16-byte MTProto secret as a 32-char lowercase hex string.
+pub fn secret_to_hex(secret: [u8; 16]) -> str {
+    std.enc.hex_str(secret)
+}
+
+/// Returns `true` if the leading 8 bytes of a candidate obfuscated2 init violate Telegram's reserved prefixes.
+pub fn is_reserved_obfs2_prefix(buf: [u8]) -> bool {
+    if buf.len() < 8 { return true }
+    if buf[0] == 0xef { return true }
+    if buf[4] == 0 && buf[5] == 0 && buf[6] == 0 && buf[7] == 0 { return true }
+    let head = buf[0..4]
+    if head.eq(b"HEAD")
+        || head.eq(b"POST")
+        || head.eq(b"GET ")
+        || head.eq(b"OPTI")
+        || head.eq([0xee, 0xee, 0xee, 0xee])
+        || head.eq([0xdd, 0xdd, 0xdd, 0xdd])
+        || head.eq([0x16, 0x03, 0x01, 0x02])
+    {
+        return true
+    }
+    false
+}
+
+priv fn derive_secret_key(prekey: [u8], secret: [u8; 16]) -> [u8; 32] {
+    let buf: [u8; 48] = [0; 48]
+    for i in 0u64..PREKEY_LEN {
+        buf[i] = prekey[i]
+    }
+    for i in 0u64..SECRET_LEN {
+        buf[PREKEY_LEN + i] = secret[i]
+    }
+    let key = std.crypto.sha256(buf)
+    std.mem.volatile_zero(mut buf)
+    key
+}
+
+/// Verifies and decrypts a 64-byte local obfuscated2 client handshake using `secret`.
+pub fn try_handshake(handshake: [u8], secret: [u8; 16]) -> Option<ClientHandshake> {
+    if handshake.len() != HANDSHAKE_LEN {
+        return .None
+    }
+
+    let dec_prekey_iv: [u8; 48] = [0; 48]
+    for i in 0u64..48u64 {
+        dec_prekey_iv[i] = handshake[SKIP_LEN + i]
+    }
+    let dec_key = derive_secret_key(dec_prekey_iv[0..PREKEY_LEN], secret)
+    let dec_iv: [u8; 16] = [0; 16]
+    for i in 0u64..IV_LEN {
+        dec_iv[i] = dec_prekey_iv[PREKEY_LEN + i]
+    }
+
+    let clt_dec = Aes256Ctr.new(dec_key, dec_iv)
+    let decrypted: [u8; 64] = [0; 64]
+    for i in 0u64..HANDSHAKE_LEN {
+        decrypted[i] = handshake[i]
+    }
+    clt_dec.apply_in_place(mut decrypted)
+
+    let proto_tag = match ProtoTag.from_bytes(decrypted[PROTO_TAG_POS..PROTO_TAG_POS + 4]) {
+        .Some(t) => t,
+        .None => {
+            std.mem.volatile_zero(mut dec_prekey_iv)
+            std.mem.volatile_zero(mut dec_key)
+            std.mem.volatile_zero(mut dec_iv)
+            std.mem.volatile_zero(mut decrypted)
+            clt_dec.wipe()
+            return .None
+        }
+    }
+
+    let dc_raw_u16: u16 = decrypted[DC_IDX_POS].to_u16() | (decrypted[DC_IDX_POS + 1].to_u16() << 8)
+    let dc_signed: i32 = dc_raw_u16.to_i16().to_i32()
+    if dc_signed == 0 {
+        std.mem.volatile_zero(mut dec_prekey_iv)
+        std.mem.volatile_zero(mut dec_key)
+        std.mem.volatile_zero(mut dec_iv)
+        std.mem.volatile_zero(mut decrypted)
+        clt_dec.wipe()
+        return .None
+    }
+
+    let is_media = dc_signed < 0
+    let dc_abs: u32 = if is_media { (-dc_signed).to_u32() } else { dc_signed.to_u32() }
+    let is_test_dc = dc_abs >= 10000
+    let dc_id_u32: u32 = if is_test_dc { dc_abs - 10000 } else { dc_abs }
+    if dc_id_u32 == 0 || dc_id_u32 > 32767 {
+        std.mem.volatile_zero(mut dec_prekey_iv)
+        std.mem.volatile_zero(mut dec_key)
+        std.mem.volatile_zero(mut dec_iv)
+        std.mem.volatile_zero(mut decrypted)
+        clt_dec.wipe()
+        return .None
+    }
+
+    let dc_id: u16 = dc_id_u32.to_u16()
+    let dc_idx: i16 = if is_media { (-(dc_id.to_i32())).to_i16() } else { dc_id.to_i16() }
+
+    // Server -> client cipher uses reversed prekey+IV, NOT advanced past the 64-byte init.
+    let enc_prekey_iv: [u8; 48] = [0; 48]
+    for i in 0u64..48u64 {
+        enc_prekey_iv[i] = dec_prekey_iv[47 - i]
+    }
+    let enc_key = derive_secret_key(enc_prekey_iv[0..PREKEY_LEN], secret)
+    let enc_iv: [u8; 16] = [0; 16]
+    for i in 0u64..IV_LEN {
+        enc_iv[i] = enc_prekey_iv[PREKEY_LEN + i]
+    }
+    let clt_enc = Aes256Ctr.new(enc_key, enc_iv)
+
+    std.mem.volatile_zero(mut dec_prekey_iv)
+    std.mem.volatile_zero(mut dec_key)
+    std.mem.volatile_zero(mut dec_iv)
+    std.mem.volatile_zero(mut enc_prekey_iv)
+    std.mem.volatile_zero(mut enc_key)
+    std.mem.volatile_zero(mut enc_iv)
+    std.mem.volatile_zero(mut decrypted)
+
+    .Some(ClientHandshake {
+        dc_id,
+        dc_idx,
+        is_media,
+        is_test_dc,
+        proto_tag,
+        decryptor: clt_dec,
+        encryptor: clt_enc,
+    })
+}
+
+/// Builds an upstream Telegram DC obfuscated2 handshake (no proxy secret) from caller-supplied entropy.
+pub fn build_relay_init_from_entropy(
+    rnd64: [u8; 64],
+    tail_pad: [u8; 2],
+    proto_tag: ProtoTag,
+    dc_idx: i16,
+) -> RelayInit {
+    let enc_key: [u8; 32] = [0; 32]
+    let enc_iv: [u8; 16] = [0; 16]
+    for i in 0u64..PREKEY_LEN { enc_key[i] = rnd64[SKIP_LEN + i] }
+    for i in 0u64..IV_LEN { enc_iv[i] = rnd64[SKIP_LEN + PREKEY_LEN + i] }
+
+    let tg_enc = Aes256Ctr.new(enc_key, enc_iv)
+    let ks = tg_enc.keystream_64()
+
+    let dec_prekey_iv: [u8; 48] = [0; 48]
+    for i in 0u64..48u64 { dec_prekey_iv[i] = rnd64[SKIP_LEN + (47 - i)] }
+    let dec_key: [u8; 32] = [0; 32]
+    let dec_iv: [u8; 16] = [0; 16]
+    for i in 0u64..PREKEY_LEN { dec_key[i] = dec_prekey_iv[i] }
+    for i in 0u64..IV_LEN { dec_iv[i] = dec_prekey_iv[PREKEY_LEN + i] }
+    let tg_dec = Aes256Ctr.new(dec_key, dec_iv)
+
+    let tag_bytes = proto_tag.bytes()
+    let dc_u16 = dc_idx.to_u16()
+    let tail_plain: [u8; 8] = [
+        tag_bytes[0],
+        tag_bytes[1],
+        tag_bytes[2],
+        tag_bytes[3],
+        (dc_u16 & 0xff).to_u8(),
+        ((dc_u16 >> 8) & 0xff).to_u8(),
+        tail_pad[0],
+        tail_pad[1],
+    ]
+
+    let init_bytes: [u8; 64] = rnd64
+    for i in 0u64..8u64 {
+        init_bytes[PROTO_TAG_POS + i] = tail_plain[i] ^ ks[PROTO_TAG_POS + i]
+    }
+
+    std.mem.volatile_zero(mut enc_key)
+    std.mem.volatile_zero(mut enc_iv)
+    std.mem.volatile_zero(mut dec_prekey_iv)
+    std.mem.volatile_zero(mut dec_key)
+    std.mem.volatile_zero(mut dec_iv)
+    std.mem.volatile_zero(mut ks)
+
+    RelayInit { init_bytes, encryptor: tg_enc, decryptor: tg_dec }
+}
+
+/// Builds a client -> proxy obfuscated2 handshake (with proxy secret) from caller-supplied entropy.
+pub fn build_client_obfs2_from_entropy(
+    rnd64: [u8; 64],
+    tail_pad: [u8; 2],
+    secret: [u8; 16],
+    dc_idx: i16,
+    proto_tag: ProtoTag,
+) -> RelayInit {
+    let enc_prekey_iv: [u8; 48] = [0; 48]
+    for i in 0u64..48u64 { enc_prekey_iv[i] = rnd64[SKIP_LEN + i] }
+    let enc_key = derive_secret_key(enc_prekey_iv[0..PREKEY_LEN], secret)
+    let enc_iv: [u8; 16] = [0; 16]
+    for i in 0u64..IV_LEN { enc_iv[i] = enc_prekey_iv[PREKEY_LEN + i] }
+    let clt_enc = Aes256Ctr.new(enc_key, enc_iv)
+    let ks = clt_enc.keystream_64()
+
+    let dec_prekey_iv: [u8; 48] = [0; 48]
+    for i in 0u64..48u64 { dec_prekey_iv[i] = enc_prekey_iv[47 - i] }
+    let dec_key = derive_secret_key(dec_prekey_iv[0..PREKEY_LEN], secret)
+    let dec_iv: [u8; 16] = [0; 16]
+    for i in 0u64..IV_LEN { dec_iv[i] = dec_prekey_iv[PREKEY_LEN + i] }
+    let clt_dec = Aes256Ctr.new(dec_key, dec_iv)
+
+    let tag_bytes = proto_tag.bytes()
+    let dc_u16 = dc_idx.to_u16()
+    let tail_plain: [u8; 8] = [
+        tag_bytes[0],
+        tag_bytes[1],
+        tag_bytes[2],
+        tag_bytes[3],
+        (dc_u16 & 0xff).to_u8(),
+        ((dc_u16 >> 8) & 0xff).to_u8(),
+        tail_pad[0],
+        tail_pad[1],
+    ]
+
+    let init_bytes: [u8; 64] = rnd64
+    for i in 0u64..8u64 {
+        init_bytes[PROTO_TAG_POS + i] = tail_plain[i] ^ ks[PROTO_TAG_POS + i]
+    }
+
+    std.mem.volatile_zero(mut enc_prekey_iv)
+    std.mem.volatile_zero(mut enc_key)
+    std.mem.volatile_zero(mut enc_iv)
+    std.mem.volatile_zero(mut dec_prekey_iv)
+    std.mem.volatile_zero(mut dec_key)
+    std.mem.volatile_zero(mut dec_iv)
+    std.mem.volatile_zero(mut ks)
+
+    RelayInit { init_bytes, encryptor: clt_enc, decryptor: clt_dec }
+}
+
+/// Generates a random 64-byte obfuscated2 handshake for an upstream Telegram DC.
+pub fn generate_relay_init(
+    proto_tag: ProtoTag,
+    dc_idx: i16,
+) -> RelayInit needs { std.sys.Random } fails { CryptoError } {
+    for _ in 0u64..MAX_RELAY_INIT_ATTEMPTS {
+        let raw = try { std.sys.Random.bytes(66)? } catch {
+            std.os.Errno { .. } => fail .RngFailure
+        }
+        if raw.len() != 66 {
+            fail .RngFailure
+        }
+        if is_reserved_obfs2_prefix(raw) {
+            continue
+        }
+        let rnd64: [u8; 64] = [0; 64]
+        for i in 0u64..HANDSHAKE_LEN { rnd64[i] = raw[i] }
+        let pad: [u8; 2] = [raw[64], raw[65]]
+        return build_relay_init_from_entropy(rnd64, pad, proto_tag, dc_idx)
+    }
+    fail .RngFailure
+}

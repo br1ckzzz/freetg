@@ -1,0 +1,118 @@
+/// Experimental FreeTG BloodCore CLI entry point.
+namespace freetg
+
+pub const VERSION: str = "0.1.0"
+
+@derive(Eq, Show)
+priv enum SelftestError {
+    CheckFailed { step: str },
+}
+
+priv fn run_selftest() needs { std.sys.Random } fails { freetg.crypto.CryptoError, SelftestError } {
+    // 1. Secret parsing & formatting
+    let secret = freetg.crypto.normalize_secret("dd${freetg.crypto.DEFAULT_SECRET}")?
+    if freetg.crypto.secret_to_hex(secret) != freetg.crypto.DEFAULT_SECRET {
+        fail .CheckFailed { step: "secret_to_hex" }
+    }
+
+    // 2. AES-256-CTR streaming + advance + from_slices + wipe
+    let key: [u8; 32] = [0x17; 32]
+    let iv: [u8; 16] = [0x29; 16]
+    let c1 = freetg.crypto.Aes256Ctr.from_slices(key, iv)?
+    let c2 = freetg.crypto.Aes256Ctr.new(key, iv)
+    c1.advance(16)
+    c2.advance(16)
+    let sample = b"FreeTG BloodCore Stage 1 Check!!"
+    let enc = c1.apply_vec(sample)
+    let dec = c2.apply_vec(enc)
+    c1.wipe()
+    c2.wipe()
+    if !dec.view_of().eq(sample) {
+        fail .CheckFailed { step: "aes256_ctr_roundtrip" }
+    }
+
+    // 3. Obfuscated2 client handshake + relay init
+    let rnd: [u8; 64] = [0; 64]
+    for i in 0u64..64u64 { rnd[i] = ((i * 37 + 17) & 0xff).to_u8() }
+    if freetg.crypto.is_reserved_obfs2_prefix(rnd) {
+        fail .CheckFailed { step: "reserved_prefix" }
+    }
+    let client_init = freetg.crypto.build_client_obfs2_from_entropy(
+        rnd,
+        [0x12, 0x34],
+        secret,
+        -2,
+        .Secure,
+    )
+    let .Some(hs) = freetg.crypto.try_handshake(client_init.init_bytes, secret) else {
+        fail .CheckFailed { step: "try_handshake" }
+    }
+    if hs.dc_id != 2 || hs.dc_idx != -2 || !hs.is_media || hs.is_test_dc || hs.proto_tag != .Secure {
+        fail .CheckFailed { step: "handshake_fields" }
+    }
+
+    let relay = freetg.crypto.generate_relay_init(hs.proto_tag, hs.dc_idx)?
+    if freetg.crypto.is_reserved_obfs2_prefix(relay.init_bytes) {
+        fail .CheckFailed { step: "relay_prefix" }
+    }
+
+    // 4. MTProto packet framing + MsgSplitter
+    let body: [u8; 24] = [0x42; 24]
+    let wire_reply = freetg.crypto.encode_mtproto_reply(body, .Secure)?
+    let decoded = freetg.crypto.decode_mtproto_packet(wire_reply, .Secure)?
+    if !(decoded is .Packet(pkt) && pkt.body.view_of().eq(body)) {
+        fail .CheckFailed { step: "packet_decode" }
+    }
+
+    let cipher_chunk = relay.encryptor.apply_vec(wire_reply)
+    let splitter = freetg.crypto.MsgSplitter.new(.Secure)
+    let parts = splitter.split(cipher_chunk, wire_reply)
+    if splitter.is_disabled() || splitter.buffered_len() != 0 || parts.len() != 1 {
+        fail .CheckFailed { step: "msg_splitter" }
+    }
+    if splitter.flush().is_some() {
+        fail .CheckFailed { step: "msg_splitter_flush" }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() > 0 {
+        let cmd = args[0]
+        if cmd == "--version" {
+            std.sys.Stdio.write_out("freetg-bloodcore $VERSION\n")?
+            return 0
+        }
+        if cmd == "--selftest" {
+            let ok = try {
+                run_selftest()?
+                true
+            } catch {
+                SelftestError.CheckFailed { step } => {
+                    std.sys.Stdio.eprintln("FREETG_BLOODCORE_SELFTEST_FAILED: $step")
+                    false
+                }
+                e => {
+                    std.sys.Stdio.eprintln("FREETG_BLOODCORE_SELFTEST_FAILED: $e")
+                    false
+                }
+            }
+            if ok {
+                std.sys.Stdio.write_out("FREETG_BLOODCORE_SELFTEST_OK\n")?
+                return 0
+            }
+            return 1
+        }
+    }
+
+    std.sys.Stdio.write_out(
+        "FreeTG BloodCore $VERSION (experimental Stage 1: crypto & MTProto framing)\nUsage: freetg-bloodcore [--version | --selftest]\n",
+    )?
+    0
+}
+
+test "main_selftest_passes_under_fixed_random" {
+    provide { std.sys.Random.Fixed } {
+        run_selftest()?
+    }
+}

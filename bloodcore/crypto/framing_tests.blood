@@ -1,0 +1,183 @@
+namespace freetg.crypto
+
+priv fn make_unencrypted_req_pq(payload_len: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(20 + payload_len.to_u64())
+    b.push_u64_le(0) // auth_key_id == 0 (unencrypted)
+    b.push_u64_le(0x0102_0304_0506_0708) // msg_id
+    b.push_u32_le(payload_len)
+    for i in 0u64..payload_len.to_u64() {
+        b.push_byte((i & 0xff).to_u8())
+    }
+    b.into_vec()
+}
+
+priv fn make_encrypted_packet(blocks16: u64) -> Vec<u8> {
+    let total = 24 + blocks16 * 16
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_u64_le(0x1122_3344_5566_7788) // non-zero auth_key_id
+    for i in 8u64..total {
+        b.push_byte(((i * 5 + 1) & 0xff).to_u8())
+    }
+    b.into_vec()
+}
+
+test "decode_and_encode_abridged_short_and_long" {
+    // Short abridged packet (24 bytes = 6 words < 0x7f)
+    let body = make_encrypted_packet(0)
+    assert body.len() == 24
+    let wire = std.bytes.Bytes.new()
+    encode_mtproto_reply_with_padding(body, .Abridged, [], mut wire)?
+    assert wire.len() == 25
+    assert wire.byte(0) == 6
+
+    // Incomplete prefix
+    assert decode_mtproto_packet(wire.view_range(0, 10), .Abridged)? == .Incomplete
+
+    // Complete decode
+    let res = decode_mtproto_packet(wire.view_of(), .Abridged)?
+    assert res == .Packet(DecodedPacket { body: body.clone(), quick_ack: false, consumed: 25 })
+
+    // Quick-ack bit (0x80)
+    wire.set(0, 0x86)
+    let res_qa = decode_mtproto_packet(wire.view_of(), .Abridged)?
+    assert res_qa == .Packet(DecodedPacket { body, quick_ack: true, consumed: 25 })
+
+    // Long abridged packet (>= 0x7f words = 508 bytes -> 520 bytes = 130 words)
+    let long_body = make_encrypted_packet(31) // 24 + 496 = 520 bytes
+    let long_wire = std.bytes.Bytes.new()
+    encode_mtproto_reply_with_padding(long_body, .Abridged, [], mut long_wire)?
+    assert long_wire.byte(0) == 0x7f
+    assert long_wire.len() == 4 + 520
+    let long_res = decode_mtproto_packet(long_wire.view_of(), .Abridged)?
+    assert long_res == .Packet(DecodedPacket { body: long_body, quick_ack: false, consumed: 524 })
+}
+
+test "decode_and_encode_intermediate_and_secure_padding" {
+    // Intermediate encrypted packet
+    let enc_body = make_encrypted_packet(2) // 56 bytes
+    let int_wire = std.bytes.Bytes.new()
+    encode_mtproto_reply_with_padding(enc_body, .Intermediate, [], mut int_wire)?
+    assert int_wire.len() == 60
+    assert decode_mtproto_packet(int_wire.view_of(), .Intermediate)?
+        == .Packet(DecodedPacket { body: enc_body.clone(), quick_ack: false, consumed: 60 })
+
+    // Secure padded encrypted packet (7 bytes random padding <= 15)
+    let sec_enc = std.bytes.Bytes.new()
+    encode_mtproto_reply_with_padding(enc_body, .Secure, b"1234567", mut sec_enc)?
+    assert sec_enc.len() == 4 + 56 + 7
+    assert decode_mtproto_packet(sec_enc.view_of(), .Secure)?
+        == .Packet(DecodedPacket { body: enc_body, quick_ack: false, consumed: 67 })
+
+    // Secure padded unencrypted packet (auth_key_id == 0, 20-byte req_pq_multi, 200-byte padding <= 256)
+    let req_pq = make_unencrypted_req_pq(20) // 40 bytes total
+    let pad200: Vec<u8> = Vec.filled(200, 0x55)
+    let sec_plain = std.bytes.Bytes.new()
+    encode_mtproto_reply_with_padding(req_pq, .Secure, pad200, mut sec_plain)?
+    assert decode_mtproto_packet(sec_plain.view_of(), .Secure)?
+        == .Packet(DecodedPacket { body: req_pq, quick_ack: false, consumed: 4 + 40 + 200 })
+
+    // Unencrypted padding > 256 must fail InvalidPadding
+    let bad_req = make_unencrypted_req_pq(20)
+    let bad_pad: Vec<u8> = Vec.filled(257, 0xaa)
+    let bad_wire = std.bytes.Bytes.new()
+    encode_mtproto_reply_with_padding(bad_req, .Secure, bad_pad, mut bad_wire)?
+    let bad_res = try decode_mtproto_packet(bad_wire.view_of(), .Secure)
+    assert bad_res is .Err(.InvalidPadding { .. })
+}
+
+test "encode_mtproto_reply_with_fixed_random_and_4byte_error" {
+    provide { std.sys.Random.Fixed } {
+        // 4-byte negative MTProto transport error (e.g. -404) is valid in replies
+        let err4: [u8; 4] = [0x6c, 0xfe, 0xff, 0xff]
+        let r_abr = encode_mtproto_reply(err4, .Abridged)?
+        assert r_abr.len() == 5 && r_abr[0] == 1
+
+        let r_int = encode_mtproto_reply(err4, .Intermediate)?
+        assert r_int.len() == 8 && r_int[0] == 4
+
+        let r_sec = encode_mtproto_reply(err4, .Secure)?
+        assert r_sec.len() >= 8 && r_sec.len() <= 11
+
+        // Validation errors
+        assert (try encode_mtproto_reply([], .Intermediate)) is .Err(.EmptyReply)
+        assert (try encode_mtproto_reply(b"abc", .Intermediate)) is .Err(.UnalignedPacket { got: 3 })
+    }
+}
+
+test "msg_splitter_splits_partial_and_coalesced_packets" {
+    let key: [u8; 32] = [0x11; 32]
+    let iv: [u8; 16] = [0x22; 16]
+    let enc = Aes256Ctr.new(key, iv)
+
+    // Two coalesced Secure/Intermediate packets in one stream
+    let p1_body = make_encrypted_packet(1) // 40 bytes -> 44 wire
+    let p2_body = make_encrypted_packet(2) // 56 bytes -> 60 wire
+    let plain_stream = std.bytes.Bytes.new()
+    encode_mtproto_reply_with_padding(p1_body, .Secure, b"abc", mut plain_stream)? // 47 bytes
+    encode_mtproto_reply_with_padding(p2_body, .Secure, b"x", mut plain_stream)? // 61 bytes
+    let cipher_stream = enc.apply_vec(plain_stream)
+
+    let splitter = MsgSplitter.new(.Secure)
+
+    // Feed first 10 bytes (incomplete)
+    let out1 = splitter.split(cipher_stream.view_of()[0..10], plain_stream.view_range(0, 10))
+    assert out1.len() == 0
+    assert splitter.buffered_len() == 10
+
+    // Feed up to middle of second packet (byte 70) -> yields complete first packet (47 bytes)
+    let out2 = splitter.split(cipher_stream.view_of()[10..70], plain_stream.view_range(10, 70))
+    assert out2.len() == 1
+    assert out2[0].len() == 47
+    assert out2[0].view_of().eq(cipher_stream.view_of()[0..47])
+    assert splitter.buffered_len() == 23
+
+    // Feed remaining bytes -> yields complete second packet (61 bytes)
+    let out3 = splitter.split(cipher_stream.view_of()[70..108], plain_stream.view_range(70, 108))
+    assert out3.len() == 1
+    assert out3[0].len() == 61
+    assert out3[0].view_of().eq(cipher_stream.view_of()[47..108])
+    assert splitter.buffered_len() == 0
+    assert splitter.flush().is_none()
+}
+
+test "msg_splitter_disables_on_zero_length_and_flushes_tail" {
+    let splitter = MsgSplitter.new(.Abridged)
+    // Partial valid header (2 words = 8 bytes payload, only 3 bytes fed) -> flushed on EOF
+    let partial_plain: [u8; 4] = [2, 1, 2, 3]
+    let partial_cipher: [u8; 4] = [9, 8, 7, 6]
+    assert splitter.split(partial_cipher, partial_plain).len() == 0
+    let .Some(flushed) = splitter.flush() else {
+        assert false
+        return
+    }
+    assert flushed.view_of().eq(partial_cipher)
+
+    // Zero-length packet header disables splitter and passes through raw chunks
+    let bad_plain: [u8; 4] = [0, 1, 2, 3]
+    let bad_cipher: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd]
+    let out = splitter.split(bad_cipher, bad_plain)
+    assert splitter.is_disabled()
+    assert out.len() == 1 && out[0].view_of().eq(bad_cipher)
+}
+
+test "framing_roundtrip_property" (seed: u64, mut random: std.Tape) {
+    let tag = match random.pick(3) {
+        0 => ProtoTag.Abridged,
+        1 => ProtoTag.Intermediate,
+        _ => ProtoTag.Secure,
+    }
+    let blocks = random.pick(8)
+    let body = make_encrypted_packet(blocks)
+    let pad_len = if tag == .Secure { random.pick(16) } else { 0 }
+    let pad = std.bytes.Bytes.with_capacity(pad_len)
+    for _ in 0u64..pad_len { pad.push_byte(random.pick(256).to_u8()) }
+
+    let wire = std.bytes.Bytes.new()
+    encode_mtproto_reply_with_padding(body, tag, pad, mut wire)?
+    let decoded = decode_mtproto_packet(wire.view_of(), tag)?
+    assert decoded == .Packet(DecodedPacket {
+        body,
+        quick_ack: false,
+        consumed: wire.len(),
+    })
+}

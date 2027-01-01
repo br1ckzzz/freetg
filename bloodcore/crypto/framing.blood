@@ -1,0 +1,317 @@
+/// MTProto packet framing (`decode_mtproto_packet`, `encode_mtproto_reply`) and
+/// WebSocket packet-boundary splitter (`MsgSplitter`).
+namespace freetg.crypto
+
+/// Maximum MTProto packet body size in bytes (4 MiB).
+pub const MAX_PACKET: u64 = 4_194_304
+
+/// Maximum random trailing padding allowed for unencrypted Secure (padded intermediate) packets.
+pub const MAX_PLAIN_PADDING: u64 = 256
+
+/// Minimum valid MTProto packet length in bytes.
+priv const MIN_PACKET: u64 = 24
+
+@inline
+priv fn read_u32_le(data: [u8], offset: u64) -> u32 {
+    data[offset].to_u32()
+        | (data[offset + 1].to_u32() << 8)
+        | (data[offset + 2].to_u32() << 16)
+        | (data[offset + 3].to_u32() << 24)
+}
+
+@inline
+priv fn read_u24_le(data: [u8], offset: u64) -> u64 {
+    data[offset].to_u64()
+        | (data[offset + 1].to_u64() << 8)
+        | (data[offset + 2].to_u64() << 16)
+}
+
+@derive(Copy, Eq)
+priv enum SplitStep {
+    NeedMore,
+    Packet { len: u64 },
+    Disable,
+}
+
+priv fn next_packet_step(proto_tag: ProtoTag, plain: [u8], offset: u64, avail: u64) -> SplitStep {
+    if avail == 0 { return .NeedMore }
+    match proto_tag {
+        .Abridged => {
+            let first = plain[offset]
+            if first == 0x7f || first == 0xff {
+                if avail < 4 { return .NeedMore }
+                let payload_len = read_u24_le(plain, offset + 1) * 4
+                if payload_len == 0 { return .Disable }
+                if avail < 4 + payload_len { return .NeedMore }
+                .Packet { len: 4 + payload_len }
+            } else {
+                let payload_len = (first & 0x7f).to_u64() * 4
+                if payload_len == 0 { return .Disable }
+                if avail < 1 + payload_len { return .NeedMore }
+                .Packet { len: 1 + payload_len }
+            }
+        }
+        .Intermediate | .Secure => {
+            if avail < 4 { return .NeedMore }
+            let payload_len = (read_u32_le(plain, offset) & 0x7fff_ffff).to_u64()
+            if payload_len == 0 { return .Disable }
+            if avail < 4 + payload_len { return .NeedMore }
+            .Packet { len: 4 + payload_len }
+        }
+    }
+}
+
+/// Splits a re-encrypted upstream MTProto stream into packet-aligned WebSocket frame chunks.
+pub struct MsgSplitter {
+    priv proto_tag: ProtoTag
+    priv cipher_buf: std.bytes.Bytes
+    priv plain_buf: std.bytes.Bytes
+    priv disabled: bool
+}
+
+/// Creates a new `MsgSplitter` for the given MTProto transport tag.
+pub fn MsgSplitter.new(proto_tag: ProtoTag) -> MsgSplitter {
+    MsgSplitter {
+        proto_tag,
+        cipher_buf: std.bytes.Bytes.new(),
+        plain_buf: std.bytes.Bytes.new(),
+        disabled: false,
+    }
+}
+
+/// Returns `true` if framing fell back to passthrough after encountering a zero-length marker.
+pub fn MsgSplitter.is_disabled(s: MsgSplitter) -> bool {
+    s.disabled
+}
+
+/// Returns the number of encrypted bytes currently buffered awaiting packet completion.
+pub fn MsgSplitter.buffered_len(s: MsgSplitter) -> u64 {
+    s.cipher_buf.len()
+}
+
+/// Feeds re-encrypted `chunk` and its matching plaintext `plain`, returning complete packet chunks.
+pub fn MsgSplitter.split(mut s: MsgSplitter, chunk: [u8], plain: [u8]) -> Vec<Vec<u8>>
+    requires chunk.len() == plain.len()
+{
+    if chunk.len() == 0 {
+        return []
+    }
+    if s.disabled {
+        let out: Vec<Vec<u8>> = []
+        out.push(chunk.to_vec())
+        return out
+    }
+
+    s.cipher_buf.push_bytes(chunk)
+    s.plain_buf.push_bytes(plain)
+
+    let parts: Vec<Vec<u8>> = []
+    let offset: u64 = 0
+    let buf_len = s.cipher_buf.len()
+    while offset < buf_len {
+        let step = next_packet_step(s.proto_tag, s.plain_buf.view_of(), offset, buf_len - offset)
+        match step {
+            .NeedMore => break,
+            .Disable => {
+                parts.push(s.cipher_buf.view_range(offset, buf_len).to_vec())
+                offset = buf_len
+                s.disabled = true
+                break
+            }
+            .Packet { len } => {
+                parts.push(s.cipher_buf.view_range(offset, offset + len).to_vec())
+                offset += len
+            }
+        }
+    }
+
+    if offset > 0 {
+        s.cipher_buf.consume(offset)
+        s.plain_buf.consume(offset)
+    }
+    parts
+}
+
+/// Flushes any buffered partial bytes on EOF.
+pub fn MsgSplitter.flush(mut s: MsgSplitter) -> Option<Vec<u8>> {
+    if s.cipher_buf.is_empty() {
+        return .None
+    }
+    let tail = s.cipher_buf.view_of().to_vec()
+    s.cipher_buf.clear()
+    s.plain_buf.clear()
+    .Some(tail)
+}
+
+/// A decoded MTProto packet and how many plaintext wire bytes it consumed.
+@derive(Eq, Show)
+pub struct DecodedPacket {
+    pub body: Vec<u8>
+    pub quick_ack: bool
+    pub consumed: u64
+}
+
+/// Incremental result of decoding one MTProto packet from a decrypted byte buffer.
+@derive(Eq, Show)
+pub enum PacketDecode {
+    Incomplete,
+    Packet(DecodedPacket),
+}
+
+priv fn is_unencrypted_mtproto(body: [u8]) -> bool {
+    if body.len() < 8 { return false }
+    body[0] == 0
+        && body[1] == 0
+        && body[2] == 0
+        && body[3] == 0
+        && body[4] == 0
+        && body[5] == 0
+        && body[6] == 0
+        && body[7] == 0
+}
+
+/// Decodes one MTProto packet from decrypted client stream bytes (sans-I/O equivalent of `read_mtproto_packet`).
+pub fn decode_mtproto_packet(plain: [u8], proto_tag: ProtoTag) -> PacketDecode fails { CryptoError } {
+    let hdr_len: u64 = 0
+    let quick_ack: bool = false
+    let length: u64 = 0
+
+    match proto_tag {
+        .Abridged => {
+            if plain.len() < 1 { return .Incomplete }
+            let first = plain[0]
+            quick_ack = (first & 0x80) != 0
+            let words_short = (first & 0x7f).to_u64()
+            if words_short == 0x7f {
+                if plain.len() < 4 { return .Incomplete }
+                length = read_u24_le(plain, 1) * 4
+                hdr_len = 4
+            } else {
+                length = words_short * 4
+                hdr_len = 1
+            }
+        }
+        .Intermediate | .Secure => {
+            if plain.len() < 4 { return .Incomplete }
+            let val = read_u32_le(plain, 0)
+            quick_ack = (val & 0x8000_0000) != 0
+            length = (val & 0x7fff_ffff).to_u64()
+            hdr_len = 4
+        }
+    }
+
+    let max_allowed = if proto_tag == .Secure {
+        MAX_PACKET + MAX_PLAIN_PADDING
+    } else {
+        MAX_PACKET
+    }
+    if length < MIN_PACKET {
+        fail .PacketTooShort { got: length }
+    }
+    if length > max_allowed {
+        fail .PacketTooLarge { got: length, max: max_allowed }
+    }
+
+    if plain.len() < hdr_len + length {
+        return .Incomplete
+    }
+
+    let raw_body = plain[hdr_len..hdr_len + length]
+    let final_len = if proto_tag == .Secure {
+        let packet_len: u64 = 0
+        let max_pad: u64 = 0
+        if is_unencrypted_mtproto(raw_body) {
+            packet_len = 20 + read_u32_le(raw_body, 16).to_u64()
+            max_pad = MAX_PLAIN_PADDING
+        } else {
+            packet_len = 24 + ((length - 24) / 16) * 16
+            max_pad = 15
+        }
+        if packet_len < MIN_PACKET || packet_len > length {
+            fail .InvalidPadding { frame: length, packet: packet_len, pad: 0 }
+        }
+        let pad = length - packet_len
+        if pad > max_pad {
+            fail .InvalidPadding { frame: length, packet: packet_len, pad }
+        }
+        packet_len
+    } else {
+        length
+    }
+
+    if final_len % 4 != 0 {
+        fail .UnalignedPacket { got: final_len }
+    }
+    if final_len > MAX_PACKET {
+        fail .PacketTooLarge { got: final_len, max: MAX_PACKET }
+    }
+
+    .Packet(DecodedPacket {
+        body: raw_body[0..final_len].to_vec(),
+        quick_ack,
+        consumed: hdr_len + length,
+    })
+}
+
+/// Encodes an MTProto reply (or 4-byte transport error) with explicit Secure padding into `out`.
+pub fn encode_mtproto_reply_with_padding(
+    body: [u8],
+    proto_tag: ProtoTag,
+    pad: [u8],
+    mut out: std.bytes.Bytes,
+) fails { CryptoError } {
+    let n = body.len()
+    if n == 0 {
+        fail .EmptyReply
+    }
+    if n % 4 != 0 {
+        fail .UnalignedPacket { got: n }
+    }
+    if n > MAX_PACKET {
+        fail .PacketTooLarge { got: n, max: MAX_PACKET }
+    }
+
+    match proto_tag {
+        .Abridged => {
+            let words = n / 4
+            if words < 0x7f {
+                out.push_byte(words.to_u8())
+            } else {
+                out.push_byte(0x7f)
+                out.push_u24_le(words.to_u32())
+            }
+            out.push_bytes(body)
+        }
+        .Intermediate => {
+            out.push_u32_le(n.to_u32())
+            out.push_bytes(body)
+        }
+        .Secure => {
+            let total = n + pad.len()
+            out.push_u32_le(total.to_u32())
+            out.push_bytes(body)
+            out.push_bytes(pad)
+        }
+    }
+}
+
+/// Wraps a raw MTProto response (or 4-byte error) into local client framing.
+pub fn encode_mtproto_reply(
+    body: [u8],
+    proto_tag: ProtoTag,
+) -> Vec<u8> needs { std.sys.Random } fails { CryptoError } {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 8)
+    if proto_tag == .Secure {
+        let rnd = try { std.sys.Random.bytes(4)? } catch {
+            std.os.Errno { .. } => fail .RngFailure
+        }
+        if rnd.len() != 4 {
+            fail .RngFailure
+        }
+        let pad_len = (rnd[0] % 4).to_u64()
+        encode_mtproto_reply_with_padding(body, proto_tag, rnd.view_of()[1..1 + pad_len], mut out)?
+    } else {
+        encode_mtproto_reply_with_padding(body, proto_tag, [], mut out)?
+    }
+    out.into_vec()
+}

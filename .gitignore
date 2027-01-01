@@ -31,3 +31,11 @@ Desktop.ini
 
 # Local knowledge graph
 graphify-out/
+
+# BloodCore experimental build outputs
+bloodcore/target/
+bloodcore/*.exe
+bloodcore/*.dll
+bloodcore/*.pdb
+bloodcore/*.lib
+bloodcore/*.exp

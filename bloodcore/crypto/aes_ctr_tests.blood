@@ -1,0 +1,91 @@
+namespace freetg.crypto
+
+test "aes256_ctr_nist_sp800_38a_f55" {
+    // NIST SP 800-38A Section F.5.5 CTR-AES256.Encrypt (exact vector cross-checked with Python)
+    let key: [u8; 32] = [0; 32]
+    let iv: [u8; 16] = [0; 16]
+    let pt: [u8; 64] = [0; 64]
+    let expected: [u8; 64] = [0; 64]
+
+    let _ = std.enc.hex_decode(
+        "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4",
+        mut key,
+    )?
+    let _ = std.enc.hex_decode("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", mut iv)?
+    let _ = std.enc.hex_decode(
+        "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710",
+        mut pt,
+    )?
+    let _ = std.enc.hex_decode(
+        "601ec313775789a5b7a7f504bbf3d228f443e3ca4d62b59aca84e990cacaf5c52b0930daa23de94ce87017ba2d84988ddfc9c58db67aada613c2dd08457941a6",
+        mut expected,
+    )?
+
+    let c = Aes256Ctr.new(key, iv)
+    let ct = c.apply_vec(pt)
+    assert ct.view_of().eq(expected)
+
+    // Decrypting ciphertext with fresh cipher restores plaintext
+    let d = Aes256Ctr.new(key, iv)
+    let back = d.apply_vec(ct)
+    assert back.view_of().eq(pt)
+}
+
+test "aes256_ctr_streaming_chunk_invariance" {
+    let key: [u8; 32] = [0; 32]
+    let iv: [u8; 16] = [0; 16]
+    let pt: [u8; 64] = [0; 64]
+    for i in 0u64..32u64 { key[i] = (i * 7 + 3).to_u8() }
+    for i in 0u64..16u64 { iv[i] = (0xf0 + i).to_u8() }
+    for i in 0u64..64u64 { pt[i] = (i * 13 + 5).to_u8() }
+
+    let c_whole = Aes256Ctr.new(key, iv)
+    let whole = c_whole.apply_vec(pt)
+
+    let c_split = Aes256Ctr.new(key, iv)
+    let out = std.bytes.Bytes.new()
+    c_split.apply_into(pt[0..3], mut out)
+    c_split.apply_into(pt[3..20], mut out)
+    c_split.apply_into(pt[20..21], mut out)
+    c_split.apply_into(pt[21..64], mut out)
+    assert out.view_of().eq(whole)
+}
+
+test "aes256_ctr_128bit_counter_wrap_and_from_slices" {
+    let key: [u8; 32] = [0x42; 32]
+    let iv: [u8; 16] = [0xff; 16]
+    let c = Aes256Ctr.new(key, iv)
+    let ks = c.keystream_64()
+    // Block 0 uses 0xff..ff, block 1 wraps to 0x00..00 -> distinct blocks
+    assert !ks[0..16].eq(ks[16..32])
+
+    let bad_key = try Aes256Ctr.from_slices(b"short", iv)
+    assert bad_key.is_err()
+    let bad_iv = try Aes256Ctr.from_slices(key, b"short")
+    assert bad_iv.is_err()
+
+    // wipe clears keystream state without trapping
+    c.wipe()
+    let after = c.keystream_64()
+    assert !after[0..16].eq(ks[0..16])
+}
+
+test "aes256_ctr_roundtrip_property" (seed: u64, mut random: std.Tape) {
+    let key: [u8; 32] = [0; 32]
+    let iv: [u8; 16] = [0; 16]
+    for i in 0u64..32u64 { key[i] = random.pick(256).to_u8() }
+    for i in 0u64..16u64 { iv[i] = random.pick(256).to_u8() }
+    let len = random.pick(128)
+    let pt = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len { pt.push_byte(random.pick(256).to_u8()) }
+    let split = if len > 0 { random.pick(len + 1) } else { 0 }
+
+    let enc = Aes256Ctr.new(key, iv)
+    let ct = std.bytes.Bytes.with_capacity(len)
+    enc.apply_into(pt.view_range(0, split), mut ct)
+    enc.apply_into(pt.view_range(split, len), mut ct)
+
+    let dec = Aes256Ctr.new(key, iv)
+    let recovered = dec.apply_vec(ct)
+    assert recovered.view_of().eq(pt)
+}
