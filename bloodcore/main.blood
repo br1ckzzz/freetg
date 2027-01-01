@@ -35,7 +35,7 @@ pub struct CliOptions {
     pub verbose: bool = false
     pub print_link_only: bool = false
     pub save_config_only: bool = false
-    pub workers: u64 = 32
+    pub workers: u64 = 128
 }
 
 /// Top-level command parsed from command-line arguments.
@@ -651,7 +651,7 @@ priv fn run_signal_watcher(
 priv fn run_proxy_server(
     cfg: freetg.config.ProxyConfig,
     workers: u64,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
     let secret = try { freetg.crypto.normalize_secret(cfg.secret_hex())? } catch {
         e => fail .Tls { detail: "invalid secret: $e" }
     }
@@ -735,14 +735,14 @@ Proxy flags:
   --config-dir <dir>       Override directory for config.json / config.json.bak
   --portable               Use ./FreeTG_data for config.json
   --stats-interval <sec>   Periodic stats interval in seconds (default: 30, 0 disables)
-  --workers <n>            Max concurrent client session workers (default: 32)
+  --workers <n>            Max concurrent client session workers (default: 128)
   --print-link             Print tg://proxy connect link and exit
   --save-config            Persist resolved config.json (with .bak) and exit
   -v, --verbose            Verbose logging
 """
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError } {
     let parsed = try { parse_cli_args(std.os.args())? } catch {
         e => {
             std.sys.Stdio.eprintln("CLI_ERROR: $e")
@@ -890,6 +890,14 @@ test "main_cli_parse_and_resolve_config_parity" {
     assert opts.extra_ports.len() == 1 && opts.extra_ports[0] == 1088
     assert opts.mode == "v2" && opts.bypass_mode == "tls_frag" && opts.pool_size == 0
     assert opts.print_link_only && opts.verbose
+    assert opts.workers == 128
+
+    let w_cmd = parse_cli_args(["--workers", "256"])?
+    let .Serve { opts: w_opts } = w_cmd else {
+        assert false
+        return
+    }
+    assert w_opts.workers == 256
 
     // Error cases
     assert (try parse_cli_args(["--unknown-flag"])).is_err()

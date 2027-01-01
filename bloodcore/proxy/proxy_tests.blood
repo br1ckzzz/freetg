@@ -895,3 +895,512 @@ test "proxy_background_prewarmer_populates_idle_pool" {
         }
     } }
 }
+
+@derive(Copy, Eq, Show)
+priv struct PollSpyCounters {
+    opens: u64 = 0
+    registers: u64 = 0
+    waits: u64 = 0
+    ready_events: u64 = 0
+    closes: u64 = 0
+}
+
+priv layer SpySimPoll(
+    counters: Shared<Mutex<PollSpyCounters>>,
+): std.sys.Poll needs { std.sim.NetCtrl, std.sim.ClockCtrl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        let p = provide { std.sim.SimPoll } { std.sys.Poll.open()? }
+        Shared.with_mutex(counters) { mut c => c.opens += 1 }
+        p
+    }
+    fn register(
+        mut p: std.sys.Poller,
+        fd: i32,
+        token: std.sys.Token,
+        interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        provide { std.sim.SimPoll } { std.sys.Poll.register(mut p, fd, token, interest)? }
+        Shared.with_mutex(counters) { mut c => c.registers += 1 }
+    }
+    fn modify(
+        mut p: std.sys.Poller,
+        fd: i32,
+        token: std.sys.Token,
+        interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        provide { std.sim.SimPoll } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        provide { std.sim.SimPoll } { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    fn wait(
+        mut p: std.sys.Poller,
+        mut out: Vec<std.sys.PollEvent>,
+        timeout_ns: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let n = provide { std.sim.SimPoll } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+        Shared.with_mutex(counters) { mut c =>
+            c.waits += 1
+            c.ready_events += n
+        }
+        n
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        provide { std.sim.SimPoll } { std.sys.Poll.close(mut p)? }
+        Shared.with_mutex(counters) { mut c => c.closes += 1 }
+    }
+}
+
+priv layer FailingPoll: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "poll_unavailable" }
+    }
+    fn register(
+        mut p: std.sys.Poller,
+        fd: i32,
+        token: std.sys.Token,
+        interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        let _ = (p.is_system(), fd, token, interest)
+        fail std.sys.IoError { kind: .Invalid, path: "poll_unavailable" }
+    }
+    fn modify(
+        mut p: std.sys.Poller,
+        fd: i32,
+        token: std.sys.Token,
+        interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        let _ = (p.is_system(), fd, token, interest)
+        fail std.sys.IoError { kind: .Invalid, path: "poll_unavailable" }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        let _ = (p.is_system(), fd)
+        fail std.sys.IoError { kind: .Invalid, path: "poll_unavailable" }
+    }
+    fn wait(
+        mut p: std.sys.Poller,
+        mut out: Vec<std.sys.PollEvent>,
+        timeout_ns: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        let _ = (p.is_system(), timeout_ns)
+        fail std.sys.IoError { kind: .Invalid, path: "poll_unavailable" }
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        let _ = p.is_system()
+    }
+}
+
+test "proxy_poll_accept_loop_multi_listener_and_stop_flag" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(61)
+        let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
+
+        let (l1, port1) = bind_listener_with_retry("127.0.0.1", 0)?
+        let l2_res = try bind_listener_with_retry("127.0.0.1", 0)
+        let .Ok((l2, port2)) = move l2_res else {
+            std.sys.Net.close_quiet(move l1)
+            assert false
+            return
+        }
+        let listeners = Vec.new_linear<std.os.Fd>()
+        Vec.push_linear(mut listeners, move l1)
+        Vec.push_linear(mut listeners, move l2)
+
+        let up_ch = std.sync.Channel.new<StagedUpstream>(1)
+        defer std.sync.Channel.close_drain(move up_ch) { move s => staged_close(move s) }
+        let roots = Shared.new(tls.TrustStore.new())
+        let pool = freetg.carousel.DcCarouselPool.new(freetg.carousel.CarouselConfig { pool_size: 0 }, move roots)
+        defer freetg.carousel.DcCarouselPool.close(move pool)
+        let stats = Shared.new_mutex(ServerStats {})
+        defer Shared.release_mutex(move stats)
+        let stop_flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop_flag)
+        let dial_counters = Shared.new_mutex(DialCounters {})
+        defer Shared.release_mutex(move dial_counters)
+        let poll_counters = Shared.new_mutex(PollSpyCounters {})
+        defer Shared.release_mutex(move poll_counters)
+
+        let pool_box = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+        defer std.sync.Channel.close_drain(move pool_box) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+        send_pool_chan(pool_box, freetg.carousel.DcCarouselPool.share(pool))
+
+        let l_box = std.sync.Channel.new<Vec<std.os.Fd>>(1)
+        defer std.sync.Channel.close_drain(move l_box) { move v =>
+            Vec.drain_with(move v) { move f => std.sys.Net.close_quiet(move f) }
+        }
+        match l_box.try_send(move listeners) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => Vec.drain_with(move item) { move f => std.sys.Net.close_quiet(move f) },
+        }
+
+        let addr1 = std.sys.SocketAddr.parse_ip("127.0.0.1", port1)?
+        let addr2 = std.sys.SocketAddr.parse_ip("127.0.0.1", port2)?
+
+        provide {
+            std.sys.Stdio.Null,
+            SpySimPoll(poll_counters),
+            ChannelUpstreamDialer(up_ch, 1, dial_counters),
+        } {
+            scope {
+                let t_srv = fork {
+                    if (try l_box.recv()) is .Ok(ls) {
+                        if (try pool_box.recv()) is .Ok(p) {
+                            defer freetg.carousel.DcCarouselPool.release(move p)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 4, 0, 0, .Disabled)
+                        } else {
+                            Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
+                        }
+                    }
+                }
+
+                let bad_bytes: [u8; 64] = [0xBB; 64]
+                if (try std.sys.Net.connect(addr1, .None)) is .Ok(c1) {
+                    let _ = send_fd_all_nb(c1, bad_bytes)
+                    std.sys.Net.close_quiet(move c1)
+                }
+                if (try std.sys.Net.connect(addr2, .None)) is .Ok(c2) {
+                    let _ = send_fd_all_nb(c2, bad_bytes)
+                    std.sys.Net.close_quiet(move c2)
+                }
+
+                for _ in 0u64..100u64 {
+                    let s = Shared.with_mutex(stats) { mut st => st }
+                    if s.connections_total >= 2 && s.connections_active == 0 {
+                        break
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(5))
+                }
+                stop_flag.with { f => f.store(true, .Release) }
+                std.tasks.Task.join_ok(move t_srv)
+            }
+        }
+
+        let p_snap = Shared.with_mutex(poll_counters) { mut c => c }
+        assert p_snap.opens == 1
+        assert p_snap.registers == 2
+        assert p_snap.waits >= 1
+        assert p_snap.ready_events >= 2
+        assert p_snap.closes == 1
+
+        let s_snap = Shared.with_mutex(stats) { mut st => st }
+        assert s_snap.connections_total == 2
+        assert s_snap.connections_bad == 2
+        assert s_snap.connections_active == 0
+        assert s_snap.connections_dropped == 0
+    } }
+}
+
+test "proxy_poll_open_failure_falls_back_cleanly" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(62)
+        let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
+
+        let (l1, port1) = bind_listener_with_retry("127.0.0.1", 0)?
+        let listeners = Vec.new_linear<std.os.Fd>()
+        Vec.push_linear(mut listeners, move l1)
+
+        let up_ch = std.sync.Channel.new<StagedUpstream>(1)
+        defer std.sync.Channel.close_drain(move up_ch) { move s => staged_close(move s) }
+        let roots = Shared.new(tls.TrustStore.new())
+        let pool = freetg.carousel.DcCarouselPool.new(freetg.carousel.CarouselConfig { pool_size: 0 }, move roots)
+        defer freetg.carousel.DcCarouselPool.close(move pool)
+        let stats = Shared.new_mutex(ServerStats {})
+        defer Shared.release_mutex(move stats)
+        let stop_flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop_flag)
+        let dial_counters = Shared.new_mutex(DialCounters {})
+        defer Shared.release_mutex(move dial_counters)
+
+        let pool_box = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+        defer std.sync.Channel.close_drain(move pool_box) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+        send_pool_chan(pool_box, freetg.carousel.DcCarouselPool.share(pool))
+
+        let l_box = std.sync.Channel.new<Vec<std.os.Fd>>(1)
+        defer std.sync.Channel.close_drain(move l_box) { move v =>
+            Vec.drain_with(move v) { move f => std.sys.Net.close_quiet(move f) }
+        }
+        match l_box.try_send(move listeners) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => Vec.drain_with(move item) { move f => std.sys.Net.close_quiet(move f) },
+        }
+
+        let addr1 = std.sys.SocketAddr.parse_ip("127.0.0.1", port1)?
+
+        provide {
+            std.sys.Stdio.Null,
+            FailingPoll,
+            ChannelUpstreamDialer(up_ch, 1, dial_counters),
+        } {
+            scope {
+                let t_srv = fork {
+                    if (try l_box.recv()) is .Ok(ls) {
+                        if (try pool_box.recv()) is .Ok(p) {
+                            defer freetg.carousel.DcCarouselPool.release(move p)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 0, 0, .Disabled)
+                        } else {
+                            Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
+                        }
+                    }
+                }
+
+                let bad_bytes: [u8; 64] = [0xCC; 64]
+                if (try std.sys.Net.connect(addr1, .None)) is .Ok(c1) {
+                    let _ = send_fd_all_nb(c1, bad_bytes)
+                    std.sys.Net.close_quiet(move c1)
+                }
+
+                for _ in 0u64..100u64 {
+                    let s = Shared.with_mutex(stats) { mut st => st }
+                    if s.connections_total >= 1 && s.connections_active == 0 {
+                        break
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(5))
+                }
+                stop_flag.with { f => f.store(true, .Release) }
+                std.tasks.Task.join_ok(move t_srv)
+            }
+        }
+
+        let s_snap = Shared.with_mutex(stats) { mut st => st }
+        assert s_snap.connections_total == 1
+        assert s_snap.connections_bad == 1
+        assert s_snap.connections_active == 0
+    } }
+}
+
+test "proxy_connections_dropped_accounting_and_stats_format" {
+    let empty_pool_stats = freetg.carousel.CarouselStats {}
+    let line_zero = format_stats_line(
+        ServerStats {
+            connections_active: 2,
+            connections_total: 10,
+            connections_bad: 1,
+            connections_dropped: 0,
+        },
+        empty_pool_stats,
+        3,
+    )
+    assert !line_zero.contains("dropped=")
+    assert line_zero.starts_with("stats: active=2 total=10 bad=1 | ")
+
+    let line_dropped = format_stats_line(
+        ServerStats {
+            connections_active: 2,
+            connections_total: 10,
+            connections_bad: 1,
+            connections_dropped: 4,
+        },
+        empty_pool_stats,
+        3,
+    )
+    assert line_dropped.starts_with("stats: active=2 total=10 bad=1 dropped=4 | ")
+
+    // Real backpressure drop accounting in serve_listeners (1 worker => jobs_ch cap = 4).
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(63)
+        let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
+
+        let (l1, port1) = bind_listener_with_retry("127.0.0.1", 0)?
+        let listeners = Vec.new_linear<std.os.Fd>()
+        Vec.push_linear(mut listeners, move l1)
+
+        let up_ch = std.sync.Channel.new<StagedUpstream>(1)
+        defer std.sync.Channel.close_drain(move up_ch) { move s => staged_close(move s) }
+        let roots = Shared.new(tls.TrustStore.new())
+        let pool = freetg.carousel.DcCarouselPool.new(freetg.carousel.CarouselConfig { pool_size: 0 }, move roots)
+        defer freetg.carousel.DcCarouselPool.close(move pool)
+        let stats = Shared.new_mutex(ServerStats {})
+        defer Shared.release_mutex(move stats)
+        let stop_flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop_flag)
+        let dial_counters = Shared.new_mutex(DialCounters {})
+        defer Shared.release_mutex(move dial_counters)
+
+        let pool_box = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+        defer std.sync.Channel.close_drain(move pool_box) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+        send_pool_chan(pool_box, freetg.carousel.DcCarouselPool.share(pool))
+
+        let l_box = std.sync.Channel.new<Vec<std.os.Fd>>(1)
+        defer std.sync.Channel.close_drain(move l_box) { move v =>
+            Vec.drain_with(move v) { move f => std.sys.Net.close_quiet(move f) }
+        }
+        match l_box.try_send(move listeners) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => Vec.drain_with(move item) { move f => std.sys.Net.close_quiet(move f) },
+        }
+
+        let held = Vec.new_linear<std.os.Fd>()
+        defer Vec.drain_with(move held) { move f => std.sys.Net.close_quiet(move f) }
+        let addr1 = std.sys.SocketAddr.parse_ip("127.0.0.1", port1)?
+
+        provide {
+            std.sys.Stdio.Null,
+            ChannelUpstreamDialer(up_ch, 1, dial_counters),
+        } {
+            scope {
+                let t_srv = fork {
+                    if (try l_box.recv()) is .Ok(ls) {
+                        if (try pool_box.recv()) is .Ok(p) {
+                            defer freetg.carousel.DcCarouselPool.release(move p)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 1, 0, 0, .Disabled)
+                        } else {
+                            Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
+                        }
+                    }
+                }
+
+                // Client 1 occupies the single worker waiting for 64-byte handshake.
+                if (try std.sys.Net.connect(addr1, .None)) is .Ok(c0) {
+                    Vec.push_linear(mut held, move c0)
+                }
+                for _ in 0u64..100u64 {
+                    if (Shared.with_mutex(stats) { mut st => st.connections_active }) >= 1 {
+                        break
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(5))
+                }
+
+                // 6 more clients burst in: 4 fill jobs_ch (cap = 1*4), at least 2 drop.
+                for _ in 0u64..6u64 {
+                    if (try std.sys.Net.connect(addr1, .None)) is .Ok(cx) {
+                        Vec.push_linear(mut held, move cx)
+                    }
+                }
+                for _ in 0u64..100u64 {
+                    if (Shared.with_mutex(stats) { mut st => st.connections_dropped }) >= 2 {
+                        break
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(5))
+                }
+
+                stop_flag.with { f => f.store(true, .Release) }
+                let to_close = std.mem.replace(mut held, Vec.new_linear<std.os.Fd>())
+                Vec.drain_with(move to_close) { move f => std.sys.Net.close_quiet(move f) }
+                std.tasks.Task.join_ok(move t_srv)
+            }
+        }
+
+        let snap = Shared.with_mutex(stats) { mut st => st }
+        assert snap.connections_dropped >= 2
+        assert snap.connections_active == 0
+    } }
+}
+
+test "proxy_prewarmer_uses_prewarm_targets_skips_full_buckets" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(64)
+        let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
+
+        let up_ch = std.sync.Channel.new<StagedUpstream>(8)
+        let peers_ch = std.sync.Channel.new<std.os.Fd>(8)
+        defer std.sync.Channel.close_drain(move up_ch) { move s => staged_close(move s) }
+        defer std.sync.Channel.close_drain(move peers_ch) { move f => std.sys.Net.close_quiet(move f) }
+        for _ in 0u64..6u64 {
+            let (uc, us) = std.sim.SimNet.pair()?
+            match up_ch.try_send(StagedUpstream { fd: uc }) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => staged_close(move item),
+            }
+            send_fd_chan(peers_ch, move us)
+        }
+
+        let (listener_fd, _) = bind_listener_with_retry("127.0.0.1", 0)?
+        let listeners = Vec.new_linear<std.os.Fd>()
+        Vec.push_linear(mut listeners, move listener_fd)
+
+        let roots = Shared.new(tls.TrustStore.new())
+        let pool = freetg.carousel.DcCarouselPool.new(freetg.carousel.CarouselConfig { pool_size: 1 }, move roots)
+        defer freetg.carousel.DcCarouselPool.close(move pool)
+        let stats = Shared.new_mutex(ServerStats {})
+        defer Shared.release_mutex(move stats)
+        let stop_flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop_flag)
+        let counters = Shared.new_mutex(DialCounters {})
+        defer Shared.release_mutex(move counters)
+
+        provide {
+            std.sys.Stdio.Null,
+            ChannelUpstreamDialer(up_ch, 1, counters),
+        } {
+            // Pre-populate DC2 control to pool_size=1 before starting serve_listeners.
+            let t_dc2 = freetg.carousel.DcTarget { dc: 2, is_test_dc: false, is_media: false }
+            assert pool.prewarm_one(t_dc2)
+            assert pool.active_idle_count() == 1
+            assert pool.prewarm_targets().len() == 4
+
+            let pool_box = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+            defer std.sync.Channel.close_drain(move pool_box) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+            send_pool_chan(pool_box, freetg.carousel.DcCarouselPool.share(pool))
+
+            let l_box = std.sync.Channel.new<Vec<std.os.Fd>>(1)
+            defer std.sync.Channel.close_drain(move l_box) { move v =>
+                Vec.drain_with(move v) { move f => std.sys.Net.close_quiet(move f) }
+            }
+            match l_box.try_send(move listeners) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => Vec.drain_with(move item) { move f => std.sys.Net.close_quiet(move f) },
+            }
+
+            scope {
+                let t_srv = fork {
+                    if (try l_box.recv()) is .Ok(ls) {
+                        if (try pool_box.recv()) is .Ok(p) {
+                            defer freetg.carousel.DcCarouselPool.release(move p)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 0, 0, .Enabled)
+                        } else {
+                            Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
+                        }
+                    }
+                }
+
+                for _ in 0u64..100u64 {
+                    if pool.active_idle_count() >= 5 {
+                        break
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(10))
+                }
+                stop_flag.with { f => f.store(true, .Release) }
+                std.tasks.Task.join_ok(move t_srv)
+            }
+
+            assert pool.active_idle_count() == 5
+            assert pool.prewarm_targets().is_empty()
+            assert pool.stats().sockets_rotated == 0
+            let c_snap = Shared.with_mutex(counters) { mut c => c }
+            assert c_snap.dials == 5
+        }
+    } }
+}

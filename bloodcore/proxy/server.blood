@@ -9,6 +9,7 @@ pub struct ServerStats {
     pub connections_total: u64 = 0
     pub connections_active: u64 = 0
     pub connections_bad: u64 = 0
+    pub connections_dropped: u64 = 0
 }
 
 /// Controls whether `serve_listeners` runs the background idle pool pre-warmer fiber.
@@ -20,7 +21,9 @@ pub enum PrewarmMode {
 
 priv const PREWARM_INTERVAL_MS: i64 = 2_000
 priv const PREWARM_POLL_MS: i64 = 50
-priv const PREWARM_BUCKET_FULL_BACKOFF_NS: u64 = 10_000_000_000
+priv const ACCEPT_POLL_TIMEOUT_NS: u64 = 250_000_000
+priv const ACCEPT_FALLBACK_SLEEP_MS: i64 = 5
+priv const MAX_SERVER_WORKERS: u64 = 512
 
 /// Formats byte counts into compact human-readable strings (`B`, `KB`, `MB`, `GB`, `TB`).
 pub fn format_human_bytes(n: u64) -> str {
@@ -101,7 +104,12 @@ pub fn format_stats_line(
 ) -> str {
     let up = format_human_bytes(pool_stats.bytes_tx)
     let down = format_human_bytes(pool_stats.bytes_rx)
-    "stats: active=${srv.connections_active} total=${srv.connections_total} bad=${srv.connections_bad} | reqs_ok=${pool_stats.requests_ok} retried=${pool_stats.requests_retried} failed=${pool_stats.requests_failed} | sockets_open=${pool_stats.sockets_opened} rotated=${pool_stats.sockets_rotated} idle=$idle_count | up=$up down=$down"
+    let dropped_part = if srv.connections_dropped > 0 {
+        " dropped=${srv.connections_dropped}"
+    } else {
+        ""
+    }
+    "stats: active=${srv.connections_active} total=${srv.connections_total} bad=${srv.connections_bad}$dropped_part | reqs_ok=${pool_stats.requests_ok} retried=${pool_stats.requests_retried} failed=${pool_stats.requests_failed} | sockets_open=${pool_stats.sockets_opened} rotated=${pool_stats.sockets_rotated} idle=$idle_count | up=$up down=$down"
 }
 
 /// Handles one accepted local Telegram TCP client socket: reads the 64-byte obfs2 handshake,
@@ -240,59 +248,18 @@ priv fn run_prewarmer(
     if cfg.pool_size == 0 {
         return
     }
-    let targets: [freetg.carousel.DcTarget; 5] = [
-        freetg.carousel.DcTarget { dc: 2, is_test_dc: false, is_media: false },
-        freetg.carousel.DcTarget { dc: 2, is_test_dc: false, is_media: true },
-        freetg.carousel.DcTarget { dc: 4, is_test_dc: false, is_media: false },
-        freetg.carousel.DcTarget { dc: 4, is_test_dc: false, is_media: true },
-        freetg.carousel.DcTarget { dc: 203, is_test_dc: false, is_media: false },
-    ]
-    let max_total = cfg.pool_size * targets.len()
-    let bucket_full_until_ns: [u64; 5] = [0; 5]
-    let cursor: u64 = 0
-    let last_idle: u64 = 0
 
     while !should_stop_prewarm(stop_flag, local_stop) {
-        let cur_idle = pool.active_idle_count()
-        if cur_idle < last_idle {
-            for i in 0u64..5u64 {
-                bucket_full_until_ns[i] = 0
+        let targets = pool.prewarm_targets()
+        for target in targets {
+            if should_stop_prewarm(stop_flag, local_stop) {
+                return
+            }
+            let parked = pool.prewarm_one(target)
+            if cfg.verbose {
+                std.sys.Stdio.eprintln("[prewarm] DC${target.dc} media=${target.is_media} parked=$parked idle=${pool.active_idle_count()}")
             }
         }
-        if cur_idle < max_total {
-            for _ in 0u64..targets.len() {
-                if should_stop_prewarm(stop_flag, local_stop) {
-                    return
-                }
-                if pool.active_idle_count() >= max_total {
-                    break
-                }
-                let idx = cursor % targets.len()
-                cursor += 1
-                let now_ns = std.sys.Clock.now()
-                if now_ns < bucket_full_until_ns[idx] {
-                    continue
-                }
-                let target = targets[idx]
-                match (try pool.connect_stream_socket(target)) {
-                    .Ok(sock) => {
-                        if should_stop_prewarm(stop_flag, local_stop) {
-                            freetg.carousel.StreamingSocket.close(move sock)
-                            return
-                        }
-                        let parked = pool.return_idle_socket(move sock, target)
-                        if !parked {
-                            bucket_full_until_ns[idx] = std.sys.Clock.now() + PREWARM_BUCKET_FULL_BACKOFF_NS
-                        }
-                        if cfg.verbose {
-                            std.sys.Stdio.eprintln("[prewarm] DC${target.dc} media=${target.is_media} parked=$parked idle=${pool.active_idle_count()}")
-                        }
-                    }
-                    .Err(_) => {}
-                }
-            }
-        }
-        last_idle = pool.active_idle_count()
 
         let elapsed_ms: i64 = 0
         while elapsed_ms < PREWARM_INTERVAL_MS {
@@ -313,6 +280,243 @@ priv fn run_prewarmer(
     }
 }
 
+priv fn compute_poll_timeout_ns(
+    last_stats_ns: u64,
+    stats_interval_secs: u64,
+    now_ns: u64,
+) -> u64 {
+    if stats_interval_secs == 0 {
+        return ACCEPT_POLL_TIMEOUT_NS
+    }
+    let next_stats_ns = last_stats_ns + stats_interval_secs * 1_000_000_000
+    if now_ns >= next_stats_ns {
+        return 0
+    }
+    let rem = next_stats_ns - now_ns
+    if rem < ACCEPT_POLL_TIMEOUT_NS { rem } else { ACCEPT_POLL_TIMEOUT_NS }
+}
+
+priv fn maybe_emit_stats(
+    mut last_stats_ns: u64,
+    stats_interval_secs: u64,
+    stats: Shared<Mutex<ServerStats>>,
+    pool: freetg.carousel.DcCarouselPool,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    if stats_interval_secs == 0 {
+        return
+    }
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= last_stats_ns + stats_interval_secs * 1_000_000_000 {
+        last_stats_ns = now_ns
+        let srv_snap = Shared.with_mutex(stats) { mut s => s }
+        let line = format_stats_line(srv_snap, pool.stats(), pool.active_idle_count())
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+priv fn accept_ready_listener(
+    listener_fd: std.os.Fd,
+    pool: freetg.carousel.DcCarouselPool,
+    jobs_ch: std.sync.Channel<ClientJob>,
+    stats: Shared<Mutex<ServerStats>>,
+    stop_flag: Shared<std.sync.Atomic<bool>>,
+    max_connections: u64,
+    mut accepted: u64,
+) -> bool needs { std.sys.Net, tls.Tls } {
+    let got_any = false
+    loop {
+        if (stop_flag.with { f => f.load(.Acquire) }) {
+            break
+        }
+        if max_connections > 0 && accepted >= max_connections {
+            break
+        }
+        match (try std.sys.Net.accept_nonblocking(listener_fd)) {
+            .Ok(client_fd) => {
+                got_any = true
+                accepted += 1
+                let job = ClientJob {
+                    client_fd,
+                    pool: freetg.carousel.DcCarouselPool.share(pool),
+                }
+                match jobs_ch.try_send(move job) {
+                    .Ok(_) => {}
+                    .Err(.Full { item }) => {
+                        Shared.with_mutex(stats) { mut st => st.connections_dropped += 1 }
+                        client_job_close(move item)
+                    }
+                    .Err(.Closed { item }) => {
+                        Shared.with_mutex(stats) { mut st => st.connections_dropped += 1 }
+                        client_job_close(move item)
+                    }
+                }
+            }
+            .Err(_) => break,
+        }
+    }
+    got_any
+}
+
+priv fn open_listener_poller(
+    listeners: Vec<std.os.Fd>,
+) -> Option<std.sys.Poller> needs { std.sys.Poll } {
+    let view_fds = Vec.view_linear(listeners)
+    if view_fds.len() == 0 {
+        return .None
+    }
+    let .Ok(poller) = (try std.sys.Poll.open()) else {
+        return .None
+    }
+    let interest = std.sys.Interest.of(.Readable)
+    for i in 0u64..view_fds.len() {
+        let tok = std.sys.Token { raw: i }
+        if (try std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(view_fds[i]), tok, interest)).is_err() {
+            let _ = (try std.sys.Poll.close(mut poller)).is_ok()
+            return .None
+        }
+    }
+    .Some(poller)
+}
+
+priv fn run_accept_loop_polled(
+    mut poller: std.sys.Poller,
+    listeners: Vec<std.os.Fd>,
+    pool: freetg.carousel.DcCarouselPool,
+    jobs_ch: std.sync.Channel<ClientJob>,
+    stats: Shared<Mutex<ServerStats>>,
+    stop_flag: Shared<std.sync.Atomic<bool>>,
+    max_connections: u64,
+    stats_interval_secs: u64,
+    mut accepted: u64,
+    mut last_stats_ns: u64,
+) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
+    defer {
+        let _ = (try std.sys.Poll.close(mut poller)).is_ok()
+    }
+    let is_sys = poller.is_system()
+    let events = Vec.with_capacity<std.sys.PollEvent>(16)
+
+    while !(stop_flag.with { f => f.load(.Acquire) }) {
+        if max_connections > 0 && accepted >= max_connections {
+            return true
+        }
+        maybe_emit_stats(mut last_stats_ns, stats_interval_secs, stats, pool)
+
+        let wait_ns = if is_sys {
+            compute_poll_timeout_ns(last_stats_ns, stats_interval_secs, std.sys.Clock.now())
+        } else {
+            0u64
+        }
+
+        let got_any = false
+        let ready_count: u64 = 0
+        match (try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))) {
+            .Ok(n) => {
+                ready_count = n
+                if n > 0 {
+                    let view_fds = Vec.view_linear(listeners)
+                    for i in 0u64..events.len() {
+                        let idx = events[i].token.raw
+                        if idx < view_fds.len() {
+                            if accept_ready_listener(
+                                view_fds[idx],
+                                pool,
+                                jobs_ch,
+                                stats,
+                                stop_flag,
+                                max_connections,
+                                mut accepted,
+                            ) {
+                                got_any = true
+                            }
+                        }
+                    }
+                }
+            }
+            .Err(e) => {
+                let retryable = match e.kind {
+                    .TimedOut => true,
+                    .WouldBlock => true,
+                    .Other { code } => code == std.os.EINTR || code == 10004,
+                    _ => false,
+                }
+                if !retryable {
+                    return false
+                }
+            }
+        }
+
+        maybe_emit_stats(mut last_stats_ns, stats_interval_secs, stats, pool)
+
+        let need_yield = (!is_sys && !got_any) || (is_sys && ready_count > 0 && !got_any)
+        if need_yield {
+            if max_connections > 0 && accepted >= max_connections {
+                return true
+            }
+            let slept = try {
+                std.tasks.sleep(std.time.millis(ACCEPT_FALLBACK_SLEEP_MS))?
+                true
+            } catch {
+                std.tasks.Cancelled {} => false
+            }
+            if !slept {
+                return true
+            }
+        }
+    }
+    true
+}
+
+priv fn run_accept_loop_fallback(
+    listeners: Vec<std.os.Fd>,
+    pool: freetg.carousel.DcCarouselPool,
+    jobs_ch: std.sync.Channel<ClientJob>,
+    stats: Shared<Mutex<ServerStats>>,
+    stop_flag: Shared<std.sync.Atomic<bool>>,
+    max_connections: u64,
+    stats_interval_secs: u64,
+    mut accepted: u64,
+    mut last_stats_ns: u64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
+    while !(stop_flag.with { f => f.load(.Acquire) }) {
+        if max_connections > 0 && accepted >= max_connections {
+            break
+        }
+        let got_any = false
+        let view_fds = Vec.view_linear(listeners)
+        for i in 0u64..view_fds.len() {
+            if max_connections > 0 && accepted >= max_connections {
+                break
+            }
+            if accept_ready_listener(
+                view_fds[i],
+                pool,
+                jobs_ch,
+                stats,
+                stop_flag,
+                max_connections,
+                mut accepted,
+            ) {
+                got_any = true
+            }
+        }
+
+        maybe_emit_stats(mut last_stats_ns, stats_interval_secs, stats, pool)
+
+        if !got_any {
+            let slept = try {
+                std.tasks.sleep(std.time.millis(ACCEPT_FALLBACK_SLEEP_MS))?
+                true
+            } catch {
+                std.tasks.Cancelled {} => false
+            }
+            if !slept {
+                break
+            }
+        }
+    }
+}
+
 /// Runs the local MTProto TCP proxy accept loop on `listeners` until `stop_flag` is set
 /// (or `max_connections` has been accepted when `max_connections > 0`).
 ///
@@ -329,9 +533,15 @@ pub fn serve_listeners(
     max_connections: u64,
     stats_interval_secs: u64,
     prewarm_mode: PrewarmMode,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
     defer Vec.drain_with(move listeners) { move fd => std.sys.Net.close_quiet(move fd) }
-    let workers = if worker_count == 0 { 1 } else if worker_count > 64 { 64 } else { worker_count }
+    let workers = if worker_count == 0 {
+        1
+    } else if worker_count > MAX_SERVER_WORKERS {
+        MAX_SERVER_WORKERS
+    } else {
+        worker_count
+    }
 
     let jobs_ch = std.sync.Channel.new<ClientJob>(workers * 4)
     defer std.sync.Channel.close_drain(move jobs_ch) { move job => client_job_close(move job) }
@@ -368,55 +578,33 @@ pub fn serve_listeners(
             Vec.push_linear(mut prewarm_tasks, move pt)
         }
 
-        while !(stop_flag.with { f => f.load(.Acquire) }) {
-            if max_connections > 0 && accepted >= max_connections {
-                break
-            }
-            let got_any = false
-            let view_fds = Vec.view_linear(listeners)
-            for i in 0u64..view_fds.len() {
-                if max_connections > 0 && accepted >= max_connections {
-                    break
-                }
-                match (try std.sys.Net.accept_nonblocking(view_fds[i])) {
-                    .Ok(client_fd) => {
-                        got_any = true
-                        accepted += 1
-                        let job = ClientJob {
-                            client_fd,
-                            pool: freetg.carousel.DcCarouselPool.share(pool),
-                        }
-                        match jobs_ch.try_send(move job) {
-                            .Ok(_) => {}
-                            .Err(.Full { item }) => client_job_close(move item),
-                            .Err(.Closed { item }) => client_job_close(move item),
-                        }
-                    }
-                    .Err(_) => {}
-                }
-            }
-
-            if stats_interval_secs > 0 {
-                let now_ns = std.sys.Clock.now()
-                if now_ns >= last_stats_ns + stats_interval_secs * 1_000_000_000 {
-                    last_stats_ns = now_ns
-                    let srv_snap = Shared.with_mutex(stats) { mut s => s }
-                    let line = format_stats_line(srv_snap, pool.stats(), pool.active_idle_count())
-                    std.sys.Stdio.eprintln(line)
-                }
-            }
-
-            if !got_any {
-                let slept = try {
-                    std.tasks.sleep(std.time.millis(5))?
-                    true
-                } catch {
-                    std.tasks.Cancelled {} => false
-                }
-                if !slept {
-                    break
-                }
-            }
+        let need_fallback = match move open_listener_poller(listeners) {
+            .Some(poller) => !run_accept_loop_polled(
+                mut poller,
+                listeners,
+                pool,
+                jobs_ch,
+                stats,
+                stop_flag,
+                max_connections,
+                stats_interval_secs,
+                mut accepted,
+                mut last_stats_ns,
+            ),
+            .None => true,
+        }
+        if need_fallback {
+            run_accept_loop_fallback(
+                listeners,
+                pool,
+                jobs_ch,
+                stats,
+                stop_flag,
+                max_connections,
+                stats_interval_secs,
+                mut accepted,
+                mut last_stats_ns,
+            )
         }
 
         prewarm_stop.store(true, .Release)
