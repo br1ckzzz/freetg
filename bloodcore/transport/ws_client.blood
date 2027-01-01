@@ -31,6 +31,7 @@ pub struct WsConnectConfig {
     pub is_cf_direct: bool
     pub use_tls: bool
     pub frag_tls: bool
+    pub frag_strategy: TlsFragStrategy = .None
     pub timeout_ms: u64
 }
 
@@ -157,12 +158,19 @@ pub fn WsStream.connect(
 ) -> WsStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
     let deadline_ns = deadline_from_timeout_ms(cfg.timeout_ms)
     let stream = if cfg.use_tls {
-        TransportStream.connect_tls_deadline(
+        let strategy = if cfg.frag_strategy != .None {
+            cfg.frag_strategy
+        } else if cfg.frag_tls {
+            TlsFragStrategy.SniSplit
+        } else {
+            TlsFragStrategy.None
+        }
+        TransportStream.connect_tls_strategy_deadline(
             cfg.ip,
             cfg.port,
             cfg.sni_host,
             roots,
-            cfg.frag_tls,
+            strategy,
             deadline_ns,
         )?
     } else {

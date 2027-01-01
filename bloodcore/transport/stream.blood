@@ -106,6 +106,80 @@ priv fn sleep_bounded(
     }
 }
 
+/// User-space TLS ClientHello anti-DPI fragmentation strategy.
+@derive(Copy, Eq, Show)
+pub enum TlsFragStrategy {
+    None,
+    SniSplit,
+    RecordSplit2,
+    MultiCutSni,
+}
+
+/// Splits a single TLS Handshake record (`0x16`) into two valid TLS Handshake records carrying
+/// identical version bytes: the first with `split_at` payload bytes and the second with the rest.
+pub fn split_tls_record_into_two(record: [u8], split_at: u64) -> Option<Vec<u8>> {
+    if record.len() < 5 || record[0] != 0x16 {
+        return .None
+    }
+    let rec_len = (record[3].to_u64() << 8) | record[4].to_u64()
+    if 5 + rec_len != record.len() {
+        return .None
+    }
+    if split_at == 0 || split_at >= rec_len {
+        return .None
+    }
+    let rem = rec_len - split_at
+    let out = std.bytes.Bytes.with_capacity(record.len() + 5)
+    out.push_byte(0x16)
+    out.push_byte(record[1])
+    out.push_byte(record[2])
+    out.push_u16_be(split_at.to_u16())
+    out.push_bytes(record[5..5 + split_at])
+    out.push_byte(0x16)
+    out.push_byte(record[1])
+    out.push_byte(record[2])
+    out.push_u16_be(rem.to_u16())
+    out.push_bytes(record[5 + split_at..record.len()])
+    .Some(out.into_vec())
+}
+
+/// Computes strictly ascending TCP-segment split offsets inside `(0, record.len())` for a TLS
+/// Handshake record (`0x16`): right after the 5-byte TLS record header (`5`), right before the
+/// SNI bytes (if found and `> 5`), and in the middle of the SNI (`sni_pos + max(2, sni.len()/2)`).
+pub fn multi_cut_sni_offsets(record: [u8], sni: str) -> Vec<u64> {
+    let cuts: Vec<u64> = []
+    if record.len() <= 5 || record[0] != 0x16 {
+        return cuts
+    }
+    cuts.push(5)
+    let last: u64 = 5
+    let payload = record[5..record.len()]
+    if !sni.is_empty() {
+        let pos = std.bytes.find(payload, 0, payload.len(), sni)
+        if pos < payload.len() {
+            let sni_start = 5 + pos
+            if sni_start > last && sni_start < record.len() {
+                cuts.push(sni_start)
+                last = sni_start
+            }
+            let half = sni.len() / 2
+            let step = if half > 2 { half } else { 2 }
+            let sni_mid = sni_start + step
+            if sni_mid > last && sni_mid < record.len() {
+                cuts.push(sni_mid)
+            }
+            return cuts
+        }
+    }
+    let half = payload.len() / 2
+    let step = if half > 2 { half } else { 2 }
+    let fb_mid = 5 + step
+    if fb_mid > last && fb_mid < record.len() {
+        cuts.push(fb_mid)
+    }
+    cuts
+}
+
 /// Computes the TCP-segment split offset for a TLS ClientHello record (`0x16 ...`) so the
 /// SNI hostname is split across two TCP segments while keeping one valid TLS record.
 ///
@@ -260,22 +334,55 @@ priv fn flush_client_hello(
     fd: std.os.Fd,
     mut tx: Vec<u8>,
     sni: str,
-    frag_tls: bool,
+    strategy: TlsFragStrategy,
     deadline_ns: Option<u64>,
 ) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { TransportError } {
     if tx.is_empty() {
         return
     }
-    if frag_tls {
-        if split_client_hello_around_sni(tx.view_of(), sni) is .Some(cut) {
-            send_fd_all_deadline(fd, tx.view_of()[0..cut], deadline_ns)?
-            sleep_bounded(2_000_000, deadline_ns)?
-            send_fd_all_deadline(fd, tx.view_of()[cut..tx.len()], deadline_ns)?
-            tx.clear()
-            return
+    match strategy {
+        .None => {
+            send_fd_all_deadline(fd, tx.view_of(), deadline_ns)?
+        }
+        .SniSplit => {
+            if split_client_hello_around_sni(tx.view_of(), sni) is .Some(cut) {
+                send_fd_all_deadline(fd, tx.view_of()[0..cut], deadline_ns)?
+                sleep_bounded(2_000_000, deadline_ns)?
+                send_fd_all_deadline(fd, tx.view_of()[cut..tx.len()], deadline_ns)?
+            } else {
+                send_fd_all_deadline(fd, tx.view_of(), deadline_ns)?
+            }
+        }
+        .RecordSplit2 => {
+            if split_tls_record_into_two(tx.view_of(), 2) is .Some(two_recs) {
+                let first_end: u64 = 7
+                send_fd_all_deadline(fd, two_recs.view_of()[0..first_end], deadline_ns)?
+                sleep_bounded(2_000_000, deadline_ns)?
+                send_fd_all_deadline(fd, two_recs.view_of()[first_end..two_recs.len()], deadline_ns)?
+            } else {
+                send_fd_all_deadline(fd, tx.view_of(), deadline_ns)?
+            }
+        }
+        .MultiCutSni => {
+            let cuts = multi_cut_sni_offsets(tx.view_of(), sni)
+            if cuts.is_empty() {
+                send_fd_all_deadline(fd, tx.view_of(), deadline_ns)?
+            } else {
+                let prev: u64 = 0
+                for i in 0u64..cuts.len() {
+                    let cut = cuts[i]
+                    if cut > prev && cut < tx.len() {
+                        send_fd_all_deadline(fd, tx.view_of()[prev..cut], deadline_ns)?
+                        sleep_bounded(2_000_000, deadline_ns)?
+                        prev = cut
+                    }
+                }
+                if prev < tx.len() {
+                    send_fd_all_deadline(fd, tx.view_of()[prev..tx.len()], deadline_ns)?
+                }
+            }
         }
     }
-    send_fd_all_deadline(fd, tx.view_of(), deadline_ns)?
     tx.clear()
 }
 
@@ -351,13 +458,13 @@ pub fn TransportStream.wrap_tls(
 }
 
 /// Performs a TLS 1.3 client handshake over an already-connected `fd`, bounded by an optional
-/// monotonic `deadline_ns` (`std.sys.Clock.now()`). Sets `fd` non-blocking while running the
-/// deadline-bounded handshake loop.
-pub fn TransportStream.wrap_tls_deadline(
+/// monotonic `deadline_ns` (`std.sys.Clock.now()`), using the given `TlsFragStrategy`.
+/// Sets `fd` non-blocking while running the deadline-bounded handshake loop.
+pub fn TransportStream.wrap_tls_strategy_deadline(
     move fd: std.os.Fd,
     sni_host: str,
     roots: Shared<tls.TrustStore>,
-    frag_tls: bool,
+    strategy: TlsFragStrategy,
     deadline_ns: Option<u64>,
 ) -> TransportStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
     errdefer std.sys.Net.close_quiet(move fd)
@@ -406,7 +513,7 @@ pub fn TransportStream.wrap_tls_deadline(
         }
 
         if first_flight {
-            flush_client_hello(fd, mut tx_cipher, sni_host, frag_tls, deadline_ns)?
+            flush_client_hello(fd, mut tx_cipher, sni_host, strategy, deadline_ns)?
             first_flight = false
         } else if !tx_cipher.is_empty() {
             send_fd_all_deadline(fd, tx_cipher.view_of(), deadline_ns)?
@@ -447,6 +554,54 @@ pub fn TransportStream.wrap_tls_deadline(
     }
 }
 
+/// Performs a TLS 1.3 client handshake over an already-connected `fd`, bounded by an optional
+/// monotonic `deadline_ns` (`std.sys.Clock.now()`). Sets `fd` non-blocking while running the
+/// deadline-bounded handshake loop.
+pub fn TransportStream.wrap_tls_deadline(
+    move fd: std.os.Fd,
+    sni_host: str,
+    roots: Shared<tls.TrustStore>,
+    frag_tls: bool,
+    deadline_ns: Option<u64>,
+) -> TransportStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    let strategy = if frag_tls { TlsFragStrategy.SniSplit } else { TlsFragStrategy.None }
+    TransportStream.wrap_tls_strategy_deadline(move fd, sni_host, roots, strategy, deadline_ns)?
+}
+
+/// Dials TCP to `(ip, port)` and establishes a TLS 1.3 stream for `sni_host`,
+/// bounded end-to-end by an optional monotonic `deadline_ns` (`std.sys.Clock.now()`),
+/// applying the requested `TlsFragStrategy`.
+pub fn TransportStream.connect_tls_strategy_deadline(
+    ip: str,
+    port: u16,
+    sni_host: str,
+    roots: Shared<tls.TrustStore>,
+    strategy: TlsFragStrategy,
+    deadline_ns: Option<u64>,
+) -> TransportStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    let addr = try { std.sys.SocketAddr.parse_ip(ip, port)? } catch {
+        std.Malformed { .. } => fail .BadAddress { addr: "$ip:$port" }
+    }
+    let timeout = remaining_timespec(deadline_ns)?
+    let fd = try { std.sys.Net.connect(addr, timeout)? } catch {
+        e => fail map_io_err(e)
+    }
+    match deadline_ns {
+        .Some(_) => TransportStream.wrap_tls_strategy_deadline(move fd, sni_host, roots, strategy, deadline_ns)?,
+        .None => match strategy {
+            .None => TransportStream.wrap_tls(move fd, sni_host, roots, false)?,
+            .SniSplit => TransportStream.wrap_tls(move fd, sni_host, roots, true)?,
+            .RecordSplit2 | .MultiCutSni => TransportStream.wrap_tls_strategy_deadline(
+                move fd,
+                sni_host,
+                roots,
+                strategy,
+                .None,
+            )?,
+        },
+    }
+}
+
 /// Dials TCP to `(ip, port)` and establishes a TLS 1.3 stream for `sni_host`,
 /// sharing `timeout_ms` across TCP connect and TLS handshake.
 pub fn TransportStream.connect_tls(
@@ -471,17 +626,8 @@ pub fn TransportStream.connect_tls_deadline(
     frag_tls: bool,
     deadline_ns: Option<u64>,
 ) -> TransportStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
-    let addr = try { std.sys.SocketAddr.parse_ip(ip, port)? } catch {
-        std.Malformed { .. } => fail .BadAddress { addr: "$ip:$port" }
-    }
-    let timeout = remaining_timespec(deadline_ns)?
-    let fd = try { std.sys.Net.connect(addr, timeout)? } catch {
-        e => fail map_io_err(e)
-    }
-    match deadline_ns {
-        .Some(_) => TransportStream.wrap_tls_deadline(move fd, sni_host, roots, frag_tls, deadline_ns)?,
-        .None => TransportStream.wrap_tls(move fd, sni_host, roots, frag_tls)?,
-    }
+    let strategy = if frag_tls { TlsFragStrategy.SniSplit } else { TlsFragStrategy.None }
+    TransportStream.connect_tls_strategy_deadline(ip, port, sni_host, roots, strategy, deadline_ns)?
 }
 
 /// Borrows the underlying OS socket descriptor for `std.sys.Poll` registration.

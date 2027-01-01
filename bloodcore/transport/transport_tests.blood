@@ -1569,3 +1569,617 @@ test "simnet_borrow_fd_poll_and_tls_has_buffered_rx" {
         }
     }
 }
+
+test "split_tls_record_into_two_valid_and_invalid_cases" {
+    let payload = b"client_hello_handshake_payload_with_extensions_0123456789"
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(0x16)
+    rec.push_byte(0x03)
+    rec.push_byte(0x01)
+    rec.push_u16_be(payload.len().to_u16())
+    rec.push_bytes(payload)
+
+    // Split at 2 bytes
+    let .Some(split2) = split_tls_record_into_two(rec.view_of(), 2) else {
+        assert false
+        return
+    }
+    assert split2.len() == rec.len() + 5
+    assert split2[0] == 0x16 && split2[1] == 0x03 && split2[2] == 0x01
+    let len1 = (split2[3].to_u64() << 8) | split2[4].to_u64()
+    assert len1 == 2
+    let r2_off = 5 + len1
+    assert split2[r2_off] == 0x16 && split2[r2_off + 1] == 0x03 && split2[r2_off + 2] == 0x01
+    let len2 = (split2[r2_off + 3].to_u64() << 8) | split2[r2_off + 4].to_u64()
+    assert len2 == payload.len() - 2
+    assert r2_off + 5 + len2 == split2.len()
+
+    let reassembled = std.bytes.Bytes.new()
+    reassembled.push_bytes(split2.view_of()[5..5 + len1])
+    reassembled.push_bytes(split2.view_of()[r2_off + 5..split2.len()])
+    assert reassembled.view_of().eq(payload)
+
+    // Split at middle offset
+    let .Some(split_mid) = split_tls_record_into_two(rec.view_of(), 17) else {
+        assert false
+        return
+    }
+    assert split_mid.len() == rec.len() + 5
+    let m1 = (split_mid[3].to_u64() << 8) | split_mid[4].to_u64()
+    let m2 = (split_mid[5 + m1 + 3].to_u64() << 8) | split_mid[5 + m1 + 4].to_u64()
+    assert m1 == 17 && m2 == payload.len() - 17
+
+    // Invalid cases return .None
+    assert split_tls_record_into_two(rec.view_of(), 0).is_none()
+    assert split_tls_record_into_two(rec.view_of(), payload.len()).is_none()
+    assert split_tls_record_into_two(rec.view_of(), payload.len() + 1).is_none()
+    assert split_tls_record_into_two([0x16, 0x03, 0x01, 0x00], 1).is_none()
+    assert split_tls_record_into_two([0x17, 0x03, 0x01, 0x00, 0x04, 1, 2, 3, 4], 2).is_none()
+
+    // Record with trailing bytes (5 + rec_len != record.len()) returns .None
+    let bad_len = std.bytes.Bytes.new()
+    bad_len.push_bytes(rec.view_of())
+    bad_len.push_byte(0xff)
+    assert split_tls_record_into_two(bad_len.view_of(), 2).is_none()
+}
+
+test "multi_cut_sni_offsets_strictly_ascending_around_sni" {
+    let sni = "kws2.web.telegram.org"
+    let rec = std.bytes.Bytes.new()
+    rec.push_bytes([0x16, 0x03, 0x01, 0x00, 0x3f])
+    rec.push_bytes(b"prefix_bytes_before_sni_")
+    rec.push_str(sni)
+    rec.push_bytes(b"_suffix_extensions")
+
+    let cuts = multi_cut_sni_offsets(rec.view_of(), sni)
+    assert cuts.len() == 3
+    // 5 (after TLS header), 29 (before SNI), 39 (middle of SNI: 29 + 21/2)
+    assert cuts[0] == 5 && cuts[1] == 29 && cuts[2] == 39
+
+    // Strictly ascending inside (0, rec.len()) and no segment contains intact SNI
+    let prev: u64 = 0
+    for i in 0u64..cuts.len() {
+        let c = cuts[i]
+        assert c > prev && c < rec.len()
+        let seg = rec.view_range(prev, c)
+        assert std.bytes.find(seg, 0, seg.len(), sni) == seg.len()
+        prev = c
+    }
+    let tail = rec.view_range(prev, rec.len())
+    assert std.bytes.find(tail, 0, tail.len(), sni) == tail.len()
+
+    // SNI at offset 5 (pos == 0) does not duplicate 5
+    let rec_at5 = std.bytes.Bytes.new()
+    rec_at5.push_bytes([0x16, 0x03, 0x01, 0x00, 0x1a])
+    rec_at5.push_str(sni)
+    rec_at5.push_bytes(b"_tail")
+    let cuts_at5 = multi_cut_sni_offsets(rec_at5.view_of(), sni)
+    assert cuts_at5.len() == 2 && cuts_at5[0] == 5 && cuts_at5[1] == 15
+
+    // Fallback when SNI absent still produces strictly ascending offsets
+    let fb = multi_cut_sni_offsets(rec.view_of(), "absent.example")
+    assert fb.len() == 2 && fb[0] == 5 && fb[1] > 5 && fb[1] < rec.len()
+
+    // Non-TLS or too-short returns empty
+    assert multi_cut_sni_offsets(b"GET / HTTP/1.1\r\n", sni).is_empty()
+    assert multi_cut_sni_offsets([0x16, 0x03, 0x01, 0x00, 0x00], sni).is_empty()
+}
+
+priv fn make_test_tls_server(
+    host: str,
+    ca_key: [u8; 32],
+    leaf_key: [u8; 32],
+    serial_seed: u8,
+) -> tls.Server needs { tls.Tls } fails { TransportError } {
+    let not_before = try { std.time.parse_rfc3339("1970-01-01T00:00:00Z")? } catch {
+        std.Malformed { .. } => fail .Tls { detail: "bad test cert not_before" }
+    }
+    let not_after = try { std.time.parse_rfc3339("2030-01-01T00:00:00Z")? } catch {
+        std.Malformed { .. } => fail .Tls { detail: "bad test cert not_after" }
+    }
+    let validity = tls.CertValidity { not_before, not_after }
+    let ca_der = try {
+        tls.cert_ca_p256(tls.CertAuthority {
+            common_name: "FreeTG Test CA",
+            key: ca_key,
+            serial: [serial_seed; 16],
+            validity,
+        })?
+    } catch {
+        e => fail .Tls { detail: "cert_ca: $e" }
+    }
+    let leaf_der = try {
+        tls.cert_leaf_p256(host, validity, ca_der, ca_key, leaf_key, [serial_seed + 1; 16])?
+    } catch {
+        e => fail .Tls { detail: "cert_leaf: $e" }
+    }
+    let srv_key = try { tls.ServerKey.p256(leaf_key)? } catch {
+        e => fail .Tls { detail: "server_key: $e" }
+    }
+    let srv_cfg = tls.ServerConfig {
+        identities: [tls.ServerIdentity {
+            chain: [leaf_der],
+            key: srv_key,
+            names: [host.clone()],
+        }],
+        fallback: .Some(0),
+        alpn: [],
+        suites: [],
+        groups: [],
+    }
+    try { tls.Tls.open_server(move srv_cfg)? } catch {
+        _ => fail .Tls { detail: "open_server failed" }
+    }
+}
+
+priv fn run_mock_tls13_antidpi_echo_server(
+    ch: std.sync.Channel<std.os.Fd>,
+    host: str,
+    ca_key: [u8; 32],
+    leaf_key: [u8; 32],
+    expect_record_split2: bool,
+    verified_wire: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    let server_fd = take_fd_from_channel(ch)?
+    defer std.sys.Net.close_quiet(move server_fd)
+
+    let tls_server = make_test_tls_server(host, ca_key, leaf_key, 11)?
+    defer tls.Tls.close_server(move tls_server)
+
+    let srv_conn = try { tls.Tls.accept(tls_server, [0x77; 32])? } catch {
+        e => fail map_tls_err(e)
+    }
+    defer tls.Tls.close(move srv_conn)
+
+    let rx: Vec<u8> = []
+    let tx: Vec<u8> = []
+    let tmp = std.bytes.Bytes.new()
+
+    if expect_record_split2 {
+        // First TCP segment must be a complete 7-byte TLS Handshake record (5-byte hdr + 2-byte payload)
+        let n1 = recv_fd_into(server_fd, mut tmp, 16_384)?
+        let r1_ok = n1 == 7
+            && tmp.byte(0) == 0x16
+            && (((tmp.byte(3).to_u64() << 8) | tmp.byte(4).to_u64()) == 2)
+        rx.push_bytes(tmp.view_of())
+
+        // Second TCP segment must be the second TLS Handshake record carrying the rest of ClientHello
+        tmp.clear()
+        let n2 = recv_fd_into(server_fd, mut tmp, 16_384)?
+        let r2_len = if n2 >= 5 { (tmp.byte(3).to_u64() << 8) | tmp.byte(4).to_u64() } else { 0 }
+        let r2_ok = n2 > 5 && tmp.byte(0) == 0x16 && 5 + r2_len == n2
+        rx.push_bytes(tmp.view_of())
+        if r1_ok && r2_ok {
+            verified_wire.store(true, .Release)
+        }
+    } else {
+        // MultiCutSni: first TCP segment must be the 5-byte TLS record header, followed by >= 2 more segments,
+        // and no single segment contains the full SNI string intact.
+        let seg_count: u64 = 0
+        let first_was_5 = false
+        let saw_intact_sni = false
+        let expected_total: u64 = 0
+        while expected_total == 0 || rx.len() < expected_total {
+            tmp.clear()
+            let got = recv_fd_into(server_fd, mut tmp, 16_384)?
+            if got == 0 {
+                fail .UnexpectedEof
+            }
+            if seg_count == 0 {
+                first_was_5 = got == 5 && tmp.byte(0) == 0x16
+                if got >= 5 {
+                    expected_total = 5 + ((tmp.byte(3).to_u64() << 8) | tmp.byte(4).to_u64())
+                }
+            }
+            if std.bytes.find(tmp.view_of(), 0, tmp.len(), host) < tmp.len() {
+                saw_intact_sni = true
+            }
+            seg_count += 1
+            rx.push_bytes(tmp.view_of())
+        }
+        if first_was_5 && seg_count >= 3 && !saw_intact_sni {
+            verified_wire.store(true, .Release)
+        }
+    }
+
+    // Complete TLS 1.3 handshake
+    for _ in 0u64..32u64 {
+        let st = try { tls.Tls.step(srv_conn, mut rx, mut tx)? } catch {
+            e => fail map_tls_err(e)
+        }
+        if !tx.is_empty() {
+            send_fd_all(server_fd, tx.view_of())?
+            tx.clear()
+        }
+        if st is .ServerEstablished { .. } {
+            break
+        }
+        tmp.clear()
+        let got = recv_fd_into(server_fd, mut tmp, 16_384)?
+        if got == 0 {
+            fail .UnexpectedEof
+        }
+        rx.push_bytes(tmp.view_of())
+    }
+
+    // Read encrypted "ping" from client and reply "pong"
+    let plain_rx = std.bytes.Bytes.new()
+    let open_tmp: Vec<u8> = []
+    while plain_rx.len() < 4 {
+        open_tmp.clear()
+        let o = try { tls.Tls.open_record(srv_conn, mut rx, mut open_tmp, mut tx)? } catch {
+            e => fail map_tls_err(e)
+        }
+        if !tx.is_empty() { send_fd_all(server_fd, tx.view_of())?; tx.clear() }
+        match o {
+            .Data => plain_rx.push_bytes(open_tmp.view_of()),
+            .Handled => {}
+            .PeerClosed => break,
+            .NeedMore => {
+                tmp.clear()
+                let got = recv_fd_into(server_fd, mut tmp, 16_384)?
+                if got == 0 { fail .UnexpectedEof }
+                rx.push_bytes(tmp.view_of())
+            }
+        }
+    }
+    assert plain_rx.view_of().eq(b"ping")
+    try { tls.Tls.seal(srv_conn, b"pong", mut tx)? } catch {
+        e => fail map_tls_err(e)
+    }
+    send_fd_all(server_fd, tx.view_of())?
+    tx.clear()
+}
+
+test "simhost_tls13_record_split2_and_multi_cut_sni_handshakes" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        std.tasks.Tasks.Deterministic,
+        VmTls(),
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(301)
+        let host = "antidpi.example.test"
+        let validity = tls.CertValidity {
+            not_before: std.time.parse_rfc3339("1970-01-01T00:00:00Z")?,
+            not_after: std.time.parse_rfc3339("2030-01-01T00:00:00Z")?,
+        }
+        let ca_key: [u8; 32] = [0x31; 32]
+        let leaf_key: [u8; 32] = [0x42; 32]
+        let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+            common_name: "FreeTG Test CA",
+            key: ca_key,
+            serial: [11; 16],
+            validity,
+        })?
+        let store = tls.TrustStore.new()
+        store.insert_der(ca_der)?
+        let roots = Shared.new(move store)
+        defer Shared.release(move roots)
+
+        // Strategy 1: RecordSplit2
+        let (c1, s1) = std.sim.SimNet.pair()?
+        let ch1 = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move ch1) { move fd => std.sys.Net.close_quiet(move fd) }
+        send_fd_to_channel(ch1, move s1)
+        let verified_rs2 = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let srv1 = fork {
+                run_mock_tls13_antidpi_echo_server(ch1, host, ca_key, leaf_key, true, verified_rs2)?
+            }
+            errdefer std.tasks.Task.cancel(move srv1)
+
+            let t0 = std.sys.Clock.now()
+            let dl = deadline_from_timeout_ms(2000)
+            let stream1 = TransportStream.wrap_tls_strategy_deadline(
+                move c1,
+                host,
+                roots,
+                .RecordSplit2,
+                dl,
+            )?
+            defer TransportStream.close(move stream1)
+            assert std.sys.Clock.now() >= t0 + 2_000_000
+
+            stream1.write_all_deadline(b"ping", dl)?
+            let resp1 = std.bytes.Bytes.new()
+            let got1 = stream1.read_into_deadline(mut resp1, 64, dl)?
+            assert got1 == 4 && resp1.view_of().eq(b"pong")
+            let r1 = std.tasks.Task.join(move srv1)
+            assert r1.is_ok()
+        }
+        assert verified_rs2.load(.Acquire)
+
+        // Strategy 2: MultiCutSni
+        let (c2, s2) = std.sim.SimNet.pair()?
+        let ch2 = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move ch2) { move fd => std.sys.Net.close_quiet(move fd) }
+        send_fd_to_channel(ch2, move s2)
+        let verified_mc = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let srv2 = fork {
+                run_mock_tls13_antidpi_echo_server(ch2, host, ca_key, leaf_key, false, verified_mc)?
+            }
+            errdefer std.tasks.Task.cancel(move srv2)
+
+            let t1 = std.sys.Clock.now()
+            let dl2 = deadline_from_timeout_ms(2000)
+            let stream2 = TransportStream.wrap_tls_strategy_deadline(
+                move c2,
+                host,
+                roots,
+                .MultiCutSni,
+                dl2,
+            )?
+            defer TransportStream.close(move stream2)
+            assert std.sys.Clock.now() >= t1 + 6_000_000
+
+            stream2.write_all_deadline(b"ping", dl2)?
+            let resp2 = std.bytes.Bytes.new()
+            let got2 = stream2.read_into_deadline(mut resp2, 64, dl2)?
+            assert got2 == 4 && resp2.view_of().eq(b"pong")
+            let r2 = std.tasks.Task.join(move srv2)
+            assert r2.is_ok()
+        }
+        assert verified_mc.load(.Acquire)
+    } }
+}
+
+test "parse_http_get_response_content_length_chunked_close_and_errors" {
+    // 1. Content-Length (exact slice, ignores trailing bytes beyond Content-Length)
+    let raw_cl = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nhello worldEXTRA"
+    let (st_cl, body_cl) = parse_http_get_response(raw_cl)?
+    assert st_cl == 200 && body_cl == "hello world"
+
+    // 2. Transfer-Encoding: chunked (multi-chunk, hex case + extension)
+    let raw_ch = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\nA\r\n bloodcore\r\n0\r\n\r\n"
+    let (st_ch, body_ch) = parse_http_get_response(raw_ch)?
+    assert st_ch == 200 && body_ch == "hello bloodcore"
+
+    // 3. Connection-close delimited (no Content-Length or Transfer-Encoding)
+    let raw_close = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nplain-close-body"
+    let (st_close, body_close) = parse_http_get_response(raw_close)?
+    assert st_close == 200 && body_close == "plain-close-body"
+
+    // 4. Non-200 status preserves status code and body
+    let raw_404 = b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found"
+    let (st_404, body_404) = parse_http_get_response(raw_404)?
+    assert st_404 == 404 && body_404 == "not found"
+
+    // 5. Cap errors (> MAX_HTTP_GET_BODY)
+    let raw_huge_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 300000\r\n\r\nabc"
+    assert (try parse_http_get_response(raw_huge_cl)) is .Err(.HttpMalformed { .. })
+
+    let big_close = std.bytes.Bytes.with_capacity(MAX_HTTP_GET_BODY + 64)
+    big_close.push_str("HTTP/1.1 200 OK\r\n\r\n")
+    for _ in 0u64..(MAX_HTTP_GET_BODY + 1) { big_close.push_byte('x') }
+    assert (try parse_http_get_response(big_close.view_of())) is .Err(.HttpMalformed { .. })
+
+    let raw_huge_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n40001\r\n"
+    assert (try parse_http_get_response(raw_huge_chunk)) is .Err(.HttpMalformed { .. })
+
+    // 6. Truncated Content-Length body -> UnexpectedEof
+    let raw_trunc = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort"
+    assert (try parse_http_get_response(raw_trunc)) is .Err(.UnexpectedEof)
+
+    // 7. Missing header terminator & oversized headers
+    assert (try parse_http_get_response(b"HTTP/1.1 200 OK\r\n")) is .Err(.HttpMalformed { .. })
+    let huge_hdr: Vec<u8> = Vec.filled(MAX_HTTP_HEADER + 8, 'A')
+    assert (try parse_http_get_response(huge_hdr)) is .Err(.HttpHeaderTooLarge)
+}
+
+priv fn accept_fd(
+    listener: std.os.Fd,
+) -> std.os.Fd needs { std.sys.Net, std.tasks.Tasks } fails { TransportError } {
+    loop {
+        match move try std.sys.Net.accept(listener) {
+            .Ok(fd) => return fd,
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    try { std.tasks.sleep(std.time.millis(1))? } catch {
+                        std.tasks.Cancelled {} => fail .Closed
+                    }
+                    continue
+                }
+                fail map_io_err(e)
+            }
+        }
+    }
+}
+
+priv fn serve_one_https_get(
+    listener: std.os.Fd,
+    tls_server: tls.Server,
+    seed_byte: u8,
+    expected_req_substr: str,
+    http_reply: str,
+) needs { std.sys.Net, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    let client_fd = accept_fd(listener)?
+    defer std.sys.Net.close_quiet(move client_fd)
+
+    let srv_conn = try { tls.Tls.accept(tls_server, [seed_byte; 32])? } catch {
+        e => fail map_tls_err(e)
+    }
+    defer tls.Tls.close(move srv_conn)
+
+    let rx: Vec<u8> = []
+    let tx: Vec<u8> = []
+    let tmp = std.bytes.Bytes.new()
+
+    for _ in 0u64..32u64 {
+        let st = try { tls.Tls.step(srv_conn, mut rx, mut tx)? } catch {
+            e => fail map_tls_err(e)
+        }
+        if !tx.is_empty() {
+            send_fd_all(client_fd, tx.view_of())?
+            tx.clear()
+        }
+        if st is .ServerEstablished { .. } {
+            break
+        }
+        tmp.clear()
+        let got = recv_fd_into(client_fd, mut tmp, 16_384)?
+        if got == 0 {
+            fail .UnexpectedEof
+        }
+        rx.push_bytes(tmp.view_of())
+    }
+
+    let plain_rx = std.bytes.Bytes.new()
+    let open_tmp: Vec<u8> = []
+    while std.bytes.find(plain_rx.view_of(), 0, plain_rx.len(), b"\r\n\r\n") == plain_rx.len() {
+        open_tmp.clear()
+        let o = try { tls.Tls.open_record(srv_conn, mut rx, mut open_tmp, mut tx)? } catch {
+            e => fail map_tls_err(e)
+        }
+        if !tx.is_empty() { send_fd_all(client_fd, tx.view_of())?; tx.clear() }
+        match o {
+            .Data => plain_rx.push_bytes(open_tmp.view_of()),
+            .Handled => {}
+            .PeerClosed => break,
+            .NeedMore => {
+                tmp.clear()
+                let got = recv_fd_into(client_fd, mut tmp, 16_384)?
+                if got == 0 { fail .UnexpectedEof }
+                rx.push_bytes(tmp.view_of())
+            }
+        }
+    }
+    let req_text = std.text.from_utf8_lossy(plain_rx.view_of())
+    assert req_text.contains(expected_req_substr)
+    assert req_text.contains("Connection: close\r\n")
+
+    try { tls.Tls.seal(srv_conn, http_reply, mut tx)? } catch {
+        e => fail map_tls_err(e)
+    }
+    send_fd_all(client_fd, tx.view_of())?
+    tx.clear()
+    let _ = try std.sys.Net.shutdown_write(client_fd)
+}
+
+test "simhost_dns_memory_fetch_https_text_end_to_end" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        std.sys.Dns.Memory,
+        std.tasks.Tasks.Deterministic,
+        VmTls(),
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(404)
+        let host = "config.example.test"
+        std.sys.DnsTable.set(host, ["127.0.0.1"])
+
+        let validity = tls.CertValidity {
+            not_before: std.time.parse_rfc3339("1970-01-01T00:00:00Z")?,
+            not_after: std.time.parse_rfc3339("2030-01-01T00:00:00Z")?,
+        }
+        let ca_key: [u8; 32] = [0x61; 32]
+        let leaf_key: [u8; 32] = [0x72; 32]
+        let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+            common_name: "FreeTG Test CA",
+            key: ca_key,
+            serial: [21; 16],
+            validity,
+        })?
+        let store = tls.TrustStore.new()
+        store.insert_der(ca_der)?
+        let roots = Shared.new(move store)
+        defer Shared.release(move roots)
+
+        let listen_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 443)?
+        let listener = std.sys.Net.listen(
+            listen_addr,
+            std.sys.ListenOptions {
+                reuse_addr: true,
+                reuse_port: false,
+                backlog: 16,
+                v6_only: .None,
+            },
+        )?
+        let lch = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move lch) { move fd => std.sys.Net.close_quiet(move fd) }
+        send_fd_to_channel(lch, move listener)
+
+        scope {
+            let srv = fork {
+                let lfd = take_fd_from_channel(lch)?
+                defer std.sys.Net.close_quiet(move lfd)
+                let tls_srv = make_test_tls_server(host, ca_key, leaf_key, 21)?
+                defer tls.Tls.close_server(move tls_srv)
+
+                serve_one_https_get(
+                    lfd,
+                    tls_srv,
+                    0x81,
+                    "GET /v1/ips.txt HTTP/1.1\r\nHost: config.example.test\r\nUser-Agent: FreeTG/0.4.0\r\n",
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n1.1.1.1\n1.0.0.1\n\r\n0\r\n\r\n",
+                )?
+                serve_one_https_get(
+                    lfd,
+                    tls_srv,
+                    0x82,
+                    "GET /v1/status HTTP/1.1\r\nHost: config.example.test\r\nUser-Agent: FreeTG/0.4.0\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nmulti-cut-ok",
+                )?
+                serve_one_https_get(
+                    lfd,
+                    tls_srv,
+                    0x83,
+                    "GET /missing HTTP/1.1\r\nHost: config.example.test\r\nUser-Agent: FreeTG/0.4.0\r\n",
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope",
+                )?
+                serve_one_https_get(
+                    lfd,
+                    tls_srv,
+                    0x84,
+                    "GET /limited HTTP/1.1\r\nHost: config.example.test\r\nUser-Agent: FreeTG/0.4.0\r\n",
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\n\r\nslow",
+                )?
+            }
+            errdefer std.tasks.Task.cancel(move srv)
+
+            let body1 = fetch_https_text(
+                host,
+                "/v1/ips.txt",
+                "FreeTG/0.4.0",
+                5000,
+                roots,
+                .RecordSplit2,
+            )?
+            assert body1 == "1.1.1.1\n1.0.0.1\n"
+
+            let body2 = fetch_https_text(
+                host,
+                "/v1/status",
+                "FreeTG/0.4.0",
+                5000,
+                roots,
+                .MultiCutSni,
+            )?
+            assert body2 == "multi-cut-ok"
+
+            assert (try fetch_https_text(host, "/missing", "FreeTG/0.4.0", 5000, roots, .None))
+                is .Err(.HttpRejected { status: 404 })
+
+            assert (try fetch_https_text(host, "/limited", "FreeTG/0.4.0", 5000, roots, .SniSplit))
+                is .Err(.RateLimited)
+
+            let srv_res = std.tasks.Task.join(move srv)
+            assert srv_res.is_ok()
+        }
+
+        // Unresolvable host via std.sys.Dns.Memory fails .BadAddress
+        assert (try fetch_https_text("unknown.example.test", "/", "FreeTG/0.4.0", 1000, roots, .None))
+            is .Err(.BadAddress { .. })
+    } }
+}

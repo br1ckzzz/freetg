@@ -1,0 +1,293 @@
+/// Zero-dependency HTTPS/1.1 GET helper over `TransportStream` with user-space TLS anti-DPI.
+namespace freetg.transport
+
+/// Maximum accepted HTTP GET response body size (256 KiB).
+pub const MAX_HTTP_GET_BODY: u64 = 262_144
+
+/// Upper bound on total buffered raw HTTP/1.1 response bytes (headers + body + chunk framing).
+priv const MAX_HTTP_GET_RAW: u64 = MAX_HTTP_HEADER + 4 + MAX_HTTP_GET_BODY + 32_768
+
+priv fn parse_http_get_status_code(line: str) -> u16 fails { TransportError } {
+    if !line.starts_with("HTTP/") {
+        fail .HttpMalformed { detail: "missing HTTP/ prefix in status line" }
+    }
+    let sp1 = line.find(" ") catch {
+        NotFound {} => fail .HttpMalformed { detail: "missing space in status line" }
+    }
+    let rest: view str = line[sp1 + 1..line.len()]
+    let code_str: view str = match try rest.find(" ") {
+        .Ok(sp2) => rest[0..sp2],
+        .Err(_) => rest,
+    }
+    if code_str.len() != 3 {
+        fail .HttpMalformed { detail: "non-3-digit HTTP status code" }
+    }
+    let parsed = try { std.num.parse_u64(code_str.to_owned())? } catch {
+        std.Malformed { .. } => fail .HttpMalformed { detail: "invalid HTTP status code" }
+        std.Overflow {} => fail .HttpMalformed { detail: "status code overflow" }
+    }
+    if parsed > 999 {
+        fail .HttpMalformed { detail: "HTTP status out of range" }
+    }
+    parsed.to_u16()
+}
+
+priv fn parse_chunk_size_hex(raw_line: [u8]) -> u64 fails { TransportError } {
+    // Strip optional `;chunk-ext`
+    let semi = std.bytes.find_byte(raw_line, 0, raw_line.len(), ';')
+    let size_slice = raw_line[0..semi]
+    let trimmed = std.text.from_utf8_lossy(size_slice).trim().clone()
+    if trimmed.is_empty() {
+        fail .HttpMalformed { detail: "empty chunk size" }
+    }
+    let acc: u64 = 0
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u64()
+        } else {
+            fail .HttpMalformed { detail: "invalid hex digit in chunk size" }
+        }
+        if acc > MAX_HTTP_GET_BODY {
+            fail .HttpMalformed { detail: "chunk size exceeds 256 KiB cap" }
+        }
+        acc = (acc << 4) | digit
+    }
+    acc
+}
+
+priv fn decode_chunked_body(body_raw: [u8]) -> Vec<u8> fails { TransportError } {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    loop {
+        if pos >= body_raw.len() {
+            fail .HttpMalformed { detail: "truncated chunked body" }
+        }
+        let crlf = std.bytes.find(body_raw, pos, body_raw.len(), b"\r\n")
+        if crlf == body_raw.len() {
+            fail .HttpMalformed { detail: "missing CRLF after chunk size" }
+        }
+        let chunk_size = parse_chunk_size_hex(body_raw[pos..crlf])?
+        pos = crlf + 2
+        if chunk_size == 0 {
+            // Final chunk: must end with either immediate `\r\n` or trailer headers + `\r\n\r\n`
+            if pos + 2 <= body_raw.len() && body_raw[pos] == '\r' && body_raw[pos + 1] == '\n' {
+                return out.into_vec()
+            }
+            let trailer_end = std.bytes.find(body_raw, pos, body_raw.len(), b"\r\n\r\n")
+            if trailer_end < body_raw.len() {
+                return out.into_vec()
+            }
+            fail .HttpMalformed { detail: "missing chunked terminator" }
+        }
+        if chunk_size > MAX_HTTP_GET_BODY || out.len() + chunk_size > MAX_HTTP_GET_BODY {
+            fail .HttpMalformed { detail: "chunked body exceeds 256 KiB cap" }
+        }
+        if pos + chunk_size + 2 > body_raw.len() {
+            fail .HttpMalformed { detail: "truncated chunk payload" }
+        }
+        if body_raw[pos + chunk_size] != '\r' || body_raw[pos + chunk_size + 1] != '\n' {
+            fail .HttpMalformed { detail: "missing CRLF after chunk payload" }
+        }
+        out.push_bytes(body_raw[pos..pos + chunk_size])
+        pos += chunk_size + 2
+    }
+}
+
+/// Sans-I/O HTTP/1.1 GET response parser supporting `Content-Length`, `Transfer-Encoding: chunked`,
+/// and connection-close delimited bodies while enforcing `MAX_HTTP_GET_BODY`.
+pub fn parse_http_get_response(raw: [u8]) -> (u16, str) fails { TransportError } {
+    let hdr_end = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n")
+    if hdr_end == raw.len() {
+        if raw.len() > MAX_HTTP_HEADER {
+            fail .HttpHeaderTooLarge
+        }
+        fail .HttpMalformed { detail: "missing HTTP header terminator" }
+    }
+    if hdr_end > MAX_HTTP_HEADER {
+        fail .HttpHeaderTooLarge
+    }
+
+    let hdr_bytes = raw[0..hdr_end]
+    let at: u64 = 0
+    let first_start = at
+    let first_end = std.bytes.next_line(hdr_bytes, mut at)
+    let status_line = std.text.from_utf8_lossy(hdr_bytes[first_start..first_end])
+    let status = parse_http_get_status_code(status_line)?
+
+    let content_length: Option<u64> = .None
+    let is_chunked = false
+
+    while at < hdr_bytes.len() {
+        let line_start = at
+        let line_end = std.bytes.next_line(hdr_bytes, mut at)
+        let line_bytes = hdr_bytes[line_start..line_end]
+        let colon = std.bytes.find_byte(line_bytes, 0, line_bytes.len(), ':')
+        if colon < line_bytes.len() {
+            let name = std.text.from_utf8_lossy(line_bytes[0..colon])
+            let trimmed_name = name.trim()
+            if std.text.eq_ignore_ascii_case(trimmed_name, "content-length") {
+                let val_str = std.text.from_utf8_lossy(line_bytes[colon + 1..line_bytes.len()]).trim().clone()
+                let parsed_cl = try { std.num.parse_u64(val_str)? } catch {
+                    std.Malformed { .. } => fail .HttpMalformed { detail: "invalid Content-Length" }
+                    std.Overflow {} => fail .HttpMalformed { detail: "Content-Length overflow" }
+                }
+                if content_length is .Some(prev) {
+                    if prev != parsed_cl {
+                        fail .HttpMalformed { detail: "conflicting Content-Length headers" }
+                    }
+                } else {
+                    content_length = .Some(parsed_cl)
+                }
+            } else if std.text.eq_ignore_ascii_case(trimmed_name, "transfer-encoding") {
+                let val_lower = std.text.ascii_lower_str(
+                    std.text.from_utf8_lossy(line_bytes[colon + 1..line_bytes.len()]),
+                )
+                if val_lower.contains("chunked") {
+                    is_chunked = true
+                }
+            }
+        }
+    }
+
+    let body_raw = raw[hdr_end + 4..raw.len()]
+    let body_text = if is_chunked {
+        let decoded = decode_chunked_body(body_raw)?
+        try { std.text.from_utf8(decoded)? } catch {
+            std.Malformed { .. } => fail .HttpMalformed { detail: "HTTP chunked body is not valid UTF-8" }
+        }
+    } else if content_length is .Some(cl) {
+        if cl > MAX_HTTP_GET_BODY {
+            fail .HttpMalformed { detail: "HTTP Content-Length exceeds 256 KiB cap" }
+        }
+        if body_raw.len() < cl {
+            fail .UnexpectedEof
+        }
+        try { std.text.from_utf8_slice(body_raw[0..cl])? } catch {
+            std.Malformed { .. } => fail .HttpMalformed { detail: "HTTP body is not valid UTF-8" }
+        }
+    } else {
+        if body_raw.len() > MAX_HTTP_GET_BODY {
+            fail .HttpMalformed { detail: "HTTP response body exceeds 256 KiB cap" }
+        }
+        try { std.text.from_utf8_slice(body_raw)? } catch {
+            std.Malformed { .. } => fail .HttpMalformed { detail: "HTTP body is not valid UTF-8" }
+        }
+    }
+
+    (status, body_text)
+}
+
+priv fn has_crlf(s: str) -> bool {
+    s.contains("\r") || s.contains("\n")
+}
+
+priv fn dial_https_ips(
+    ips: Vec<str>,
+    host: str,
+    port: u16,
+    roots: Shared<tls.TrustStore>,
+    frag_strategy: TlsFragStrategy,
+    deadline_ns: Option<u64>,
+) -> TransportStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    let last_err: Option<TransportError> = .None
+    for i in 0u64..ips.len() {
+        check_deadline(deadline_ns)?
+        let res = try TransportStream.connect_tls_strategy_deadline(
+            ips[i],
+            port,
+            host,
+            roots,
+            frag_strategy,
+            deadline_ns,
+        )
+        match move res {
+            .Ok(stream) => return stream,
+            .Err(e) => {
+                let timed_out = e is .Io { kind: .TimedOut, .. }
+                last_err = .Some(e)
+                if timed_out {
+                    break
+                }
+            }
+        }
+    }
+    match last_err {
+        .Some(e) => fail e,
+        .None => fail .BadAddress { addr: host.clone() },
+    }
+}
+
+/// Resolves `host` via `std.sys.Dns.resolve`, connects over TLS 1.3 (port 443) using `frag_strategy`
+/// within one shared `timeout_ms` deadline, performs an HTTP/1.1 `GET <path>` with `Connection: close`,
+/// validates HTTP 200 and `MAX_HTTP_GET_BODY`, and returns the UTF-8 response body.
+pub fn fetch_https_text(
+    host: str,
+    path: str,
+    user_agent: str,
+    timeout_ms: u64,
+    roots: Shared<tls.TrustStore>,
+    frag_strategy: TlsFragStrategy,
+) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    if host.is_empty() || has_crlf(host) || has_crlf(path) || has_crlf(user_agent) {
+        fail .HttpMalformed { detail: "invalid HTTP request parameter" }
+    }
+    let req_path = if path.is_empty() { "/" } else { path }
+    let deadline_ns = deadline_from_timeout_ms(timeout_ms)
+    check_deadline(deadline_ns)?
+
+    let ips = try { std.sys.Dns.resolve(host)? } catch {
+        _ => fail .BadAddress { addr: host.clone() }
+    }
+    if ips.is_empty() {
+        fail .BadAddress { addr: host.clone() }
+    }
+
+    let stream = dial_https_ips(ips, host, 443, roots, frag_strategy, deadline_ns)?
+    defer TransportStream.close(move stream)
+
+    let req = std.bytes.Bytes.with_capacity(128 + host.len() + req_path.len() + user_agent.len())
+    req.push_str("GET ")
+    req.push_str(req_path)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(host)
+    req.push_str("\r\nUser-Agent: ")
+    req.push_str(user_agent)
+    req.push_str("\r\nConnection: close\r\n\r\n")
+    stream.write_all_deadline(req.view_of(), deadline_ns)?
+
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let got = stream.read_into_deadline(mut raw, 16_384, deadline_ns)?
+        if got == 0 {
+            break
+        }
+        let hdr_end = std.bytes.find(raw.view_of(), 0, raw.len(), b"\r\n\r\n")
+        if hdr_end == raw.len() {
+            if raw.len() > MAX_HTTP_HEADER {
+                fail .HttpHeaderTooLarge
+            }
+        } else if hdr_end > MAX_HTTP_HEADER {
+            fail .HttpHeaderTooLarge
+        }
+        if raw.len() > MAX_HTTP_GET_RAW {
+            fail .HttpMalformed { detail: "HTTP response exceeded maximum raw size" }
+        }
+    }
+
+    if raw.is_empty() {
+        fail .UnexpectedEof
+    }
+    let (status, body) = parse_http_get_response(raw.view_of())?
+    if status == 429 {
+        fail .RateLimited
+    }
+    if status != 200 {
+        fail .HttpRejected { status }
+    }
+    body
+}
