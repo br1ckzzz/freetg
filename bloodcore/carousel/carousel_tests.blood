@@ -1962,3 +1962,110 @@ test "carousel_live_bypass_and_system_resume_hooks" {
         }
     } }
 }
+
+test "carousel_idle_pool_staggered_ttl_prevents_cliff_drop" {
+    let t_dc2 = DcTarget { dc: 2 }
+    assert compute_idle_stream_ttl_ns(0, t_dc2) == MAX_IDLE_STREAM_AGE_NS
+    assert compute_idle_stream_ttl_ns(1, t_dc2) == 66_000_000_000
+    assert compute_idle_stream_ttl_ns(2, t_dc2) == 81_000_000_000
+    assert compute_idle_stream_ttl_ns(10, t_dc2) == MAX_IDLE_STREAM_AGE_CAP_NS
+
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let pool = make_test_pool(CarouselConfig { pool_size: 3 })
+        defer DcCarouselPool.close(move pool)
+
+        let (s0, p0) = make_live_socket(2, "149.154.167.220", "kws2.web.telegram.org")?
+        defer std.sys.Net.close_quiet(move p0)
+        assert pool.return_idle_socket(move s0, t_dc2)
+
+        let (s1, p1) = make_live_socket(2, "149.154.167.220", "kws2.web.telegram.org")?
+        defer std.sys.Net.close_quiet(move p1)
+        assert pool.return_idle_socket(move s1, t_dc2)
+
+        let (s2, p2) = make_live_socket(2, "149.154.167.220", "kws2.web.telegram.org")?
+        defer std.sys.Net.close_quiet(move p2)
+        assert pool.return_idle_socket(move s2, t_dc2)
+        assert pool.active_idle_count() == 3
+
+        // At 46 s only slot 0 (45 s TTL) expires; 2 warm sockets stay alive (no cliff to 0).
+        std.tasks.sleep(std.time.seconds(46))?
+        let missing1 = pool.prewarm_targets()
+        assert missing1.len() == 1 && missing1[0] == t_dc2
+        assert pool.active_idle_count() == 2
+        assert pool.stats().sockets_rotated == 1
+
+        // At 67 s slot 1 (66 s TTL) expires; slot 2 (81 s TTL) still warm.
+        std.tasks.sleep(std.time.seconds(21))?
+        let _ = pool.prewarm_targets()
+        assert pool.active_idle_count() == 1
+        assert pool.stats().sockets_rotated == 2
+
+        // At 82 s slot 2 (81 s TTL) expires.
+        std.tasks.sleep(std.time.seconds(15))?
+        let _ = pool.prewarm_targets()
+        assert pool.active_idle_count() == 0
+        assert pool.stats().sockets_rotated == 3
+    } }
+}
+
+test "carousel_direct_ws_dial_failure_recovers_in_180s" {
+    assert DIRECT_WS_DIAL_COOLDOWN_NS == 180_000_000_000
+    assert DIRECT_WS_COOLDOWN_NS == 600_000_000_000
+
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Fail { delay_ms: 10, err: .Io { kind: .TimedOut, path: "direct" } }, // 1: DC2 direct dial timeout -> 180s cooldown
+            .Succeed { delay_ms: 10 },                                             // 2: CF Pool fallback
+            .Succeed { delay_ms: 10 },                                             // 3: At +100s still skipped -> CF Pool
+            .Succeed { delay_ms: 10 },                                             // 4: At +181s Direct WS re-probed & succeeds!
+            .Succeed { delay_ms: 10 },                                             // 5: After mid-stream freeze at +181s still CF Pool
+            .Succeed { delay_ms: 10 },                                             // 6: After +601s Direct WS recovered
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool)
+
+        provide { ScriptedDialer(mock_st) } {
+            let s1 = pool.connect_stream_socket(DcTarget { dc: 2 })?
+            assert !s1.is_direct_tg
+            StreamingSocket.close(move s1)
+
+            std.tasks.sleep(std.time.seconds(100))?
+            let s2 = pool.connect_stream_socket(DcTarget { dc: 2 })?
+            assert !s2.is_direct_tg
+            StreamingSocket.close(move s2)
+
+            std.tasks.sleep(std.time.seconds(81))?
+            let s3 = pool.connect_stream_socket(DcTarget { dc: 2 })?
+            assert s3.is_direct_tg
+            StreamingSocket.close(move s3)
+
+            // Mid-stream TSPU freeze keeps full 600s cooldown.
+            pool.mark_direct_ws_failed(2)
+            std.tasks.sleep(std.time.seconds(181))?
+            let s4 = pool.connect_stream_socket(DcTarget { dc: 2 })?
+            assert !s4.is_direct_tg
+            StreamingSocket.close(move s4)
+
+            std.tasks.sleep(std.time.seconds(420))?
+            let s5 = pool.connect_stream_socket(DcTarget { dc: 2 })?
+            assert s5.is_direct_tg
+            StreamingSocket.close(move s5)
+        }
+    } }
+}

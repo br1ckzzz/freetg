@@ -227,6 +227,7 @@ pub layer StreamDialer.Live: StreamDialer needs { std.sys.Net, std.sys.Clock, st
 priv linear struct IdleEntry {
     target: DcTarget
     sock: StreamingSocket
+    max_age_ns: u64
 }
 
 priv linear struct IdlePool {
@@ -235,7 +236,7 @@ priv linear struct IdlePool {
 }
 
 priv fn idle_entry_close(move entry: IdleEntry) needs { std.sys.Net, tls.Tls } {
-    let IdleEntry { target: _, sock } = entry
+    let IdleEntry { target: _, sock, max_age_ns: _ } = entry
     StreamingSocket.close(move sock)
 }
 
@@ -559,7 +560,8 @@ pub fn DcCarouselPool.return_idle_socket(
                 }
             }
             if count < pool_size {
-                Vec.push_linear(mut ipool.entries, IdleEntry { target: key, sock })
+                let max_age_ns = compute_idle_stream_ttl_ns(count, key)
+                Vec.push_linear(mut ipool.entries, IdleEntry { target: key, sock, max_age_ns })
                 .None
             } else {
                 .Some(sock)
@@ -625,8 +627,8 @@ priv fn pop_idle_socket(
 
             Vec.drain_with(move old) { move entry =>
                 if entry.target == target && Vec.is_empty_linear(found) {
-                    let IdleEntry { target: _, sock } = entry
-                    if sock.is_idle_healthy(now_ns, MAX_IDLE_STREAM_AGE_NS) {
+                    let IdleEntry { target: _, sock, max_age_ns } = entry
+                    if sock.is_idle_healthy(now_ns, max_age_ns) {
                         Vec.push_linear(mut found, move sock)
                     } else {
                         Vec.push_linear(mut expired, move sock)
@@ -687,7 +689,7 @@ pub fn DcCarouselPool.prewarm_targets(
             let old = std.mem.replace(mut ipool.entries, Vec.new_linear<IdleEntry>())
             let expired = Vec.new_linear<IdleEntry>()
             Vec.drain_with(move old) { move entry =>
-                if entry.sock.is_idle_healthy(now_ns, MAX_IDLE_STREAM_AGE_NS) {
+                if entry.sock.is_idle_healthy(now_ns, entry.max_age_ns) {
                     Vec.push_linear(mut ipool.entries, move entry)
                 } else {
                     Vec.push_linear(mut expired, move entry)
@@ -1195,7 +1197,7 @@ pub fn DcCarouselPool.connect_tg_direct_socket(
                 } else if cls == .LocalOffline {
                     st.network_state = .Offline
                 } else {
-                    st.mark_direct_ws_failed(dc, now_ns)
+                    st.mark_direct_ws_dial_failed(dc, now_ns)
                 }
             }
             fail err

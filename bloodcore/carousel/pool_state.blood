@@ -5,8 +5,29 @@ namespace freetg.carousel
 /// Default pre-warmed WebSocket count per active DC bucket.
 pub const DEFAULT_POOL_SIZE_PER_DC: u64 = 3
 
-/// Max age for idle pre-warmed WebSockets (45 s).
+/// Max age for idle pre-warmed WebSockets (45 s base).
 pub const MAX_IDLE_STREAM_AGE_NS: u64 = 45_000_000_000
+
+/// Per-slot idle TTL stagger step (15 s) and upper cap (90 s) to avoid synchronized pool cliff drops.
+pub const IDLE_STREAM_TTL_STEP_NS: u64 = 15_000_000_000
+pub const MAX_IDLE_STREAM_AGE_CAP_NS: u64 = 90_000_000_000
+
+/// Computes the staggered max age for an idle socket parked at `slot_idx` in `target`'s bucket.
+/// Slot 0 keeps `MAX_IDLE_STREAM_AGE_NS` (45 s); subsequent slots stagger by 15 s + a small
+/// deterministic DC/media phase offset so pre-warmed buckets never expire simultaneously to `idle=0`.
+pub fn compute_idle_stream_ttl_ns(slot_idx: u64, target: DcTarget) -> u64 {
+    if slot_idx == 0 {
+        return MAX_IDLE_STREAM_AGE_NS
+    }
+    let dc_phase_ns = (target.dc.to_u64() % 3) * 3_000_000_000
+    let media_phase_ns: u64 = if target.is_media { 2_000_000_000 } else { 0 }
+    let ttl = MAX_IDLE_STREAM_AGE_NS + slot_idx * IDLE_STREAM_TTL_STEP_NS + dc_phase_ns + media_phase_ns
+    if ttl > MAX_IDLE_STREAM_AGE_CAP_NS {
+        MAX_IDLE_STREAM_AGE_CAP_NS
+    } else {
+        ttl
+    }
+}
 
 /// Rolling activity window for hot-DC adaptive pre-warming (5 minutes).
 pub const HOT_DC_WINDOW_NS: u64 = 300_000_000_000
@@ -22,6 +43,7 @@ pub const HAPPY_EYEBALLS_STAGGER_MS: i64 = 350
 
 /// Cooldown durations in nanoseconds.
 pub const DIRECT_WS_COOLDOWN_NS: u64 = 600_000_000_000
+pub const DIRECT_WS_DIAL_COOLDOWN_NS: u64 = 180_000_000_000
 pub const ENDPOINT_COOLDOWN_NS: u64 = 30_000_000_000
 pub const CF_DOMAIN_COOLDOWN_NS: u64 = 180_000_000_000
 pub const CF_TSPU_FREEZE_COOLDOWN_NS: u64 = 300_000_000_000
@@ -749,9 +771,15 @@ pub fn CarouselState.mark_domain_failed(mut st: CarouselState, host: str, now_ns
     st.cf_domain_cooldown.insert(base, now_ns + CF_DOMAIN_COOLDOWN_NS)
 }
 
-/// Puts Telegram Direct WS for `dc` on 600s cooldown without penalizing Cloudflare IPs.
+/// Puts Telegram Direct WS for `dc` on 600s cooldown (mid-stream TSPU freeze) without penalizing CF IPs.
 pub fn CarouselState.mark_direct_ws_failed(mut st: CarouselState, dc: u16, now_ns: u64) {
     st.direct_ws_cooldown.insert(dc, now_ns + DIRECT_WS_COOLDOWN_NS)
+}
+
+/// Puts Telegram Direct WS for `dc` on 180s cooldown after a transient connect error so Direct WS
+/// is re-probed faster than a mid-stream TSPU freeze.
+pub fn CarouselState.mark_direct_ws_dial_failed(mut st: CarouselState, dc: u16, now_ns: u64) {
+    st.direct_ws_cooldown.insert(dc, now_ns + DIRECT_WS_DIAL_COOLDOWN_NS)
 }
 
 /// Marks `target` as recently used at `now_ns` so adaptive pre-warming keeps its bucket warm.
