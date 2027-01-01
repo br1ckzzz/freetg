@@ -1,0 +1,411 @@
+/// Unified linear TCP / TLS 1.3 transport stream with native TCP-segment SNI ClientHello fragmentation.
+namespace freetg.transport
+
+/// Maximum number of handshake read/write iterations before aborting a stalled peer.
+priv const MAX_TLS_HANDSHAKE_STEPS: u64 = 64
+
+/// Maximum TLS handshake ciphertext buffer before aborting a misbehaving peer (256 KiB).
+priv const MAX_TLS_HANDSHAKE_RX: u64 = 262_144
+
+/// Transport-layer failures across TCP, TLS 1.3, HTTP Upgrade, and RFC 6455 WebSocket.
+@derive(Eq, Show)
+pub enum TransportError {
+    Io { kind: std.sys.IoKind, path: str },
+    Tls { detail: str },
+    BadServerName { host: str },
+    BadAddress { addr: str },
+    HttpHeaderTooLarge,
+    HttpMalformed { detail: str },
+    RateLimited,
+    HttpRejected { status: u16 },
+    WsAcceptMismatch,
+    WsFrameTooLarge { len: u64 },
+    WsProtocolError { detail: str },
+    Closed,
+    UnexpectedEof,
+    RngFailure,
+}
+
+priv fn map_io_err(e: std.sys.IoError) -> TransportError {
+    .Io { kind: e.kind, path: e.path.clone() }
+}
+
+priv fn map_tls_err(e: tls.Error) -> TransportError {
+    .Tls { detail: "$e" }
+}
+
+/// Converts a timeout in milliseconds into an `Option<std.os.Timespec>` for `std.sys.Net.connect`.
+pub fn timeout_ms_to_timespec(timeout_ms: u64) -> Option<std.os.Timespec> {
+    if timeout_ms == 0 {
+        return .None
+    }
+    let sec = (timeout_ms / 1000).to_i64()
+    let nsec = ((timeout_ms % 1000) * 1_000_000).to_i64()
+    .Some(std.os.Timespec { sec, nsec })
+}
+
+/// Computes the TCP-segment split offset for a TLS ClientHello record (`0x16 ...`) so the
+/// SNI hostname is split across two TCP segments while keeping one valid TLS record.
+///
+/// Mirrors `freetg/carousel.py:_open_tls_socket` (`cut = 5 + sni_pos + max(2, len(sni) // 2)`).
+pub fn split_client_hello_around_sni(record: [u8], sni: str) -> Option<u64> {
+    if record.len() <= 7 || record[0] != 0x16 {
+        return .None
+    }
+    let payload = record[5..record.len()]
+    let cut: u64 = if !sni.is_empty() {
+        let pos = std.bytes.find(payload, 0, payload.len(), sni)
+        if pos < payload.len() {
+            let half = sni.len() / 2
+            let step = if half > 2 { half } else { 2 }
+            5 + pos + step
+        } else {
+            let half = payload.len() / 2
+            5 + (if half > 2 { half } else { 2 })
+        }
+    } else {
+        let half = payload.len() / 2
+        5 + (if half > 2 { half } else { 2 })
+    }
+    if cut == 0 || cut >= record.len() {
+        return .None
+    }
+    .Some(cut)
+}
+
+priv fn send_fd_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { TransportError } {
+    if data.len() == 0 {
+        return
+    }
+    try { std.sys.Net.send(fd, data)? } catch {
+        e => fail map_io_err(e)
+    }
+}
+
+priv fn send_fd_best_effort(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    if data.len() == 0 {
+        return true
+    }
+    (try std.sys.Net.send(fd, data)).is_ok()
+}
+
+priv fn recv_fd_into(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+) -> u64 needs { std.sys.Net, std.tasks.Tasks } fails { TransportError } {
+    loop {
+        let res = try std.sys.Net.recv_upto(fd, mut buf, max_bytes)
+        match res {
+            .Ok(n) => return n,
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    try { std.tasks.sleep(std.time.millis(1))? } catch {
+                        std.tasks.Cancelled {} => fail .Closed
+                    }
+                    continue
+                }
+                fail map_io_err(e)
+            }
+        }
+    }
+}
+
+priv fn flush_client_hello(
+    fd: std.os.Fd,
+    mut tx: Vec<u8>,
+    sni: str,
+    frag_tls: bool,
+) needs { std.sys.Net, std.tasks.Tasks } fails { TransportError } {
+    if tx.is_empty() {
+        return
+    }
+    if frag_tls {
+        if split_client_hello_around_sni(tx.view_of(), sni) is .Some(cut) {
+            send_fd_all(fd, tx.view_of()[0..cut])?
+            try { std.tasks.sleep(std.time.millis(2))? } catch {
+                std.tasks.Cancelled {} => fail .Closed
+            }
+            send_fd_all(fd, tx.view_of()[cut..tx.len()])?
+            tx.clear()
+            return
+        }
+    }
+    send_fd_all(fd, tx.view_of())?
+    tx.clear()
+}
+
+/// Linear byte stream wrapping either a plain TCP socket (`ws://` Port 80) or a
+/// TLS 1.3 session over TCP (`wss://` Port 443, with optional SNI ClientHello fragmentation).
+///
+/// Being `linear`, callers must always consume a `TransportStream` via `TransportStream.close`.
+pub linear struct TransportStream {
+    priv fd: std.os.Fd
+    priv tls_conn: Option<tls.Conn>
+    priv rx_cipher: Vec<u8>
+    priv rx_plain: std.bytes.Bytes
+    priv tx_cipher: Vec<u8>
+    priv open_scratch: Vec<u8>
+    priv recv_scratch: std.bytes.Bytes
+    priv eof: bool
+}
+
+/// Wraps an already-connected socket descriptor as a plain TCP `TransportStream`.
+pub fn TransportStream.from_plain_fd(move fd: std.os.Fd) -> TransportStream {
+    TransportStream {
+        fd,
+        tls_conn: .None,
+        rx_cipher: [],
+        rx_plain: std.bytes.Bytes.new(),
+        tx_cipher: [],
+        open_scratch: [],
+        recv_scratch: std.bytes.Bytes.new(),
+        eof: false,
+    }
+}
+
+/// Dials a plain TCP socket (`TCP_NODELAY` is enabled by `std.sys.Net.connect`).
+pub fn TransportStream.connect_plain(
+    ip: str,
+    port: u16,
+    timeout_ms: u64,
+) -> TransportStream needs { std.sys.Net } fails { TransportError } {
+    let addr = try { std.sys.SocketAddr.parse_ip(ip, port)? } catch {
+        std.Malformed { .. } => fail .BadAddress { addr: "$ip:$port" }
+    }
+    let fd = try { std.sys.Net.connect(addr, timeout_ms_to_timespec(timeout_ms))? } catch {
+        e => fail map_io_err(e)
+    }
+    TransportStream.from_plain_fd(move fd)
+}
+
+/// Performs a TLS 1.3 client handshake over an already-connected `fd`, optionally splitting
+/// the initial `ClientHello` across two TCP segments around `sni_host`.
+pub fn TransportStream.wrap_tls(
+    move fd: std.os.Fd,
+    sni_host: str,
+    roots: Shared<tls.TrustStore>,
+    frag_tls: bool,
+) -> TransportStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+
+    let server_name = try { tls.ServerName.parse(sni_host)? } catch {
+        _ => fail .BadServerName { host: sni_host.clone() }
+    }
+    let seed_vec = try { std.sys.Random.bytes(32)? } catch {
+        std.os.Errno { .. } => fail .RngFailure
+    }
+    if seed_vec.len() != 32 {
+        fail .RngFailure
+    }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0u64..32u64 { seed[i] = seed_vec[i] }
+
+    let now = std.sys.Clock.wall()
+    let conn = try {
+        tls.Tls.open_client(server_name, roots, [], [], [], seed, now)?
+    } catch {
+        e => fail map_tls_err(e)
+    }
+    errdefer tls.Tls.close(move conn)
+
+    let rx_cipher: Vec<u8> = []
+    let tx_cipher: Vec<u8> = []
+    let recv_scratch = std.bytes.Bytes.with_capacity(16384)
+    let first_flight = true
+
+    let established = for _ in 0u64..MAX_TLS_HANDSHAKE_STEPS {
+        let step = try { tls.Tls.step(conn, mut rx_cipher, mut tx_cipher)? } catch {
+            e => {
+                if !tx_cipher.is_empty() {
+                    let _ = send_fd_best_effort(fd, tx_cipher.view_of())
+                    tx_cipher.clear()
+                }
+                fail map_tls_err(e)
+            }
+        }
+
+        if first_flight {
+            flush_client_hello(fd, mut tx_cipher, sni_host, frag_tls)?
+            first_flight = false
+        } else if !tx_cipher.is_empty() {
+            send_fd_all(fd, tx_cipher.view_of())?
+            tx_cipher.clear()
+        }
+
+        match step {
+            .Established { .. } | .ServerEstablished { .. } => break true,
+            .NeedMore => {
+                recv_scratch.clear()
+                let got = recv_fd_into(fd, mut recv_scratch, 16384)?
+                if got == 0 {
+                    fail .UnexpectedEof
+                }
+                if rx_cipher.len() + got > MAX_TLS_HANDSHAKE_RX {
+                    fail .Tls { detail: "handshake ciphertext exceeded 256 KiB cap" }
+                }
+                rx_cipher.push_bytes(recv_scratch.view_of())
+            }
+        }
+    } else {
+        false
+    }
+
+    if !established {
+        fail .Tls { detail: "TLS handshake exceeded step limit" }
+    }
+
+    TransportStream {
+        fd,
+        tls_conn: .Some(conn),
+        rx_cipher,
+        rx_plain: std.bytes.Bytes.new(),
+        tx_cipher,
+        open_scratch: [],
+        recv_scratch,
+        eof: false,
+    }
+}
+
+/// Dials TCP to `(ip, port)` and establishes a TLS 1.3 stream for `sni_host`.
+pub fn TransportStream.connect_tls(
+    ip: str,
+    port: u16,
+    sni_host: str,
+    roots: Shared<tls.TrustStore>,
+    frag_tls: bool,
+    timeout_ms: u64,
+) -> TransportStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    let addr = try { std.sys.SocketAddr.parse_ip(ip, port)? } catch {
+        std.Malformed { .. } => fail .BadAddress { addr: "$ip:$port" }
+    }
+    let fd = try { std.sys.Net.connect(addr, timeout_ms_to_timespec(timeout_ms))? } catch {
+        e => fail map_io_err(e)
+    }
+    TransportStream.wrap_tls(move fd, sni_host, roots, frag_tls)?
+}
+
+/// Returns `true` if this stream is protected by TLS 1.3.
+pub fn TransportStream.is_tls(s: TransportStream) -> bool {
+    s.tls_conn.is_some()
+}
+
+/// Returns `true` once EOF has been observed on reads.
+pub fn TransportStream.at_eof(s: TransportStream) -> bool {
+    s.eof && s.rx_plain.is_empty()
+}
+
+/// Writes all bytes in `data` to the underlying TCP or TLS stream.
+pub fn TransportStream.write_all(
+    mut s: TransportStream,
+    data: [u8],
+) needs { std.sys.Net, tls.Tls } fails { TransportError } {
+    if data.len() == 0 {
+        return
+    }
+    if s.tls_conn is .Some(conn) {
+        s.tx_cipher.clear()
+        try { tls.Tls.seal(conn, data, mut s.tx_cipher)? } catch {
+            e => fail map_tls_err(e)
+        }
+        send_fd_all(s.fd, s.tx_cipher.view_of())?
+        s.tx_cipher.clear()
+    } else {
+        send_fd_all(s.fd, data)?
+    }
+}
+
+/// Appends up to `max_bytes` of incoming application data into `out`. Returns `0` on clean EOF.
+pub fn TransportStream.read_into(
+    mut s: TransportStream,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+) -> u64 needs { std.sys.Net, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    if max_bytes == 0 {
+        return 0
+    }
+    if s.tls_conn is .Some(conn) {
+        if !s.rx_plain.is_empty() {
+            let take = if s.rx_plain.len() < max_bytes { s.rx_plain.len() } else { max_bytes }
+            out.push_bytes(s.rx_plain.view_range(0, take))
+            s.rx_plain.consume(take)
+            return take
+        }
+        if s.eof {
+            return 0
+        }
+        loop {
+            s.open_scratch.clear()
+            s.tx_cipher.clear()
+            let opened = try {
+                tls.Tls.open_record(conn, mut s.rx_cipher, mut s.open_scratch, mut s.tx_cipher)?
+            } catch {
+                e => {
+                    if !s.tx_cipher.is_empty() {
+                        let _ = send_fd_best_effort(s.fd, s.tx_cipher.view_of())
+                        s.tx_cipher.clear()
+                    }
+                    fail map_tls_err(e)
+                }
+            }
+
+            if !s.tx_cipher.is_empty() {
+                send_fd_all(s.fd, s.tx_cipher.view_of())?
+                s.tx_cipher.clear()
+            }
+
+            match opened {
+                .Data => {
+                    if !s.open_scratch.is_empty() {
+                        s.rx_plain.push_bytes(s.open_scratch.view_of())
+                        s.open_scratch.clear()
+                        let take = if s.rx_plain.len() < max_bytes { s.rx_plain.len() } else { max_bytes }
+                        out.push_bytes(s.rx_plain.view_range(0, take))
+                        s.rx_plain.consume(take)
+                        return take
+                    }
+                }
+                .Handled => {}
+                .PeerClosed => {
+                    s.eof = true
+                    return 0
+                }
+                .NeedMore => {
+                    s.recv_scratch.clear()
+                    let got = recv_fd_into(s.fd, mut s.recv_scratch, 16384)?
+                    if got == 0 {
+                        s.eof = true
+                        return 0
+                    }
+                    s.rx_cipher.push_bytes(s.recv_scratch.view_of())
+                }
+            }
+        }
+    }
+
+    if s.eof {
+        return 0
+    }
+    let got = recv_fd_into(s.fd, mut out, max_bytes)?
+    if got == 0 {
+        s.eof = true
+    }
+    got
+}
+
+/// Gracefully shuts down TLS (sending `close_notify` when established) and closes the socket.
+pub fn TransportStream.close(move s: TransportStream) needs { std.sys.Net, tls.Tls } {
+    let TransportStream { fd, tls_conn, rx_cipher, rx_plain, tx_cipher, open_scratch, recv_scratch, eof: _ } = s
+    if move tls_conn is .Some(conn) {
+        let alert_tx: Vec<u8> = []
+        if tls.Tls.close_notify(move conn, mut alert_tx) && !alert_tx.is_empty() {
+            let _ = send_fd_best_effort(fd, alert_tx.view_of())
+        }
+    }
+    let _ = rx_cipher
+    let _ = rx_plain
+    let _ = tx_cipher
+    let _ = open_scratch
+    let _ = recv_scratch
+    std.sys.Net.close_quiet(move fd)
+}

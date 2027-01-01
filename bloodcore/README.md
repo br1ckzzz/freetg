@@ -18,7 +18,12 @@
   - `MsgSplitter` (разбиение зашифрованного потока по границам MTProto-пакетов для WS-фреймов);
   - `decode_mtproto_packet` / `encode_mtproto_reply` (Abridged / Intermediate / Secure Padded);
   - побайтовый паритет с Python `freetg/crypto.py` + NIST SP 800-38A F.5.5 + property-тесты.
-- [ ] **Этап 2 — Транспорт (`WS` + `tls.awslc` + SNI-фрагментация `ClientHello`)**
+- [x] **Этап 2 — Транспорт (`freetg.transport`):**
+  - линейный `TransportStream` (`Plain` Port 80 `ws://` и `Tls` Port 443 `wss://` поверх абстрактного сервиса `tls.Tls`);
+  - нативная TCP-сегментная фрагментация `ClientHello` по SNI (`split_client_hello_around_sni`);
+  - RFC 6455 WebSocket-кодек и клиент (`WsStream`: `send_binary`, `send_binary_batch`, сборка продолжений, авто-`PING/PONG` с замером RTT, классификация HTTP `429`/не-`101`);
+  - детерминированные in-memory VM-тесты на `std.sim.SimNet`, `SimClock` и `tls.Unaudited` (включая проверку расщепления `ClientHello` на 2 TCP-сегмента).
+  - *Примечание по AWS-LC:* весь `transport/` завязан только на сервис `tls.Tls`. Для production-сборки `.exe` (когда установлен LLVM и доступен `anoma.ly` для загрузки предсобранного `awslc-5.19.0-1-windows-x64.zip`) достаточно добавить `blood pkg add tls.awslc --caps Fs,Random --allow-ffi` и переключить `provide` в `main.blood` с `tls.Unaudited` на `tls.awslc.Sys, tls.awslc.Live`.
 - [ ] **Этап 3 — Карусель (`DcCarouselPool`, Direct WS, CF Anycast 15 IPs, Happy Eyeballs, 3-state failover)**
 - [ ] **Этап 4 — TCP-сервер, `ClientSession`, CLI (`run_freetg.py` parity) и `config.json`**
 

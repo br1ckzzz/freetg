@@ -1,0 +1,331 @@
+/// Full-duplex RFC 6455 WebSocket client over `TransportStream` (Plain Port 80 or TLS 1.3 Port 443).
+namespace freetg.transport
+
+/// Minimum reported PONG RTT floor (1 ms = 1_000_000 ns), matching Python `carousel.py`.
+priv const MIN_RTT_NS: u64 = 1_000_000
+
+/// Connection options for dialing an upstream WebSocket endpoint (TG Direct WS, CF Pool, or Worker).
+@derive(Eq, Show)
+pub struct WsConnectConfig {
+    pub ip: str
+    pub port: u16
+    pub sni_host: str
+    pub http_host: str
+    pub path: str
+    pub is_cf_direct: bool
+    pub use_tls: bool
+    pub frag_tls: bool
+    pub timeout_ms: u64
+}
+
+/// Linear full-duplex WebSocket connection with automatic PING/PONG handling, RTT measurement,
+/// and continuation-frame reassembly.
+pub linear struct WsStream {
+    priv stream: TransportStream
+    priv rx_buf: std.bytes.Bytes
+    priv tx_buf: std.bytes.Bytes
+    priv frag_buf: std.bytes.Bytes
+    priv bytes_tx: u64
+    priv bytes_rx: u64
+    priv created_ns: u64
+    priv ping_sent_ns: Option<u64>
+    priv last_rtt_ns: Option<u64>
+    priv closed: bool
+}
+
+priv fn random_mask() -> [u8; 4] needs { std.sys.Random } fails { TransportError } {
+    let raw = try { std.sys.Random.bytes(4)? } catch {
+        std.os.Errno { .. } => fail .RngFailure
+    }
+    if raw.len() != 4 {
+        fail .RngFailure
+    }
+    [raw[0], raw[1], raw[2], raw[3]]
+}
+
+/// Upgrades an already-connected `TransportStream` to RFC 6455 WebSocket.
+pub fn WsStream.upgrade_over_stream(
+    move stream: TransportStream,
+    http_host: str,
+    path: str,
+    is_cf_direct: bool,
+) -> WsStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    errdefer TransportStream.close(move stream)
+
+    let nonce = try { std.sys.Random.bytes(16)? } catch {
+        std.os.Errno { .. } => fail .RngFailure
+    }
+    if nonce.len() != 16 {
+        fail .RngFailure
+    }
+    let ws_key = std.enc.base64_str(nonce, std.enc.Base64.Standard)
+    let expected_accept = ws_accept_key(ws_key)
+    let req = build_ws_upgrade_request(path, http_host, ws_key, is_cf_direct)
+    stream.write_all(req)?
+
+    let rx_buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        match parse_http_upgrade_response(rx_buf.view_of())? {
+            .Incomplete => {
+                let got = stream.read_into(mut rx_buf, 4096)?
+                if got == 0 {
+                    fail .UnexpectedEof
+                }
+            }
+            .Parsed(resp) => {
+                if resp.status == 429 {
+                    fail .RateLimited
+                }
+                if resp.status != 101 {
+                    fail .HttpRejected { status: resp.status }
+                }
+                if resp.accept_header is .Some(actual) {
+                    if actual != expected_accept {
+                        fail .WsAcceptMismatch
+                    }
+                } else {
+                    fail .WsAcceptMismatch
+                }
+                rx_buf.consume(resp.consumed)
+                break
+            }
+        }
+    }
+
+    WsStream {
+        stream,
+        rx_buf,
+        tx_buf: std.bytes.Bytes.with_capacity(4096),
+        frag_buf: std.bytes.Bytes.new(),
+        bytes_tx: 0,
+        bytes_rx: 0,
+        created_ns: std.sys.Clock.now(),
+        ping_sent_ns: .None,
+        last_rtt_ns: .None,
+        closed: false,
+    }
+}
+
+/// Dials TCP (plus optional TLS 1.3 + SNI ClientHello fragmentation) and performs WS Upgrade.
+pub fn WsStream.connect(
+    cfg: WsConnectConfig,
+    roots: Shared<tls.TrustStore>,
+) -> WsStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    let stream = if cfg.use_tls {
+        TransportStream.connect_tls(
+            cfg.ip,
+            cfg.port,
+            cfg.sni_host,
+            roots,
+            cfg.frag_tls,
+            cfg.timeout_ms,
+        )?
+    } else {
+        TransportStream.connect_plain(cfg.ip, cfg.port, cfg.timeout_ms)?
+    }
+    WsStream.upgrade_over_stream(move stream, cfg.http_host, cfg.path, cfg.is_cf_direct)?
+}
+
+/// Sends a single binary WebSocket frame.
+pub fn WsStream.send_binary(
+    mut ws: WsStream,
+    data: [u8],
+) needs { std.sys.Net, std.sys.Random, tls.Tls } fails { TransportError } {
+    if ws.closed {
+        fail .Closed
+    }
+    let mask = random_mask()?
+    ws.tx_buf.clear()
+    encode_ws_client_frame(WS_OP_BINARY, data, mask, mut ws.tx_buf)
+    ws.stream.write_all(ws.tx_buf.view_of())?
+    ws.bytes_tx += ws.tx_buf.len()
+    ws.tx_buf.clear()
+}
+
+/// Encodes and writes multiple binary WebSocket frames in a single write call.
+pub fn WsStream.send_binary_batch(
+    mut ws: WsStream,
+    parts: Vec<Vec<u8>>,
+) needs { std.sys.Net, std.sys.Random, tls.Tls } fails { TransportError } {
+    if ws.closed {
+        fail .Closed
+    }
+    if parts.is_empty() {
+        return
+    }
+    let mask_bytes = try { std.sys.Random.bytes(parts.len() * 4)? } catch {
+        std.os.Errno { .. } => fail .RngFailure
+    }
+    if mask_bytes.len() != parts.len() * 4 {
+        fail .RngFailure
+    }
+    ws.tx_buf.clear()
+    for i in 0u64..parts.len() {
+        let base = i * 4
+        let mask: [u8; 4] = [
+            mask_bytes[base],
+            mask_bytes[base + 1],
+            mask_bytes[base + 2],
+            mask_bytes[base + 3],
+        ]
+        encode_ws_client_frame(WS_OP_BINARY, parts[i].view_of(), mask, mut ws.tx_buf)
+    }
+    ws.stream.write_all(ws.tx_buf.view_of())?
+    ws.bytes_tx += ws.tx_buf.len()
+    ws.tx_buf.clear()
+}
+
+/// Sends a keepalive `WS PING` frame and records the send timestamp for RTT calculation.
+pub fn WsStream.send_ping(
+    mut ws: WsStream,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    if ws.closed {
+        return
+    }
+    let raw = try { std.sys.Random.bytes(12)? } catch {
+        std.os.Errno { .. } => fail .RngFailure
+    }
+    if raw.len() != 12 {
+        fail .RngFailure
+    }
+    let mask: [u8; 4] = [raw[0], raw[1], raw[2], raw[3]]
+    ws.ping_sent_ns = .Some(std.sys.Clock.now())
+    ws.tx_buf.clear()
+    encode_ws_client_frame(WS_OP_PING, raw.view_of()[4..12], mask, mut ws.tx_buf)
+    ws.stream.write_all(ws.tx_buf.view_of())?
+    ws.bytes_tx += ws.tx_buf.len()
+    ws.tx_buf.clear()
+}
+
+priv fn send_control_reply(
+    mut ws: WsStream,
+    opcode: u8,
+    payload: [u8],
+) -> bool needs { std.sys.Net, std.sys.Random, tls.Tls } {
+    if (try random_mask()) is .Ok(mask) {
+        ws.tx_buf.clear()
+        encode_ws_client_frame(opcode, payload, mask, mut ws.tx_buf)
+        let ok = (try ws.stream.write_all(ws.tx_buf.view_of())).is_ok()
+        ws.tx_buf.clear()
+        return ok
+    }
+    false
+}
+
+/// Reads the next complete data message (`BINARY`/`TEXT` with continuation reassembly).
+/// Automatically replies to `PING`, measures RTT on `PONG`, and returns `.None` on `CLOSE`/EOF.
+pub fn WsStream.recv_message(
+    mut ws: WsStream,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    while !ws.closed {
+        let frame = loop {
+            match decode_ws_frame(ws.rx_buf.view_of(), MAX_WS_FRAME)? {
+                .Incomplete => {
+                    let got = ws.stream.read_into(mut ws.rx_buf, 16_384)?
+                    if got == 0 {
+                        ws.closed = true
+                        return .None
+                    }
+                }
+                .Frame(f) => {
+                    ws.rx_buf.consume(f.consumed)
+                    ws.bytes_rx += f.consumed
+                    break f
+                }
+            }
+        }
+
+        if frame.opcode == WS_OP_CLOSE {
+            ws.closed = true
+            let close_len = if frame.payload.len() >= 2 { 2 } else { 0 }
+            let _ = send_control_reply(mut ws, WS_OP_CLOSE, frame.payload.view_of()[0..close_len])
+            return .None
+        }
+
+        if frame.opcode == WS_OP_PING {
+            let _ = send_control_reply(mut ws, WS_OP_PONG, frame.payload.view_of())
+            continue
+        }
+
+        if frame.opcode == WS_OP_PONG {
+            if ws.ping_sent_ns is .Some(sent_ns) {
+                let now_ns = std.sys.Clock.now()
+                let delta = if now_ns > sent_ns { now_ns - sent_ns } else { 0 }
+                let rtt = if delta > MIN_RTT_NS { delta } else { MIN_RTT_NS }
+                ws.last_rtt_ns = .Some(rtt)
+                ws.ping_sent_ns = .None
+            }
+            continue
+        }
+
+        if frame.opcode == WS_OP_CONT || frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY {
+            if frame.fin && ws.frag_buf.is_empty() {
+                return .Some(frame.payload)
+            }
+            if ws.frag_buf.len() + frame.payload.len() > MAX_WS_FRAME {
+                fail .WsFrameTooLarge { len: ws.frag_buf.len() + frame.payload.len() }
+            }
+            ws.frag_buf.push_bytes(frame.payload.view_of())
+            if !frame.fin {
+                continue
+            }
+            let msg = ws.frag_buf.view_of().to_vec()
+            ws.frag_buf.clear()
+            return .Some(msg)
+        }
+    }
+    .None
+}
+
+/// Takes and clears the most recently measured `WS PING/PONG` RTT in nanoseconds.
+pub fn WsStream.take_last_rtt_ns(mut ws: WsStream) -> Option<u64> {
+    let rtt = ws.last_rtt_ns
+    ws.last_rtt_ns = .None
+    rtt
+}
+
+/// Total wire bytes written on this WebSocket connection.
+pub fn WsStream.bytes_tx(ws: WsStream) -> u64 { ws.bytes_tx }
+
+/// Total wire bytes received on this WebSocket connection.
+pub fn WsStream.bytes_rx(ws: WsStream) -> u64 { ws.bytes_rx }
+
+/// Monotonic creation timestamp in nanoseconds.
+pub fn WsStream.created_ns(ws: WsStream) -> u64 { ws.created_ns }
+
+/// Returns `true` if this WebSocket has been closed.
+pub fn WsStream.is_closed(ws: WsStream) -> bool { ws.closed }
+
+/// Returns `true` if this WebSocket runs over TLS 1.3.
+pub fn WsStream.is_tls(ws: WsStream) -> bool { ws.stream.is_tls() }
+
+/// Returns `true` if an idle pre-warmed WebSocket is open and younger than `max_idle_ns`.
+pub fn WsStream.is_idle_healthy(ws: WsStream, now_ns: u64, max_idle_ns: u64) -> bool {
+    if ws.closed || ws.stream.at_eof() {
+        return false
+    }
+    if now_ns < ws.created_ns {
+        return true
+    }
+    (now_ns - ws.created_ns) < max_idle_ns
+}
+
+/// Closes the WebSocket and its underlying TCP/TLS transport stream.
+pub fn WsStream.close(move ws: WsStream) needs { std.sys.Net, tls.Tls } {
+    let WsStream {
+        stream,
+        rx_buf,
+        tx_buf,
+        frag_buf,
+        bytes_tx: _,
+        bytes_rx: _,
+        created_ns: _,
+        ping_sent_ns: _,
+        last_rtt_ns: _,
+        closed: _,
+    } = ws
+    let _ = rx_buf
+    let _ = tx_buf
+    let _ = frag_buf
+    TransportStream.close(move stream)
+}

@@ -1,0 +1,975 @@
+namespace freetg.transport
+
+test "sni_client_hello_splitter_splits_around_sni" {
+    // Synthetic TLS 1.3 handshake record (type=0x16, ver=0x0301, payload containing SNI)
+    let sni = "kws2.web.telegram.org"
+    let rec = std.bytes.Bytes.new()
+    rec.push_bytes([0x16, 0x03, 0x01, 0x00, 0x40])
+    rec.push_bytes(b"prefix_bytes_before_sni_")
+    rec.push_str(sni)
+    rec.push_bytes(b"_suffix_extensions")
+
+    let .Some(cut) = split_client_hello_around_sni(rec.view_of(), sni) else {
+        assert false
+        return
+    }
+    // 5 header + 24 prefix + (21 / 2 = 10) = 39
+    assert cut == 39
+    assert cut > 5 && cut < rec.len()
+    // Neither segment contains the full SNI string intact
+    let seg1 = rec.view_range(0, cut)
+    let seg2 = rec.view_range(cut, rec.len())
+    assert std.bytes.find(seg1, 0, seg1.len(), sni) == seg1.len()
+    assert std.bytes.find(seg2, 0, seg2.len(), sni) == seg2.len()
+
+    // Fallback when SNI is not found in payload still splits the record cleanly
+    let .Some(fb_cut) = split_client_hello_around_sni(rec.view_of(), "absent.example") else {
+        assert false
+        return
+    }
+    assert fb_cut > 5 && fb_cut < rec.len()
+
+    // Non-TLS record or too-short record returns .None
+    assert split_client_hello_around_sni(b"GET / HTTP/1.1\r\n", sni).is_none()
+    assert split_client_hello_around_sni([0x16, 0x03, 0x01, 0x00, 0x01], sni).is_none()
+}
+
+test "http_upgrade_request_and_rfc6455_accept_key" {
+    // RFC 6455 §1.3 official test vector
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    let req_cf = build_ws_upgrade_request("/apiws", "kws2.lovetrue.co.uk", "dGhlIHNhbXBsZSBub25jZQ==", true)
+    let s_cf = std.text.from_utf8_lossy(req_cf)
+    assert s_cf.starts_with("GET /apiws HTTP/1.1\r\nHost: kws2.lovetrue.co.uk\r\n")
+    assert s_cf.contains("Sec-WebSocket-Protocol: binary\r\n")
+    assert s_cf.ends_with("\r\n\r\n")
+
+    let req_w = build_ws_upgrade_request("/apiws", "my.workers.dev", "dGhlIHNhbXBsZSBub25jZQ==", false)
+    let s_w = std.text.from_utf8_lossy(req_w)
+    assert !s_w.contains("Sec-WebSocket-Protocol:")
+
+    // Incomplete headers
+    assert parse_http_upgrade_response(b"HTTP/1.1 101 Switching Protocols\r\n")? == .Incomplete
+
+    // Complete 101 with case-insensitive header and coalesced leftover WS bytes
+    let raw_ok = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\nLEFTOVER"
+    let parsed_ok = parse_http_upgrade_response(raw_ok)?
+    assert parsed_ok == .Parsed(HttpUpgradeResponse {
+        status: 101,
+        accept_header: .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        consumed: raw_ok.len() - 8,
+    })
+
+    // 429 and 403 status codes
+    let raw_429 = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\n\r\n"
+    assert parse_http_upgrade_response(raw_429)? == .Parsed(HttpUpgradeResponse {
+        status: 429,
+        accept_header: .None,
+        consumed: raw_429.len(),
+    })
+
+    // Header cap (> 32 KiB)
+    let huge: Vec<u8> = Vec.filled(MAX_HTTP_HEADER + 8, 'A')
+    assert (try parse_http_upgrade_response(huge)) is .Err(.HttpHeaderTooLarge)
+}
+
+test "ws_frame_codec_short_medium_large_and_oversized_guard" {
+    let mask: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d]
+
+    // Short (< 126)
+    let buf_s = std.bytes.Bytes.new()
+    encode_ws_client_frame(WS_OP_BINARY, b"hello-ws", mask, mut buf_s)
+    assert decode_ws_frame(buf_s.view_range(0, 4), MAX_WS_FRAME)? == .Incomplete
+    assert decode_ws_frame(buf_s.view_of(), MAX_WS_FRAME)? == .Frame(WsDecodedFrame {
+        fin: true,
+        opcode: WS_OP_BINARY,
+        payload: b"hello-ws".to_vec(),
+        consumed: buf_s.len(),
+    })
+
+    // Medium (126..65535 -> 300 bytes)
+    let med: Vec<u8> = Vec.filled(300, 0x5a)
+    let buf_m = std.bytes.Bytes.new()
+    encode_ws_client_frame(WS_OP_BINARY, med, mask, mut buf_m)
+    assert buf_m.len() == 2 + 2 + 4 + 300
+    assert decode_ws_frame(buf_m.view_of(), MAX_WS_FRAME)? == .Frame(WsDecodedFrame {
+        fin: true,
+        opcode: WS_OP_BINARY,
+        payload: med,
+        consumed: buf_m.len(),
+    })
+
+    // Large (>= 65536 -> 70000 bytes)
+    let big: Vec<u8> = Vec.filled(70_000, 0xc3)
+    let buf_l = std.bytes.Bytes.new()
+    encode_ws_server_frame(WS_OP_BINARY, true, big, mut buf_l)
+    assert buf_l.len() == 2 + 8 + 70_000
+    assert decode_ws_frame(buf_l.view_of(), MAX_WS_FRAME)? == .Frame(WsDecodedFrame {
+        fin: true,
+        opcode: WS_OP_BINARY,
+        payload: big,
+        consumed: buf_l.len(),
+    })
+
+    // Oversized header fails immediately even before payload arrives
+    let huge_hdr: [u8; 10] = [0x82, 127, 0, 0, 0, 0, 0x02, 0x00, 0x00, 0x00] // 32 MiB > 16 MiB
+    assert (try decode_ws_frame(huge_hdr, MAX_WS_FRAME)) is .Err(.WsFrameTooLarge { .. })
+}
+
+test "ws_frame_codec_roundtrip_property" (seed: u64, mut random: std.Tape) {
+    let mask: [u8; 4] = [
+        random.pick(256).to_u8(),
+        random.pick(256).to_u8(),
+        random.pick(256).to_u8(),
+        random.pick(256).to_u8(),
+    ]
+    let len = random.pick(320)
+    let data = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len { data.push_byte(random.pick(256).to_u8()) }
+    let wire = std.bytes.Bytes.new()
+    encode_ws_client_frame(WS_OP_BINARY, data.view_of(), mask, mut wire)
+    let dec = decode_ws_frame(wire.view_of(), MAX_WS_FRAME)?
+    assert dec == .Frame(WsDecodedFrame {
+        fin: true,
+        opcode: WS_OP_BINARY,
+        payload: data.into_vec(),
+        consumed: wire.len(),
+    })
+}
+
+priv fn extract_ws_key_from_request(req_bytes: [u8]) -> str {
+    let at: u64 = 0
+    while at < req_bytes.len() {
+        let s = at
+        let e = std.bytes.next_line(req_bytes, mut at)
+        let line = req_bytes[s..e]
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon < line.len() {
+            let name = std.text.from_utf8_lossy(line[0..colon])
+            if std.text.eq_ignore_ascii_case(name.trim(), "sec-websocket-key") {
+                return std.text.from_utf8_lossy(line[colon + 1..line.len()]).trim().clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn server_read_http_req(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.tasks.Tasks } fails { TransportError } {
+    loop {
+        let end = std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n\r\n")
+        if end < rx.len() {
+            return end + 4
+        }
+        let got = recv_fd_into(fd, mut rx, 4096)?
+        if got == 0 {
+            return rx.len()
+        }
+    }
+}
+
+priv fn server_read_one_ws_frame(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+) -> WsDecodedFrame needs { std.sys.Net, std.tasks.Tasks } fails { TransportError } {
+    loop {
+        match decode_ws_frame(rx.view_of(), MAX_WS_FRAME)? {
+            .Incomplete => {
+                let got = recv_fd_into(fd, mut rx, 4096)?
+                if got == 0 {
+                    fail .UnexpectedEof
+                }
+            }
+            .Frame(f) => {
+                rx.consume(f.consumed)
+                return f
+            }
+        }
+    }
+}
+
+priv fn take_fd_from_channel(
+    ch: std.sync.Channel<std.os.Fd>,
+) -> std.os.Fd fails { TransportError } {
+    try { ch.recv()? } catch {
+        std.sync.ChannelClosed {} => fail .Closed
+    }
+}
+
+priv fn send_fd_to_channel(
+    ch: std.sync.Channel<std.os.Fd>,
+    move fd: std.os.Fd,
+) needs { std.sys.Net } {
+    match move ch.try_send(move fd) {
+        .Ok(()) => {}
+        .Err(.Full { item }) => {
+            std.sys.Net.close_quiet(move item)
+            assert false
+        }
+        .Err(.Closed { item }) => {
+            std.sys.Net.close_quiet(move item)
+            assert false
+        }
+    }
+}
+
+priv fn run_mock_ws_echo_server(
+    ch: std.sync.Channel<std.os.Fd>,
+    server_saw_pong: std.sync.Atomic<bool>,
+    server_got_batch: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sim.ClockCtrl, std.sim.NetCtrl, std.tasks.Tasks } fails { TransportError } {
+    let server_fd = take_fd_from_channel(ch)?
+    defer std.sys.Net.close_quiet(move server_fd)
+
+    let rx = std.bytes.Bytes.new()
+    let req_len = server_read_http_req(server_fd, mut rx)?
+    let ws_key = extract_ws_key_from_request(rx.view_range(0, req_len))
+    rx.consume(req_len)
+    let accept = ws_accept_key(ws_key)
+
+    // Send 101 Upgrade + coalesced server PING frame in one write
+    let resp = std.bytes.Bytes.new()
+    resp.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    resp.push_str(accept)
+    resp.push_str("\r\n\r\n")
+    encode_ws_server_frame(WS_OP_PING, true, b"srvping", mut resp)
+    send_fd_all(server_fd, resp.view_of())?
+
+    // Read client binary, 2 batched binary frames, and client's auto-PONG
+    let got_data: u64 = 0
+    while got_data < 3 || !server_saw_pong.load(.Acquire) {
+        let f = server_read_one_ws_frame(server_fd, mut rx)?
+        if f.opcode == WS_OP_PONG && f.payload.view_of().eq(b"srvping") {
+            server_saw_pong.store(true, .Release)
+        } else if f.opcode == WS_OP_BINARY {
+            got_data += 1
+        }
+    }
+    server_got_batch.store(got_data, .Release)
+
+    // Send a 2-fragment continuation message back to client
+    let frag_out = std.bytes.Bytes.new()
+    encode_ws_server_frame(WS_OP_BINARY, false, b"hello-", mut frag_out)
+    encode_ws_server_frame(WS_OP_CONT, true, b"bloodcore!", mut frag_out)
+    send_fd_all(server_fd, frag_out.view_of())?
+
+    // Wait for client's PING, advance virtual clock by 37 ms, answer PONG + CLOSE
+    let ping_f = server_read_one_ws_frame(server_fd, mut rx)?
+    if ping_f.opcode != WS_OP_PING {
+        fail .WsProtocolError { detail: "expected client PING" }
+    }
+    std.sim.Env.advance(std.time.millis(37))
+    let tail_out = std.bytes.Bytes.new()
+    encode_ws_server_frame(WS_OP_PONG, true, ping_f.payload.view_of(), mut tail_out)
+    encode_ws_server_frame(WS_OP_CLOSE, true, [0x03, 0xe8], mut tail_out)
+    send_fd_all(server_fd, tail_out.view_of())?
+}
+
+priv fn run_mock_http_reject_server(
+    ch: std.sync.Channel<std.os.Fd>,
+    reply_status_line: str,
+) needs { std.sys.Net, std.tasks.Tasks } fails { TransportError } {
+    let fd = take_fd_from_channel(ch)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    let _ = server_read_http_req(fd, mut rx)?
+    send_fd_all(fd, reply_status_line)?
+}
+
+priv fn run_mock_tls13_ws_server(
+    ch: std.sync.Channel<std.os.Fd>,
+    ca_key: [u8; 32],
+    leaf_key: [u8; 32],
+    saw_split_client_hello: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    let server_fd = take_fd_from_channel(ch)?
+    defer std.sys.Net.close_quiet(move server_fd)
+
+    let host = "kws2.example.test"
+    let not_before = try { std.time.parse_rfc3339("1970-01-01T00:00:00Z")? } catch {
+        std.Malformed { .. } => fail .Tls { detail: "bad test cert not_before" }
+    }
+    let not_after = try { std.time.parse_rfc3339("2030-01-01T00:00:00Z")? } catch {
+        std.Malformed { .. } => fail .Tls { detail: "bad test cert not_after" }
+    }
+    let validity = tls.CertValidity { not_before, not_after }
+    let ca_der = try {
+        tls.cert_ca_p256(tls.CertAuthority {
+            common_name: "FreeTG Test CA",
+            key: ca_key,
+            serial: [1; 16],
+            validity,
+        })?
+    } catch {
+        e => fail .Tls { detail: "cert_ca: $e" }
+    }
+    let leaf_der = try {
+        tls.cert_leaf_p256(host, validity, ca_der, ca_key, leaf_key, [2; 16])?
+    } catch {
+        e => fail .Tls { detail: "cert_leaf: $e" }
+    }
+    let srv_key = try { tls.ServerKey.p256(leaf_key)? } catch {
+        e => fail .Tls { detail: "server_key: $e" }
+    }
+    let srv_cfg = tls.ServerConfig {
+        identities: [tls.ServerIdentity {
+            chain: [leaf_der],
+            key: srv_key,
+            names: [host.clone()],
+        }],
+        fallback: .Some(0),
+        alpn: [],
+        suites: [],
+        groups: [],
+    }
+    let tls_server = try { tls.Tls.open_server(move srv_cfg)? } catch {
+        _ => fail .Tls { detail: "open_server failed" }
+    }
+    defer tls.Tls.close_server(move tls_server)
+
+    let srv_conn = try { tls.Tls.accept(tls_server, [0x33; 32])? } catch {
+        e => fail map_tls_err(e)
+    }
+    defer tls.Tls.close(move srv_conn)
+
+    let rx: Vec<u8> = []
+    let tx: Vec<u8> = []
+    let tmp = std.bytes.Bytes.new()
+
+    // First read must see only segment 1 of the SNI-fragmented ClientHello
+    let seg1_len = recv_fd_into(server_fd, mut tmp, 16_384)?
+    if seg1_len <= 5 || tmp.byte(0) != 0x16 {
+        fail .Tls { detail: "expected TLS handshake record" }
+    }
+    let rec_len = 5 + ((tmp.byte(3).to_u64() << 8) | tmp.byte(4).to_u64())
+    if seg1_len < rec_len && std.bytes.find(tmp.view_of(), 0, tmp.len(), host) == tmp.len() {
+        saw_split_client_hello.store(true, .Release)
+    }
+    rx.push_bytes(tmp.view_of())
+
+    // Drive TLS 1.3 server handshake to completion
+    for _ in 0u64..32u64 {
+        let st = try { tls.Tls.step(srv_conn, mut rx, mut tx)? } catch {
+            e => fail map_tls_err(e)
+        }
+        if !tx.is_empty() {
+            send_fd_all(server_fd, tx.view_of())?
+            tx.clear()
+        }
+        if st is .ServerEstablished { .. } {
+            break
+        }
+        tmp.clear()
+        let got = recv_fd_into(server_fd, mut tmp, 16_384)?
+        if got == 0 {
+            fail .UnexpectedEof
+        }
+        rx.push_bytes(tmp.view_of())
+    }
+
+    // Read HTTP/1.1 WS Upgrade inside TLS 1.3
+    let plain_rx = std.bytes.Bytes.new()
+    let open_tmp: Vec<u8> = []
+    while std.bytes.find(plain_rx.view_of(), 0, plain_rx.len(), b"\r\n\r\n") == plain_rx.len() {
+        open_tmp.clear()
+        let o = try { tls.Tls.open_record(srv_conn, mut rx, mut open_tmp, mut tx)? } catch {
+            e => fail map_tls_err(e)
+        }
+        if !tx.is_empty() { send_fd_all(server_fd, tx.view_of())?; tx.clear() }
+        match o {
+            .Data => plain_rx.push_bytes(open_tmp.view_of()),
+            .Handled => {}
+            .PeerClosed => break,
+            .NeedMore => {
+                tmp.clear()
+                let got = recv_fd_into(server_fd, mut tmp, 16_384)?
+                if got == 0 { fail .UnexpectedEof }
+                rx.push_bytes(tmp.view_of())
+            }
+        }
+    }
+    let hdr_end = std.bytes.find(plain_rx.view_of(), 0, plain_rx.len(), b"\r\n\r\n") + 4
+    let ws_key = extract_ws_key_from_request(plain_rx.view_range(0, hdr_end))
+    plain_rx.consume(hdr_end)
+
+    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${ws_accept_key(ws_key)}\r\n\r\n"
+    try { tls.Tls.seal(srv_conn, resp, mut tx)? } catch {
+        e => fail map_tls_err(e)
+    }
+    send_fd_all(server_fd, tx.view_of())?
+    tx.clear()
+
+    // Read encrypted client binary WS frame and echo it back prefixed with "ok:"
+    let client_msg: Vec<u8> = []
+    loop {
+        match decode_ws_frame(plain_rx.view_of(), MAX_WS_FRAME)? {
+            .Frame(f) => {
+                plain_rx.consume(f.consumed)
+                client_msg = f.payload
+                break
+            }
+            .Incomplete => {
+                open_tmp.clear()
+                let o = try { tls.Tls.open_record(srv_conn, mut rx, mut open_tmp, mut tx)? } catch {
+                    e => fail map_tls_err(e)
+                }
+                if !tx.is_empty() { send_fd_all(server_fd, tx.view_of())?; tx.clear() }
+                match o {
+                    .Data => plain_rx.push_bytes(open_tmp.view_of()),
+                    .Handled => {}
+                    .PeerClosed => break,
+                    .NeedMore => {
+                        tmp.clear()
+                        let got = recv_fd_into(server_fd, mut tmp, 16_384)?
+                        if got == 0 { fail .UnexpectedEof }
+                        rx.push_bytes(tmp.view_of())
+                    }
+                }
+            }
+        }
+    }
+
+    let reply_payload = std.bytes.Bytes.new()
+    reply_payload.push_str("ok:")
+    reply_payload.push_bytes(client_msg.view_of())
+    let ws_reply = std.bytes.Bytes.new()
+    encode_ws_server_frame(WS_OP_BINARY, true, reply_payload.view_of(), mut ws_reply)
+    try { tls.Tls.seal(srv_conn, ws_reply.view_of(), mut tx)? } catch {
+        e => fail map_tls_err(e)
+    }
+    send_fd_all(server_fd, tx.view_of())?
+    tx.clear()
+}
+
+test "simnet_plain_ws_port80_upgrade_ping_rtt_fragmentation_and_close" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } {
+        std.sim.Env.seed(42)
+        let (client_fd, server_fd) = std.sim.SimNet.pair()?
+        let fd_ch = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move fd_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+        send_fd_to_channel(fd_ch, move server_fd)
+
+        let server_saw_pong = std.sync.Atomic.new<bool>(false)
+        let server_got_batch = std.sync.Atomic.new<u64>(0)
+
+        scope {
+            let srv_task = fork {
+                run_mock_ws_echo_server(fd_ch, server_saw_pong, server_got_batch)?
+            }
+            errdefer std.tasks.Task.cancel(move srv_task)
+
+            let stream = TransportStream.from_plain_fd(move client_fd)
+            let ws = WsStream.upgrade_over_stream(move stream, "lovetrue.co.uk", "/apiws", true)?
+            defer WsStream.close(move ws)
+
+            assert !ws.is_tls()
+            assert ws.is_idle_healthy(std.sys.Clock.now(), 45_000_000_000)
+
+            ws.send_binary(b"first-pkt")?
+            let batch: Vec<Vec<u8>> = [b"part-a".to_vec(), b"part-b".to_vec()]
+            ws.send_binary_batch(batch)?
+
+            // recv_message automatically answers coalesced server PING and reassembles 2 fragments
+            let msg_opt = ws.recv_message()?
+            assert msg_opt is .Some(msg) && msg.view_of().eq(b"hello-bloodcore!")
+
+            // Client PING -> PONG measures exact 37 ms RTT, then CLOSE ends stream with .None
+            ws.send_ping()?
+            assert ws.recv_message()?.is_none()
+            assert ws.is_closed()
+            assert ws.take_last_rtt_ns() == .Some(37_000_000)
+            assert ws.bytes_tx() > 0 && ws.bytes_rx() > 0
+
+            let srv_res = std.tasks.Task.join(move srv_task)
+            assert srv_res.is_ok()
+        }
+
+        assert server_saw_pong.load(.Acquire)
+        assert server_got_batch.load(.Acquire) == 3
+    }
+}
+
+test "simnet_ws_upgrade_http_429_403_and_accept_mismatch" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } {
+        std.sim.Env.seed(7)
+
+        // Case 1: HTTP 429 -> RateLimited
+        let (c1, s1) = std.sim.SimNet.pair()?
+        let ch1 = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move ch1) { move fd => std.sys.Net.close_quiet(move fd) }
+        send_fd_to_channel(ch1, move s1)
+        scope {
+            let t1 = fork { run_mock_http_reject_server(ch1, "HTTP/1.1 429 Too Many Requests\r\n\r\n")? }
+            errdefer std.tasks.Task.cancel(move t1)
+            let r1 = try WsStream.upgrade_over_stream(TransportStream.from_plain_fd(move c1), "my.workers.dev", "/apiws", false)
+            match move r1 {
+                .Ok(ws) => { WsStream.close(move ws); assert false }
+                .Err(e) => assert e == .RateLimited
+            }
+            let r1_srv = std.tasks.Task.join(move t1)
+            assert r1_srv.is_ok()
+        }
+
+        // Case 2: HTTP 403 -> HttpRejected { status: 403 }
+        let (c2, s2) = std.sim.SimNet.pair()?
+        let ch2 = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move ch2) { move fd => std.sys.Net.close_quiet(move fd) }
+        send_fd_to_channel(ch2, move s2)
+        scope {
+            let t2 = fork { run_mock_http_reject_server(ch2, "HTTP/1.1 403 Forbidden\r\n\r\n")? }
+            errdefer std.tasks.Task.cancel(move t2)
+            let r2 = try WsStream.upgrade_over_stream(TransportStream.from_plain_fd(move c2), "lovetrue.co.uk", "/apiws", true)
+            match move r2 {
+                .Ok(ws) => { WsStream.close(move ws); assert false }
+                .Err(e) => assert e == .HttpRejected { status: 403 }
+            }
+            let r2_srv = std.tasks.Task.join(move t2)
+            assert r2_srv.is_ok()
+        }
+
+        // Case 3: HTTP 101 with wrong Sec-WebSocket-Accept -> WsAcceptMismatch
+        let (c3, s3) = std.sim.SimNet.pair()?
+        let ch3 = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move ch3) { move fd => std.sys.Net.close_quiet(move fd) }
+        send_fd_to_channel(ch3, move s3)
+        scope {
+            let t3 = fork { run_mock_http_reject_server(ch3, "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: invalid==\r\n\r\n")? }
+            errdefer std.tasks.Task.cancel(move t3)
+            let r3 = try WsStream.upgrade_over_stream(TransportStream.from_plain_fd(move c3), "lovetrue.co.uk", "/apiws", true)
+            match move r3 {
+                .Ok(ws) => { WsStream.close(move ws); assert false }
+                .Err(e) => assert e == .WsAcceptMismatch
+            }
+            let r3_srv = std.tasks.Task.join(move t3)
+            assert r3_srv.is_ok()
+        }
+    }
+}
+
+priv linear enum VmConnSlot {
+    Empty,
+    ClientHs(tls.TlsHandshake),
+    ServerHs(tls.ServerHandshake),
+    Live(tls.Session),
+}
+
+priv linear struct VmTlsState {
+    conns: Vec<VmConnSlot>
+    servers: Vec<Option<tls.TlsServer>>
+}
+
+priv fn vm_conn_drop(move slot: VmConnSlot) {
+    match move slot {
+        .Empty => {}
+        .ClientHs(hs) => { let _ = tls.TlsHandshake.abort(move hs) }
+        .ServerHs(hs) => { let _ = tls.ServerHandshake.abort(move hs) }
+        .Live(sess) => tls.Session.abort(move sess)
+    }
+}
+
+priv fn vm_tls_drop(move st: VmTlsState) {
+    let VmTlsState { conns, servers } = st
+    Vec.drain_with(move conns) { move slot => vm_conn_drop(move slot) }
+    Vec.drain_with(move servers) { move srv =>
+        if move srv is .Some(s) {
+            tls.TlsServer.close(move s)
+        }
+    }
+}
+
+priv fn vm_tls_release(move s: Shared<Mutex<VmTlsState>>) {
+    Shared.release_mutex_with(move s) { move st => vm_tls_drop(move st) }
+}
+
+priv fn vm_tls_err(msg: str) -> tls.Error {
+    tls.Error.Io { fault: std.sys.IoError { kind: .Invalid, path: msg.clone() } }
+}
+
+priv layer VmTls(): tls.Tls {
+    let issuer: tls.Conn.Issuer = tls.Conn.Issuer.next()
+    let state: Shared<Mutex<VmTlsState>> = Shared.new_mutex(VmTlsState {
+        conns: Vec.new_linear<VmConnSlot>(),
+        servers: Vec.new_linear<Option<tls.TlsServer>>(),
+    })
+    defer vm_tls_release(move state)
+
+    fn open_client(
+        server_name: tls.ServerName,
+        roots: Shared<tls.TrustStore>,
+        alpn: [str],
+        sig_schemes: [tls.SigScheme],
+        groups: [tls.Group],
+        seed: [u8; 32],
+        now: std.time.Timestamp,
+    ) -> tls.Conn fails { tls.Error } {
+        let store = roots.with { r => r.clone() }
+        let cfg = tls.ClientConfig {
+            server_name: server_name.clone(),
+            roots: store,
+            alpn: alpn.to_vec(),
+            sig_schemes: sig_schemes.to_vec(),
+            groups: groups.to_vec(),
+        }
+        let hs = tls.TlsHandshake.client(move cfg, seed, now)
+        let idx = Shared.with_mutex(state) { mut st =>
+            let i = st.conns.len().to_u32()
+            Vec.push_linear(mut st.conns, .ClientHs(hs))
+            i
+        }
+        tls.Conn.mint(issuer, idx, 1)
+    }
+
+    fn open_server(move config: tls.ServerConfig) -> tls.Server fails { tls.ServerConfigError, tls.Error } {
+        let srv = tls.TlsServer.from_config(move config)?
+        let idx = Shared.with_mutex(state) { mut st =>
+            let i = st.servers.len().to_u32()
+            Vec.push_linear(mut st.servers, .Some(srv))
+            i
+        }
+        tls.Server.mint(issuer, idx, 1)
+    }
+
+    fn accept(server: tls.Server, seed: [u8; 32]) -> tls.Conn fails { tls.Error } {
+        let .Some((sidx, _)) = tls.Server.parts(server, issuer) else {
+            fail vm_tls_err("bad server handle")
+        }
+        let idx_res: Result<u32, tls.Error> = Shared.with_mutex(state) { mut st =>
+            let slot_i = sidx.to_u64()
+            if slot_i >= st.servers.len() {
+                return .Err(vm_tls_err("server index out of bounds"))
+            }
+            let taken = std.mem.replace(mut st.servers[slot_i], .None)
+            let .Some(srv) = taken else {
+                return .Err(vm_tls_err("server closed"))
+            }
+            let hs = tls.TlsServer.handshake(srv, seed)
+            let prev_srv = std.mem.replace(mut st.servers[slot_i], .Some(srv))
+            if move prev_srv is .Some(old) {
+                tls.TlsServer.close(move old)
+            }
+            let cidx = st.conns.len().to_u32()
+            Vec.push_linear(mut st.conns, .ServerHs(hs))
+            .Ok(cidx)
+        }
+        let idx = idx_res?
+        tls.Conn.mint(issuer, idx, 1)
+    }
+
+    fn close_server(move server: tls.Server) {
+        match move tls.Server.into_parts(move server, issuer) {
+            .Ok((sidx, _)) => {
+                Shared.with_mutex(state) { mut st =>
+                    let slot_i = sidx.to_u64()
+                    if slot_i < st.servers.len() {
+                        let taken = std.mem.replace(mut st.servers[slot_i], .None)
+                        if move taken is .Some(srv) {
+                            tls.TlsServer.close(move srv)
+                        }
+                    }
+                }
+            }
+            .Err(other) => tls.Server.abandon(move other),
+        }
+    }
+
+    fn step(c: tls.Conn, mut rx: Vec<u8>, mut tx: Vec<u8>) -> tls.Step fails { tls.Error } {
+        let .Some((cidx, _)) = tls.Conn.parts(c, issuer) else {
+            fail vm_tls_err("bad conn handle")
+        }
+        let rx_b = std.bytes.Bytes.from_vec(std.mem.take(mut rx))
+        let tx_b = std.bytes.Bytes.from_vec(std.mem.take(mut tx))
+        let out_step: Result<tls.Step, tls.Error> = Shared.with_mutex(state) { mut st =>
+            let slot_i = cidx.to_u64()
+            if slot_i >= st.conns.len() {
+                return .Err(vm_tls_err("conn index out of bounds"))
+            }
+            let slot = std.mem.replace(mut st.conns[slot_i], .Empty)
+            match move slot {
+                .ClientHs(hs) => {
+                    match move try tls.TlsHandshake.step(move hs, mut rx_b, mut tx_b) {
+                        .Ok(.NeedMore { hs: next_hs }) => {
+                            let prev = std.mem.replace(mut st.conns[slot_i], .ClientHs(next_hs))
+                            vm_conn_drop(move prev)
+                            .Ok(tls.Step.NeedMore)
+                        }
+                        .Ok(.Established { session, peer }) => {
+                            let prev = std.mem.replace(mut st.conns[slot_i], .Live(session))
+                            vm_conn_drop(move prev)
+                            .Ok(tls.Step.Established { peer })
+                        }
+                        .Err(e) => .Err(e),
+                    }
+                }
+                .ServerHs(hs) => {
+                    match move try tls.ServerHandshake.step(move hs, mut rx_b, mut tx_b) {
+                        .Ok(.NeedMore { hs: next_hs }) => {
+                            let prev = std.mem.replace(mut st.conns[slot_i], .ServerHs(next_hs))
+                            vm_conn_drop(move prev)
+                            .Ok(tls.Step.NeedMore)
+                        }
+                        .Ok(.Established { session, peer }) => {
+                            let prev = std.mem.replace(mut st.conns[slot_i], .Live(session))
+                            vm_conn_drop(move prev)
+                            .Ok(tls.Step.ServerEstablished { peer })
+                        }
+                        .Err(e) => .Err(e),
+                    }
+                }
+                other => {
+                    let prev = std.mem.replace(mut st.conns[slot_i], move other)
+                    vm_conn_drop(move prev)
+                    .Err(vm_tls_err("conn not handshaking"))
+                }
+            }
+        }
+        rx = rx_b.into_vec()
+        tx = tx_b.into_vec()
+        out_step?
+    }
+
+    fn open_record(
+        c: tls.Conn,
+        mut rx: Vec<u8>,
+        mut plain: Vec<u8>,
+        mut tx: Vec<u8>,
+    ) -> tls.Opened fails { tls.Error } {
+        let .Some((cidx, _)) = tls.Conn.parts(c, issuer) else {
+            fail vm_tls_err("bad conn handle")
+        }
+        let rx_b = std.bytes.Bytes.from_vec(std.mem.take(mut rx))
+        let plain_b = std.bytes.Bytes.from_vec(std.mem.take(mut plain))
+        let tx_b = std.bytes.Bytes.from_vec(std.mem.take(mut tx))
+        let out: Result<tls.Opened, tls.Error> = Shared.with_mutex(state) { mut st =>
+            let slot_i = cidx.to_u64()
+            let slot = std.mem.replace(mut st.conns[slot_i], .Empty)
+            match move slot {
+                .Live(sess) => {
+                    let r = try tls.Session.open(mut sess, mut rx_b, mut plain_b, mut tx_b)
+                    let prev = std.mem.replace(mut st.conns[slot_i], .Live(sess))
+                    vm_conn_drop(move prev)
+                    r
+                }
+                other => {
+                    let prev = std.mem.replace(mut st.conns[slot_i], move other)
+                    vm_conn_drop(move prev)
+                    .Err(vm_tls_err("conn not live"))
+                }
+            }
+        }
+        rx = rx_b.into_vec()
+        plain = plain_b.into_vec()
+        tx = tx_b.into_vec()
+        out?
+    }
+
+    fn seal_pair(c: tls.Conn, head: [u8], body: [u8], mut tx: Vec<u8>) fails { tls.Error } {
+        let .Some((cidx, _)) = tls.Conn.parts(c, issuer) else {
+            fail vm_tls_err("bad conn handle")
+        }
+        let tx_b = std.bytes.Bytes.from_vec(std.mem.take(mut tx))
+        tx_b.reserve(tls.sealed_len(head.len() + body.len()))
+        let out: Result<(), tls.Error> = Shared.with_mutex(state) { mut st =>
+            let slot_i = cidx.to_u64()
+            let slot = std.mem.replace(mut st.conns[slot_i], .Empty)
+            match move slot {
+                .Live(sess) => {
+                    let r = tls.Session.seal_pair(mut sess, head, body, mut tx_b)
+                    let prev = std.mem.replace(mut st.conns[slot_i], .Live(sess))
+                    vm_conn_drop(move prev)
+                    r
+                }
+                other => {
+                    let prev = std.mem.replace(mut st.conns[slot_i], move other)
+                    vm_conn_drop(move prev)
+                    .Err(vm_tls_err("conn not live"))
+                }
+            }
+        }
+        tx = tx_b.into_vec()
+        out?
+    }
+
+    fn update_keys(c: tls.Conn, request: tls.UpdateRequest, mut tx: Vec<u8>) fails { tls.Error } {
+        let .Some((cidx, _)) = tls.Conn.parts(c, issuer) else {
+            fail vm_tls_err("bad conn handle")
+        }
+        let tx_b = std.bytes.Bytes.from_vec(std.mem.take(mut tx))
+        let out: Result<(), tls.Error> = Shared.with_mutex(state) { mut st =>
+            let slot_i = cidx.to_u64()
+            let slot = std.mem.replace(mut st.conns[slot_i], .Empty)
+            match move slot {
+                .Live(sess) => {
+                    let r = tls.Session.update_keys(mut sess, request, mut tx_b)
+                    let prev = std.mem.replace(mut st.conns[slot_i], .Live(sess))
+                    vm_conn_drop(move prev)
+                    r
+                }
+                other => {
+                    let prev = std.mem.replace(mut st.conns[slot_i], move other)
+                    vm_conn_drop(move prev)
+                    .Err(vm_tls_err("conn not live"))
+                }
+            }
+        }
+        tx = tx_b.into_vec()
+        out?
+    }
+
+    fn is_alive(c: tls.Conn) -> bool {
+        let .Some((cidx, _)) = tls.Conn.parts(c, issuer) else { return false }
+        Shared.with_mutex(state) { mut st =>
+            let slot_i = cidx.to_u64()
+            if slot_i >= st.conns.len() { return false }
+            let slot = std.mem.replace(mut st.conns[slot_i], .Empty)
+            let (alive, restored) = match move slot {
+                .Live(sess) => {
+                    let a = tls.Session.is_alive(sess)
+                    (a, VmConnSlot.Live(sess))
+                }
+                other => (false, move other),
+            }
+            let prev = std.mem.replace(mut st.conns[slot_i], move restored)
+            vm_conn_drop(move prev)
+            alive
+        }
+    }
+
+    fn peer_closed(c: tls.Conn) -> bool {
+        let .Some((cidx, _)) = tls.Conn.parts(c, issuer) else { return false }
+        Shared.with_mutex(state) { mut st =>
+            let slot_i = cidx.to_u64()
+            if slot_i >= st.conns.len() { return false }
+            let slot = std.mem.replace(mut st.conns[slot_i], .Empty)
+            let (closed, restored) = match move slot {
+                .Live(sess) => {
+                    let cl = tls.Session.peer_closed(sess)
+                    (cl, VmConnSlot.Live(sess))
+                }
+                other => (false, move other),
+            }
+            let prev = std.mem.replace(mut st.conns[slot_i], move restored)
+            vm_conn_drop(move prev)
+            closed
+        }
+    }
+
+    fn close_notify(move c: tls.Conn, mut tx: Vec<u8>) -> bool {
+        match move tls.Conn.into_parts(move c, issuer) {
+            .Ok((cidx, _)) => {
+                let tx_b = std.bytes.Bytes.from_vec(std.mem.take(mut tx))
+                let queued = Shared.with_mutex(state) { mut st =>
+                    let slot_i = cidx.to_u64()
+                    if slot_i >= st.conns.len() { return false }
+                    let slot = std.mem.replace(mut st.conns[slot_i], .Empty)
+                    match move slot {
+                        .Live(sess) => {
+                            let ok = tls.Session.is_alive(sess)
+                            tls.Session.close_notify(move sess, mut tx_b)
+                            ok
+                        }
+                        other => {
+                            vm_conn_drop(move other)
+                            false
+                        }
+                    }
+                }
+                tx = tx_b.into_vec()
+                queued
+            }
+            .Err(other) => {
+                tls.Conn.abandon(move other)
+                false
+            }
+        }
+    }
+
+    fn close(move c: tls.Conn) {
+        match move tls.Conn.into_parts(move c, issuer) {
+            .Ok((cidx, _)) => {
+                Shared.with_mutex(state) { mut st =>
+                    let slot_i = cidx.to_u64()
+                    if slot_i < st.conns.len() {
+                        let slot = std.mem.replace(mut st.conns[slot_i], .Empty)
+                        vm_conn_drop(move slot)
+                    }
+                }
+            }
+            .Err(other) => tls.Conn.abandon(move other),
+        }
+    }
+}
+
+test "simnet_tls13_sni_fragmentation_and_wss_roundtrip" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        VmTls(),
+    } {
+        std.sim.Env.seed(99)
+        let host = "kws2.example.test"
+        let validity = tls.CertValidity {
+            not_before: std.time.parse_rfc3339("1970-01-01T00:00:00Z")?,
+            not_after: std.time.parse_rfc3339("2030-01-01T00:00:00Z")?,
+        }
+        let ca_key: [u8; 32] = [0x11; 32]
+        let leaf_key: [u8; 32] = [0x22; 32]
+        let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+            common_name: "FreeTG Test CA",
+            key: ca_key,
+            serial: [1; 16],
+            validity,
+        })?
+
+        let store = tls.TrustStore.new()
+        store.insert_der(ca_der)?
+        let roots = Shared.new(move store)
+        defer Shared.release(move roots)
+
+        let (client_fd, server_fd) = std.sim.SimNet.pair()?
+        let fd_ch = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move fd_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+        send_fd_to_channel(fd_ch, move server_fd)
+
+        let saw_split_client_hello = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let srv_task = fork {
+                run_mock_tls13_ws_server(fd_ch, ca_key, leaf_key, saw_split_client_hello)?
+            }
+            errdefer std.tasks.Task.cancel(move srv_task)
+
+            let tls_stream = TransportStream.wrap_tls(move client_fd, host, roots, true)?
+            let ws = WsStream.upgrade_over_stream(move tls_stream, host, "/apiws", true)?
+            defer WsStream.close(move ws)
+
+            assert ws.is_tls()
+            ws.send_binary(b"mtproto-over-fragmented-tls13-ws")?
+            let reply_opt = ws.recv_message()?
+            assert reply_opt is .Some(reply) && reply.view_of().eq(b"ok:mtproto-over-fragmented-tls13-ws")
+
+            let srv_res = std.tasks.Task.join(move srv_task)
+            assert srv_res.is_ok()
+        }
+
+        assert saw_split_client_hello.load(.Acquire)
+    }
+}

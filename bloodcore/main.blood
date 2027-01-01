@@ -5,20 +5,22 @@ pub const VERSION: str = "0.1.0"
 
 @derive(Eq, Show)
 priv enum SelftestError {
-    CheckFailed { step: str },
+    CheckFailed { detail: str },
 }
 
-priv fn run_selftest() needs { std.sys.Random } fails { freetg.crypto.CryptoError, SelftestError } {
-    // 1. Secret parsing & formatting
-    let secret = freetg.crypto.normalize_secret("dd${freetg.crypto.DEFAULT_SECRET}")?
+priv fn run_crypto_selftest() needs { std.sys.Random } fails { SelftestError } {
+    let secret = try { freetg.crypto.normalize_secret("dd${freetg.crypto.DEFAULT_SECRET}")? } catch {
+        e => fail .CheckFailed { detail: "normalize_secret: $e" }
+    }
     if freetg.crypto.secret_to_hex(secret) != freetg.crypto.DEFAULT_SECRET {
-        fail .CheckFailed { step: "secret_to_hex" }
+        fail .CheckFailed { detail: "secret_to_hex" }
     }
 
-    // 2. AES-256-CTR streaming + advance + from_slices + wipe
     let key: [u8; 32] = [0x17; 32]
     let iv: [u8; 16] = [0x29; 16]
-    let c1 = freetg.crypto.Aes256Ctr.from_slices(key, iv)?
+    let c1 = try { freetg.crypto.Aes256Ctr.from_slices(key, iv)? } catch {
+        e => fail .CheckFailed { detail: "aes_from_slices: $e" }
+    }
     let c2 = freetg.crypto.Aes256Ctr.new(key, iv)
     c1.advance(16)
     c2.advance(16)
@@ -28,14 +30,13 @@ priv fn run_selftest() needs { std.sys.Random } fails { freetg.crypto.CryptoErro
     c1.wipe()
     c2.wipe()
     if !dec.view_of().eq(sample) {
-        fail .CheckFailed { step: "aes256_ctr_roundtrip" }
+        fail .CheckFailed { detail: "aes256_ctr_roundtrip" }
     }
 
-    // 3. Obfuscated2 client handshake + relay init
     let rnd: [u8; 64] = [0; 64]
     for i in 0u64..64u64 { rnd[i] = ((i * 37 + 17) & 0xff).to_u8() }
     if freetg.crypto.is_reserved_obfs2_prefix(rnd) {
-        fail .CheckFailed { step: "reserved_prefix" }
+        fail .CheckFailed { detail: "reserved_prefix" }
     }
     let client_init = freetg.crypto.build_client_obfs2_from_entropy(
         rnd,
@@ -45,37 +46,144 @@ priv fn run_selftest() needs { std.sys.Random } fails { freetg.crypto.CryptoErro
         .Secure,
     )
     let .Some(hs) = freetg.crypto.try_handshake(client_init.init_bytes, secret) else {
-        fail .CheckFailed { step: "try_handshake" }
+        fail .CheckFailed { detail: "try_handshake" }
     }
     if hs.dc_id != 2 || hs.dc_idx != -2 || !hs.is_media || hs.is_test_dc || hs.proto_tag != .Secure {
-        fail .CheckFailed { step: "handshake_fields" }
+        fail .CheckFailed { detail: "handshake_fields" }
     }
 
-    let relay = freetg.crypto.generate_relay_init(hs.proto_tag, hs.dc_idx)?
+    let relay = try { freetg.crypto.generate_relay_init(hs.proto_tag, hs.dc_idx)? } catch {
+        e => fail .CheckFailed { detail: "generate_relay_init: $e" }
+    }
     if freetg.crypto.is_reserved_obfs2_prefix(relay.init_bytes) {
-        fail .CheckFailed { step: "relay_prefix" }
+        fail .CheckFailed { detail: "relay_prefix" }
     }
 
-    // 4. MTProto packet framing + MsgSplitter
     let body: [u8; 24] = [0x42; 24]
-    let wire_reply = freetg.crypto.encode_mtproto_reply(body, .Secure)?
-    let decoded = freetg.crypto.decode_mtproto_packet(wire_reply, .Secure)?
+    let wire_reply = try { freetg.crypto.encode_mtproto_reply(body, .Secure)? } catch {
+        e => fail .CheckFailed { detail: "encode_mtproto_reply: $e" }
+    }
+    let decoded = try { freetg.crypto.decode_mtproto_packet(wire_reply, .Secure)? } catch {
+        e => fail .CheckFailed { detail: "decode_mtproto_packet: $e" }
+    }
     if !(decoded is .Packet(pkt) && pkt.body.view_of().eq(body)) {
-        fail .CheckFailed { step: "packet_decode" }
+        fail .CheckFailed { detail: "packet_decode" }
     }
 
     let cipher_chunk = relay.encryptor.apply_vec(wire_reply)
     let splitter = freetg.crypto.MsgSplitter.new(.Secure)
     let parts = splitter.split(cipher_chunk, wire_reply)
     if splitter.is_disabled() || splitter.buffered_len() != 0 || parts.len() != 1 {
-        fail .CheckFailed { step: "msg_splitter" }
+        fail .CheckFailed { detail: "msg_splitter" }
     }
     if splitter.flush().is_some() {
-        fail .CheckFailed { step: "msg_splitter_flush" }
+        fail .CheckFailed { detail: "msg_splitter_flush" }
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+priv fn run_transport_selftest() fails { SelftestError } {
+    let sni = "kws2.web.telegram.org"
+    let rec = std.bytes.Bytes.new()
+    rec.push_bytes([0x16, 0x03, 0x01, 0x00, 0x30])
+    rec.push_bytes(b"client_hello_head_")
+    rec.push_str(sni)
+    rec.push_bytes(b"_tail")
+    let .Some(cut) = freetg.transport.split_client_hello_around_sni(rec.view_of(), sni) else {
+        fail .CheckFailed { detail: "sni_split" }
+    }
+    if cut <= 5 || cut >= rec.len() {
+        fail .CheckFailed { detail: "sni_split_bounds" }
+    }
+    if freetg.transport.timeout_ms_to_timespec(1500).is_none() {
+        fail .CheckFailed { detail: "timeout_timespec" }
+    }
+
+    if freetg.transport.ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
+        fail .CheckFailed { detail: "ws_accept_key" }
+    }
+    let req = freetg.transport.build_ws_upgrade_request("/apiws", "lovetrue.co.uk", "dGhlIHNhbXBsZSBub25jZQ==", true)
+    if req.is_empty() {
+        fail .CheckFailed { detail: "ws_upgrade_req" }
+    }
+    let resp = try {
+        freetg.transport.parse_http_upgrade_response(
+            b"HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+        )?
+    } catch {
+        e => fail .CheckFailed { detail: "ws_upgrade_resp: $e" }
+    }
+    if !(resp is .Parsed(r) && r.status == 101) {
+        fail .CheckFailed { detail: "ws_upgrade_status" }
+    }
+
+    let wire = std.bytes.Bytes.new()
+    freetg.transport.encode_ws_client_frame(freetg.transport.WS_OP_BINARY, b"bloodcore-ws", [1, 2, 3, 4], mut wire)
+    let dec = try { freetg.transport.decode_ws_frame(wire.view_of(), freetg.transport.MAX_WS_FRAME)? } catch {
+        e => fail .CheckFailed { detail: "ws_client_frame: $e" }
+    }
+    if !(dec is .Frame(f) && f.payload.view_of().eq(b"bloodcore-ws")) {
+        fail .CheckFailed { detail: "ws_client_payload" }
+    }
+    let srv_wire = std.bytes.Bytes.new()
+    freetg.transport.encode_ws_server_frame(freetg.transport.WS_OP_BINARY, true, b"srv", mut srv_wire)
+    let srv_dec = try { freetg.transport.decode_ws_frame(srv_wire.view_of(), freetg.transport.MAX_WS_FRAME)? } catch {
+        e => fail .CheckFailed { detail: "ws_server_frame: $e" }
+    }
+    if !(srv_dec is .Frame(sf) && sf.payload.view_of().eq(b"srv")) {
+        fail .CheckFailed { detail: "ws_server_payload" }
+    }
+}
+
+priv fn run_selftest() needs { std.sys.Random } fails { SelftestError } {
+    run_crypto_selftest()?
+    run_transport_selftest()?
+}
+
+priv fn probe_ws_endpoint(
+    ip: str,
+    port: u16,
+    host: str,
+    use_tls: bool,
+    frag_tls: bool,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
+    let store = if use_tls {
+        try { tls.TrustStore.system()? } catch {
+            e => fail .Tls { detail: "system_roots: $e" }
+        }
+    } else {
+        tls.TrustStore.new()
+    }
+    let roots = Shared.new(move store)
+    defer Shared.release(move roots)
+
+    let cfg = freetg.transport.WsConnectConfig {
+        ip: ip.clone(),
+        port,
+        sni_host: host.clone(),
+        http_host: host.clone(),
+        path: "/apiws",
+        is_cf_direct: true,
+        use_tls,
+        frag_tls,
+        timeout_ms: 3000,
+    }
+    let ws = freetg.transport.WsStream.connect(cfg, roots)?
+    defer freetg.transport.WsStream.close(move ws)
+
+    let _ = ws.is_tls()
+    let _ = ws.is_closed()
+    let _ = ws.is_idle_healthy(std.sys.Clock.now(), 45_000_000_000)
+    let _ = ws.created_ns()
+    ws.send_ping()?
+    ws.send_binary(b"")?
+    ws.send_binary_batch([])?
+    let _ = ws.recv_message()?
+    let _ = ws.take_last_rtt_ns()
+    let _ = ws.bytes_tx()
+    let _ = ws.bytes_rx()
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.TlsRoots } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() > 0 {
         let cmd = args[0]
@@ -88,10 +196,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random } fails {
                 run_selftest()?
                 true
             } catch {
-                SelftestError.CheckFailed { step } => {
-                    std.sys.Stdio.eprintln("FREETG_BLOODCORE_SELFTEST_FAILED: $step")
-                    false
-                }
                 e => {
                     std.sys.Stdio.eprintln("FREETG_BLOODCORE_SELFTEST_FAILED: $e")
                     false
@@ -103,10 +207,33 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random } fails {
             }
             return 1
         }
+        if cmd == "--probe-ws" && args.len() >= 4 {
+            let ip = args[1]
+            let port = (std.num.parse_u64(args[2]) ?? 443).to_u16()
+            let host = args[3]
+            let use_tls = port != 80
+            let frag_tls = args.len() >= 5 && args[4] == "--frag-tls"
+            let ok = provide { std.tasks.PoolTasks, tls.Unaudited } {
+                try {
+                    probe_ws_endpoint(ip, port, host, use_tls, frag_tls)?
+                    true
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("PROBE_FAILED: $e")
+                        false
+                    }
+                }
+            }
+            if ok {
+                std.sys.Stdio.write_out("PROBE_WS_OK\n")?
+                return 0
+            }
+            return 1
+        }
     }
 
     std.sys.Stdio.write_out(
-        "FreeTG BloodCore $VERSION (experimental Stage 1: crypto & MTProto framing)\nUsage: freetg-bloodcore [--version | --selftest]\n",
+        "FreeTG BloodCore $VERSION (experimental Stage 2: crypto + WS/TLS 1.3 + SNI frag)\nUsage: freetg-bloodcore [--version | --selftest | --probe-ws <ip> <port> <host> [--frag-tls]]\n",
     )?
     0
 }
