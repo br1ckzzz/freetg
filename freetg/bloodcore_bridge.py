@@ -26,7 +26,10 @@ from .server import DEFAULT_SECRET, _human_bytes
 log = logging.getLogger("freetg.bloodcore")
 
 _VALID_MODES = frozenset({"auto", "v1", "v2"})
-_VALID_BYPASS_MODES = frozenset({"auto", "port80", "windivert", "windivert1", "tls_frag", "direct"})
+_TLS_FRAG_BYPASS_MODES = frozenset({"tls_frag", "tls_record_split", "tls_multi_cut"})
+_VALID_BYPASS_MODES = frozenset(
+    {"auto", "port80", "windivert", "windivert1", "tls_frag", "tls_record_split", "tls_multi_cut", "direct"}
+)
 
 
 def _human_bytes_ru(n: int) -> str:
@@ -74,7 +77,7 @@ def build_bloodcore_args(
     pool_size = max(0, min(10, int(cfg.get("pool_size", 3))))
     interval_sec = max(1, int(round(float(stats_interval or 1.0))))
     worker_domain = sanitize_worker_domain(str(cfg.get("worker_domain", "")))
-    frag_tls = bool(cfg.get("frag_tls", False)) or bypass_mode == "tls_frag"
+    frag_tls = bool(cfg.get("frag_tls", False)) or bypass_mode in _TLS_FRAG_BYPASS_MODES
     cfg_dir = Path(config_dir) if config_dir is not None else APP_DIR
 
     args: List[str] = [
@@ -249,7 +252,7 @@ class BloodCoreEngine:
                 "last_rtt_ms": 0,
                 "last_dc": 0,
                 "last_route": "",
-                "frag_tls": bool(cfg.get("frag_tls", False)) or bypass_mode == "tls_frag",
+                "frag_tls": bool(cfg.get("frag_tls", False)) or bypass_mode in _TLS_FRAG_BYPASS_MODES,
                 "frag_strategy": "none",
                 "prefer_port80_cf": bypass_mode == "port80",
             }
@@ -586,7 +589,8 @@ class BloodCoreEngine:
 
         bytes_tx = int(st.get("bytes_tx", 0) or 0)
         bytes_rx = int(st.get("bytes_rx", 0) or 0)
-        last_route = st.get("last_route") or None
+        raw_route = str(st.get("last_route") or "").strip()
+        last_route = None if (not raw_route or raw_route.lower() == "none") else raw_route
         prefer_port80 = bool(st.get("prefer_port80_cf", False))
         frag_tls = bool(st.get("frag_tls", False))
         frag_strategy = str(st.get("frag_strategy", "none") or "none")

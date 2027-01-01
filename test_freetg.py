@@ -1149,7 +1149,7 @@ for raw in sys.stdin:
     cmd = msg.get("cmd")
     if cmd == "resume":
         emit({"event": "ack", "cmd": "resume", "ok": True, "detail": ""})
-        emit({"event": "stats", "network_state": "offline"})
+        emit({"event": "stats", "network_state": "offline", "last_route": "none"})
     elif cmd == "set_bypass":
         emit({"event": "ack", "cmd": "set_bypass", "ok": True, "detail": ""})
         emit({
@@ -1245,6 +1245,15 @@ class BloodCoreBridgeTests(unittest.TestCase):
         self.assertEqual(pairs["--stats-interval"], "1")
         self.assertEqual(pairs["--worker-domain"], "my.workers.dev")
         self.assertEqual(pairs["--config-dir"], str(Path("/tmp/freetg_cfg")))
+
+        for mode_name in ("tls_record_split", "tls_multi_cut"):
+            m_args = build_bloodcore_args(
+                {"host": "127.0.0.1", "port": 1080, "secret": DEFAULT_SECRET, "bypass_mode": mode_name},
+                config_dir=Path("/tmp/freetg_cfg"),
+            )
+            m_pairs = {m_args[i]: m_args[i + 1] for i in range(len(m_args) - 1) if m_args[i].startswith("--")}
+            self.assertEqual(m_pairs["--bypass-mode"], mode_name)
+            self.assertIn("--frag-tls", m_args)
 
     def test_bloodcore_engine_mock_subprocess_jsonl_protocol(self):
         import logging
@@ -1344,12 +1353,14 @@ class BloodCoreBridgeTests(unittest.TestCase):
                 self.assertNotIn(secret, joined_logs)
                 self.assertIn("<REDACTED_SECRET>", joined_logs)
 
-                # handle_system_resume -> ack + network_state="offline" -> None
+                # handle_system_resume -> ack + network_state="offline" -> None + last_route="none" -> None
                 self.assertTrue(eng.handle_system_resume())
                 deadline = time.monotonic() + 3.0
                 while eng.get_status_snapshot()["network_state"] is not None and time.monotonic() < deadline:
                     time.sleep(0.05)
-                self.assertIsNone(eng.get_status_snapshot()["network_state"])
+                resume_snap = eng.get_status_snapshot()
+                self.assertIsNone(resume_snap["network_state"])
+                self.assertIsNone(resume_snap["last_route"])
                 self.assertEqual(eng.last_ack["cmd"], "resume")
 
                 # set_live_bypass -> ack + frag_tls=True, strategy=record2, network_state="degraded" -> False
