@@ -528,6 +528,8 @@ test "carousel_no_blind_port80_fallback_on_443_timeout" {
             .Fail { delay_ms: 10, err: .Io { kind: .TimedOut, path: "t2" } },
             .Fail { delay_ms: 10, err: .Io { kind: .TimedOut, path: "t3" } },
             .Fail { delay_ms: 10, err: .Io { kind: .TimedOut, path: "t4" } },
+            .Fail { delay_ms: 10, err: .Io { kind: .TimedOut, path: "t5" } },
+            .Fail { delay_ms: 10, err: .Io { kind: .TimedOut, path: "t6" } },
         ]))
         defer Shared.release_mutex(move mock_st)
 
@@ -544,10 +546,16 @@ test "carousel_no_blind_port80_fallback_on_443_timeout" {
         }
 
         Shared.with_mutex(mock_st) { mut m =>
-            assert m.dials.len() == 4
-            for d in m.dials {
-                assert d.req.use_tls
-                assert d.req.cf_port == 443
+            assert m.dials.len() == 6
+            for i in 0u64..m.dials.len() {
+                assert m.dials[i].req.use_tls
+                assert m.dials[i].req.cf_port == 443
+                let expected_to = if i < 2 {
+                    CF_PUBLIC_ATTEMPT_TIMEOUT_MS
+                } else {
+                    CF_PUBLIC_RETRY_TIMEOUT_MS
+                }
+                assert m.dials[i].req.timeout_ms == expected_to
             }
         }
     } }
@@ -891,26 +899,20 @@ test "carousel_prewarm_one_populates_idle_pool_up_to_pool_size" {
         defer DcCarouselPool.close(move pool)
 
         let t_ctrl = DcTarget { dc: 2 }
-        let t_media = DcTarget { dc: 2, is_media: true }
         let targets = pool.prewarm_targets()
-        assert targets.len() == 5
+        assert targets.len() == 1
         assert targets[0] == t_ctrl
-        assert targets[1] == t_media
-        assert targets[2] == DcTarget { dc: 4 }
-        assert targets[3] == DcTarget { dc: 4, is_media: true }
-        assert targets[4] == DcTarget { dc: 203 }
         assert pool.active_idle_count() == 0
 
         provide { ScriptedDialer(mock_st) } {
             assert pool.prewarm_one(t_ctrl)
             assert pool.active_idle_count() == 1
-            assert pool.prewarm_targets().len() == 5
+            assert pool.prewarm_targets().len() == 1
             assert pool.prewarm_one(t_ctrl)
             assert pool.active_idle_count() == 2
             // DC2 control bucket is now full: dropped from targets and prewarm_one is a no-op.
             let after = pool.prewarm_targets()
-            assert after.len() == 4
-            assert !after.contains(t_ctrl)
+            assert after.is_empty()
             assert !pool.prewarm_one(t_ctrl)
             assert pool.active_idle_count() == 2
         }
@@ -1664,6 +1666,295 @@ test "carousel_probe_deep_stream_retries_first_packet_failure_excluding_endpoint
         Shared.with_mutex(dials) { mut ds =>
             assert ds.len() == 2
             assert ds[0].cf_ip != ds[1].cf_ip
+        }
+    } }
+}
+
+test "carousel_hot_dc_prewarm_and_proactive_stale_eviction" {
+    assert HOT_DC_WINDOW_NS == 300_000_000_000
+
+    // State-level active_prewarm_targets: cold-start baseline, dedup, deterministic order, expiry.
+    let st = CarouselState.new(CarouselConfig {})
+    let t_dc2 = DcTarget { dc: 2 }
+    let t_dc4_med = DcTarget { dc: 4, is_media: true }
+    let t_dc1 = DcTarget { dc: 1 }
+
+    let cold = st.active_prewarm_targets(1_000_000_000)
+    assert cold.len() == 1 && cold[0] == t_dc2
+
+    st.record_target_used(t_dc4_med, 10_000_000_000)
+    st.record_target_used(t_dc2, 10_000_000_000)
+    st.record_target_used(t_dc1, 10_000_000_000)
+    let active = st.active_prewarm_targets(20_000_000_000)
+    assert active.len() == 3
+    assert active[0] == t_dc2
+    assert active[1] == t_dc1
+    assert active[2] == t_dc4_med
+
+    // After HOT_DC_WINDOW_NS (300 s), extras age out and only baseline remains.
+    let aged = st.active_prewarm_targets(10_000_000_000 + HOT_DC_WINDOW_NS)
+    assert aged.len() == 1 && aged[0] == t_dc2
+
+    // Pool-level hot-DC tracking + proactive stale idle eviction in prewarm_targets().
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Succeed { delay_ms: 5 }, // 1: acquire DC4 media -> marks DC4 media hot
+            .Succeed { delay_ms: 5 }, // 2: prewarm DC2 ctrl
+            .Succeed { delay_ms: 5 }, // 3: prewarm DC4 media
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 1 })
+        defer DcCarouselPool.close(move pool)
+
+        // Cold start: only DC2 ctrl is returned.
+        let t0 = pool.prewarm_targets()
+        assert t0.len() == 1 && t0[0] == t_dc2
+
+        provide { ScriptedDialer(mock_st) } {
+            let s_med = pool.acquire_stream_socket(t_dc4_med)?
+            StreamingSocket.close(move s_med)
+
+            let t_hot = pool.prewarm_targets()
+            assert t_hot.len() == 2
+            assert t_hot[0] == t_dc2
+            assert t_hot[1] == t_dc4_med
+
+            assert pool.prewarm_one(t_dc2)
+            assert pool.prewarm_one(t_dc4_med)
+            assert pool.active_idle_count() == 2
+            assert pool.prewarm_targets().is_empty()
+            assert pool.stats().sockets_rotated == 0
+
+            // Advance past MAX_IDLE_STREAM_AGE_NS (45 s), still within HOT_DC_WINDOW_NS (300 s).
+            std.tasks.sleep(std.time.seconds(46))?
+            let after_stale = pool.prewarm_targets()
+            assert pool.active_idle_count() == 0
+            assert pool.stats().sockets_rotated == 2
+            assert after_stale.len() == 2
+            assert after_stale[0] == t_dc2
+            assert after_stale[1] == t_dc4_med
+
+            // Advance past HOT_DC_WINDOW_NS (total 301 s since last DC4 media use): DC4 media ages out.
+            std.tasks.sleep(std.time.seconds(260))?
+            let after_window = pool.prewarm_targets()
+            assert after_window.len() == 1
+            assert after_window[0] == t_dc2
+        }
+    } }
+}
+
+test "carousel_direct_ws_alert70_permanent_session_skip" {
+    assert is_tls_protocol_version_error(.Tls { detail: "fatal alert: protocol_version" })
+    assert is_tls_protocol_version_error(.Tls { detail: "TLS Alert(70) from peer" })
+    assert is_tls_protocol_version_error(.Tls { detail: "received Alert 70 during handshake" })
+    assert is_tls_protocol_version_error(.Tls { detail: "alert 70" })
+    assert !is_tls_protocol_version_error(.Tls { detail: "handshake timeout" })
+    assert !is_tls_protocol_version_error(.Io { kind: .TimedOut, path: "" })
+    assert !is_tls_protocol_version_error(.Closed)
+
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Fail { delay_ms: 10, err: .Tls { detail: "tls handshake: fatal alert(70) protocol_version" } },
+            .Succeed { delay_ms: 15 }, // 1: CF Pool fallback for DC2
+            .Succeed { delay_ms: 15 }, // 2: DC4 skips Direct WS immediately
+            .Succeed { delay_ms: 15 }, // 3: DC2 STILL skips Direct WS after clear_all_cooldowns()
+            .Succeed { delay_ms: 15 }, // 4: DC2 STILL skips Direct WS after handle_system_resume()
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool)
+
+        provide { ScriptedDialer(mock_st) } {
+            let s1 = pool.connect_stream_socket(DcTarget { dc: 2 })?
+            assert !s1.is_direct_tg
+            assert pool.get_pool_health().last_route == .CfPool
+            StreamingSocket.close(move s1)
+
+            // DC4 must also skip Direct WS immediately without probing 149.154.167.220.
+            let s2 = pool.connect_stream_socket(DcTarget { dc: 4 })?
+            assert !s2.is_direct_tg
+            StreamingSocket.close(move s2)
+
+            // clear_all_cooldowns must preserve direct_ws_proto_unsupported.
+            pool.clear_all_cooldowns()
+            let s3 = pool.connect_stream_socket(DcTarget { dc: 2 })?
+            assert !s3.is_direct_tg
+            StreamingSocket.close(move s3)
+
+            // handle_system_resume must also preserve direct_ws_proto_unsupported.
+            pool.handle_system_resume()
+            let s4 = pool.connect_stream_socket(DcTarget { dc: 2 })?
+            assert !s4.is_direct_tg
+            StreamingSocket.close(move s4)
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 5
+            assert m.dials[0].req.is_direct_tg
+            assert !m.dials[1].req.is_direct_tg
+            assert !m.dials[2].req.is_direct_tg
+            assert !m.dials[3].req.is_direct_tg
+            assert !m.dials[4].req.is_direct_tg
+        }
+    } }
+}
+
+test "carousel_cf_public_3_round_happy_eyeballs_retry_timeout" {
+    assert CF_PUBLIC_ATTEMPT_TIMEOUT_MS == 1_800
+    assert CF_PUBLIC_RETRY_TIMEOUT_MS == 2_500
+
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Fail { delay_ms: 10, err: .Io { kind: .TimedOut, path: "r0a1" } },
+            .Fail { delay_ms: 10, err: .Io { kind: .TimedOut, path: "r0a2" } },
+            .Fail { delay_ms: 10, err: .Io { kind: .TimedOut, path: "r1a1" } },
+            .Fail { delay_ms: 10, err: .Io { kind: .TimedOut, path: "r1a2" } },
+            .Succeed { delay_ms: 15 }, // Round 3 (round_idx == 2), Arm 1 succeeds with 2_500 ms timeout!
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool)
+
+        provide { ScriptedDialer(mock_st) } {
+            let sock = pool.connect_stream_socket(DcTarget { dc: 1 })?
+            assert !sock.is_direct_tg && sock.is_cf_direct
+            assert pool.get_pool_health().last_route == .CfPool
+            StreamingSocket.close(move sock)
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 5
+            assert m.dials[0].req.timeout_ms == CF_PUBLIC_ATTEMPT_TIMEOUT_MS
+            assert m.dials[1].req.timeout_ms == CF_PUBLIC_ATTEMPT_TIMEOUT_MS
+            assert m.dials[2].req.timeout_ms == CF_PUBLIC_RETRY_TIMEOUT_MS
+            assert m.dials[3].req.timeout_ms == CF_PUBLIC_RETRY_TIMEOUT_MS
+            assert m.dials[4].req.timeout_ms == CF_PUBLIC_RETRY_TIMEOUT_MS
+        }
+    } }
+}
+
+test "carousel_live_bypass_and_system_resume_hooks" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Succeed { delay_ms: 10 }, // 1: after set_live_bypass(RecordSplit2)
+            .Succeed { delay_ms: 10 }, // 2: after set_live_bypass(prefer_port80_cf=true)
+            .Succeed { delay_ms: 10 }, // 3: after handle_system_resume -> Direct WS restored on DC2
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 2 })
+        defer DcCarouselPool.close(move pool)
+
+        // Park idle socket and put endpoint, domain, and Direct WS on transient cooldown.
+        let (s1, srv1) = make_live_socket(2, "149.154.167.220", "kws2.web.telegram.org")?
+        defer std.sys.Net.close_quiet(move srv1)
+        assert pool.return_idle_socket(move s1, DcTarget { dc: 2 })
+        assert pool.active_idle_count() == 1
+        pool.mark_endpoint_failed(Endpoint { ip: CF_ANYCAST_IPS[0].clone(), port: 443 }, .EndpointDead)
+        pool.mark_domain_failed("kws2.lovetrue.co.uk")
+        pool.mark_direct_ws_failed(2)
+        assert pool.get_pool_health().endpoints_healthy == 14
+        assert pool.get_pool_health().domains_healthy == 18
+
+        // set_live_bypass updates config, clears transient cooldowns, and flushes idle pool.
+        pool.set_live_bypass(LiveBypassSettings {
+            frag_tls: true,
+            frag_strategy: .RecordSplit2,
+            prefer_port80_cf: false,
+        })
+        let cfg1 = pool.config()
+        assert cfg1.frag_tls
+        assert cfg1.frag_strategy == .RecordSplit2
+        assert !cfg1.prefer_port80_cf
+        assert pool.active_idle_count() == 0
+        assert pool.get_pool_health().endpoints_healthy == 15
+        assert pool.get_pool_health().domains_healthy == 19
+
+        provide { ScriptedDialer(mock_st) } {
+            let sock1 = pool.connect_stream_socket(DcTarget { dc: 1 })?
+            StreamingSocket.close(move sock1)
+
+            // Park another idle socket and switch to prefer_port80_cf=true.
+            let (s2, srv2) = make_live_socket(2, "149.154.167.220", "kws2.web.telegram.org")?
+            defer std.sys.Net.close_quiet(move srv2)
+            assert pool.return_idle_socket(move s2, DcTarget { dc: 2 })
+            assert pool.active_idle_count() == 1
+
+            pool.set_live_bypass(LiveBypassSettings {
+                frag_tls: false,
+                frag_strategy: .None,
+                prefer_port80_cf: true,
+            })
+            let cfg2 = pool.config()
+            assert !cfg2.frag_tls
+            assert cfg2.frag_strategy == .None
+            assert cfg2.prefer_port80_cf
+            assert pool.active_idle_count() == 0
+
+            let sock2 = pool.connect_stream_socket(DcTarget { dc: 1 })?
+            assert sock2.cf_port == 80
+            StreamingSocket.close(move sock2)
+
+            // Switch back to TLS, park idle socket, put endpoint & Direct WS on cooldown, then call handle_system_resume.
+            pool.set_live_bypass(LiveBypassSettings {
+                frag_tls: false,
+                frag_strategy: .None,
+                prefer_port80_cf: false,
+            })
+            let (s3, srv3) = make_live_socket(2, "149.154.167.220", "kws2.web.telegram.org")?
+            defer std.sys.Net.close_quiet(move srv3)
+            assert pool.return_idle_socket(move s3, DcTarget { dc: 2 })
+            pool.mark_endpoint_failed(Endpoint { ip: CF_ANYCAST_IPS[1].clone(), port: 443 }, .EndpointDead)
+            pool.mark_direct_ws_failed(2)
+            assert pool.active_idle_count() == 1
+            assert pool.get_pool_health().endpoints_healthy == 14
+
+            pool.handle_system_resume()
+            assert pool.active_idle_count() == 0
+            assert pool.get_pool_health().endpoints_healthy == 15
+
+            // Transient Direct WS cooldown was cleared by handle_system_resume.
+            let sock3 = pool.connect_stream_socket(DcTarget { dc: 2 })?
+            assert sock3.is_direct_tg
+            StreamingSocket.close(move sock3)
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 3
+            assert m.dials[0].req.frag_tls && m.dials[0].req.frag_strategy == .RecordSplit2 && m.dials[0].req.cf_port == 443
+            assert !m.dials[1].req.use_tls && m.dials[1].req.cf_port == 80 && !m.dials[1].req.frag_tls
+            assert m.dials[2].req.is_direct_tg
         }
     } }
 }

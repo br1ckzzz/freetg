@@ -886,7 +886,7 @@ test "proxy_background_prewarmer_populates_idle_pool" {
 
                 for _ in 0u64..100u64 {
                     observed_idle = pool.active_idle_count()
-                    if observed_idle >= 5 {
+                    if observed_idle >= 1 {
                         break
                     }
                     let _ = try std.tasks.sleep(std.time.millis(10))
@@ -894,8 +894,7 @@ test "proxy_background_prewarmer_populates_idle_pool" {
                 stop_flag.with { f => f.store(true, .Release) }
                 std.tasks.Task.join_ok(move t_srv)
             }
-            assert observed_idle > 0
-            assert observed_idle == 5
+            assert observed_idle == 1
         }
     } }
 }
@@ -1367,11 +1366,24 @@ test "proxy_prewarmer_uses_prewarm_targets_skips_full_buckets" {
             std.sys.Dns.Memory,
             ChannelUpstreamDialer(up_ch, 1, counters),
         } {
-            // Pre-populate DC2 control to pool_size=1 before starting serve_listeners.
+            // Pre-populate DC2 control to pool_size=1 and mark DC4 media hot before starting serve_listeners.
             let t_dc2 = freetg.carousel.DcTarget { dc: 2, is_test_dc: false, is_media: false }
+            let t_dc4_media = freetg.carousel.DcTarget { dc: 4, is_test_dc: false, is_media: true }
             assert pool.prewarm_one(t_dc2)
             assert pool.active_idle_count() == 1
-            assert pool.prewarm_targets().len() == 4
+            assert pool.prewarm_targets().is_empty()
+
+            let hot_ok = match move (try pool.connect_stream_socket(t_dc4_media)) {
+                .Ok(hot_sock) => {
+                    freetg.carousel.StreamingSocket.close(move hot_sock)
+                    true
+                }
+                .Err(_) => false,
+            }
+            assert hot_ok
+            let pending_targets = pool.prewarm_targets()
+            assert pending_targets.len() == 1
+            assert pending_targets[0] == t_dc4_media
 
             let pool_box = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
             defer std.sync.Channel.close_drain(move pool_box) { move p => freetg.carousel.DcCarouselPool.release(move p) }
@@ -1399,7 +1411,7 @@ test "proxy_prewarmer_uses_prewarm_targets_skips_full_buckets" {
                 }
 
                 for _ in 0u64..100u64 {
-                    if pool.active_idle_count() >= 5 {
+                    if pool.active_idle_count() >= 2 {
                         break
                     }
                     let _ = try std.tasks.sleep(std.time.millis(10))
@@ -1408,11 +1420,11 @@ test "proxy_prewarmer_uses_prewarm_targets_skips_full_buckets" {
                 std.tasks.Task.join_ok(move t_srv)
             }
 
-            assert pool.active_idle_count() == 5
+            assert pool.active_idle_count() == 2
             assert pool.prewarm_targets().is_empty()
             assert pool.stats().sockets_rotated == 0
             let c_snap = Shared.with_mutex(counters) { mut c => c }
-            assert c_snap.dials == 5
+            assert c_snap.dials == 3
         }
     } }
 }

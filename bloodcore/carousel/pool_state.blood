@@ -8,10 +8,14 @@ pub const DEFAULT_POOL_SIZE_PER_DC: u64 = 3
 /// Max age for idle pre-warmed WebSockets (45 s).
 pub const MAX_IDLE_STREAM_AGE_NS: u64 = 45_000_000_000
 
+/// Rolling activity window for hot-DC adaptive pre-warming (5 minutes).
+pub const HOT_DC_WINDOW_NS: u64 = 300_000_000_000
+
 /// Connect timeouts in milliseconds (matching `freetg/carousel.py`).
 pub const CONNECT_TIMEOUT_MS: u64 = 3_000
 pub const DIRECT_WS_CONNECT_TIMEOUT_MS: u64 = 1_500
 pub const CF_PUBLIC_ATTEMPT_TIMEOUT_MS: u64 = 1_800
+pub const CF_PUBLIC_RETRY_TIMEOUT_MS: u64 = 2_500
 
 /// Stagger delay before launching Arm 2 in 2-Arm Happy Eyeballs (350 ms).
 pub const HAPPY_EYEBALLS_STAGGER_MS: i64 = 350
@@ -328,6 +332,20 @@ pub fn is_timeout_error(err: freetg.transport.TransportError) -> bool {
     err is .Io { kind: .TimedOut, .. }
 }
 
+/// Returns `true` if `err` indicates a TLS protocol-version incompatibility (Alert 70),
+/// e.g. a TLS 1.2-only peer rejecting our TLS 1.3-only handshake.
+pub fn is_tls_protocol_version_error(err: freetg.transport.TransportError) -> bool {
+    match err {
+        .Tls { detail } => {
+            let low = std.text.ascii_lower_str(detail)
+            low.contains("protocol_version")
+                || low.contains("alert(70)")
+                || low.contains("alert 70")
+        }
+        _ => false,
+    }
+}
+
 /// Three-state pool network health indicator (`Ok`, `Offline`, `Degraded`).
 @derive(Copy, Eq, Show)
 pub enum NetworkState {
@@ -419,6 +437,14 @@ pub struct CarouselConfig {
     pub verbose: bool = false
 }
 
+/// Live bypass transport settings applied at runtime via `DcCarouselPool.set_live_bypass`.
+@derive(Copy, Eq, Show)
+pub struct LiveBypassSettings {
+    pub frag_tls: bool = false
+    pub frag_strategy: freetg.transport.TlsFragStrategy = .None
+    pub prefer_port80_cf: bool = false
+}
+
 /// Mutable routing, cooldown, EWMA RTT, and statistics state inside `DcCarouselPool`.
 pub struct CarouselState {
     pub config: CarouselConfig
@@ -429,6 +455,8 @@ pub struct CarouselState {
     pub endpoint_rtt_ns: Map<Endpoint, u64>
     pub cf_domain_cooldown: Map<str, u64>
     pub direct_ws_cooldown: Map<u16, u64>
+    pub direct_ws_proto_unsupported: bool = false
+    pub hot_targets: Map<DcTarget, u64>
     pub worker_cooldown: Map<str, u64>
     pub worker_no_port80: Set<str>
     pub cf_tspu_frozen_ips: Set<str>
@@ -466,6 +494,8 @@ pub fn CarouselState.new(move cfg: CarouselConfig) -> CarouselState {
         endpoint_rtt_ns: Map.new(),
         cf_domain_cooldown: Map.new(),
         direct_ws_cooldown: Map.new(),
+        direct_ws_proto_unsupported: false,
+        hot_targets: Map.new(),
         worker_cooldown: Map.new(),
         worker_no_port80: Set.new(),
         cf_tspu_frozen_ips: Set.new(),
@@ -724,6 +754,56 @@ pub fn CarouselState.mark_direct_ws_failed(mut st: CarouselState, dc: u16, now_n
     st.direct_ws_cooldown.insert(dc, now_ns + DIRECT_WS_COOLDOWN_NS)
 }
 
+/// Marks `target` as recently used at `now_ns` so adaptive pre-warming keeps its bucket warm.
+pub fn CarouselState.record_target_used(mut st: CarouselState, target: DcTarget, now_ns: u64) {
+    st.hot_targets.insert(target, now_ns)
+}
+
+/// Returns the cold-start baseline `(DC2, false, false)` plus any `DcTarget` used within
+/// `HOT_DC_WINDOW_NS`, deduplicated and in deterministic order.
+pub fn CarouselState.active_prewarm_targets(st: CarouselState, now_ns: u64) -> Vec<DcTarget> {
+    let baseline = DcTarget { dc: 2, is_test_dc: false, is_media: false }
+    let extras: Vec<DcTarget> = []
+    for target in st.hot_targets.keys_view() {
+        if target == baseline {
+            continue
+        }
+        if st.hot_targets.get_view(target) is .Some(last_used_ns) {
+            let hot = if now_ns < last_used_ns {
+                true
+            } else {
+                (now_ns - last_used_ns) < HOT_DC_WINDOW_NS
+            }
+            if hot {
+                extras.push(target)
+            }
+        }
+    }
+    extras.sort_by { a, b =>
+        if a.dc < b.dc {
+            Ordering.Less
+        } else if a.dc > b.dc {
+            Ordering.Greater
+        } else if !a.is_test_dc && b.is_test_dc {
+            Ordering.Less
+        } else if a.is_test_dc && !b.is_test_dc {
+            Ordering.Greater
+        } else if !a.is_media && b.is_media {
+            Ordering.Less
+        } else if a.is_media && !b.is_media {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let out: Vec<DcTarget> = Vec.with_capacity(1 + extras.len())
+    out.push(baseline)
+    for t in extras {
+        out.push(t)
+    }
+    out
+}
+
 /// Returns `true` if Telegram Direct WS can be attempted for `(dc, is_test_dc)` at `now_ns`.
 pub fn CarouselState.can_try_direct_ws(
     st: CarouselState,
@@ -731,7 +811,11 @@ pub fn CarouselState.can_try_direct_ws(
     is_test_dc: bool,
     now_ns: u64,
 ) -> bool {
-    if is_test_dc || st.has_custom_worker() || st.config.prefer_port80_cf {
+    if is_test_dc
+        || st.direct_ws_proto_unsupported
+        || st.has_custom_worker()
+        || st.config.prefer_port80_cf
+    {
         return false
     }
     if tg_direct_ws_ip(dc).is_none() {
@@ -784,6 +868,7 @@ pub fn CarouselState.available_worker_domains(st: CarouselState, now_ns: u64) ->
 }
 
 /// Resets transient endpoint, public-domain, Direct WS, and CF TSPU freeze state (e.g. after OS wake-up).
+/// Intentionally preserves `direct_ws_proto_unsupported` since local TLS capabilities do not change on resume.
 pub fn CarouselState.clear_all_cooldowns(mut st: CarouselState) {
     st.endpoint_cooldown = Map.new()
     st.cf_domain_cooldown = Map.new()

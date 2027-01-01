@@ -508,6 +508,30 @@ pub fn DcCarouselPool.flush_stream_idle(pool: DcCarouselPool) needs { std.sys.Ne
     Vec.drain_with(move drained) { move e => idle_entry_close(move e) }
 }
 
+/// Updates live bypass settings (`frag_tls`, `frag_strategy`, `prefer_port80_cf`), clears
+/// transient cooldowns, and flushes parked idle sockets so subsequent dials immediately adopt
+/// the new transport configuration.
+pub fn DcCarouselPool.set_live_bypass(
+    pool: DcCarouselPool,
+    settings: LiveBypassSettings,
+) needs { std.sys.Net, tls.Tls } {
+    Shared.with_mutex(pool.state) { mut st =>
+        st.config.frag_tls = settings.frag_tls
+        st.config.frag_strategy = settings.frag_strategy
+        st.config.prefer_port80_cf = settings.prefer_port80_cf
+        st.auto_frag_promoted = false
+        st.clear_all_cooldowns()
+    }
+    pool.flush_stream_idle()
+}
+
+/// Recovers from OS sleep/network resume by clearing transient cooldowns (preserving permanent
+/// session flags such as `direct_ws_proto_unsupported`) and flushing stale idle sockets.
+pub fn DcCarouselPool.handle_system_resume(pool: DcCarouselPool) needs { std.sys.Net, tls.Tls } {
+    pool.clear_all_cooldowns()
+    pool.flush_stream_idle()
+}
+
 /// Returns a healthy pre-warmed socket to the idle pool (or closes it if full/stale/closed).
 pub fn DcCarouselPool.return_idle_socket(
     pool: DcCarouselPool,
@@ -635,42 +659,66 @@ priv fn pop_idle_socket(
     .None
 }
 
-/// Returns primary DC targets `(2, false), (2, true), (4, false), (4, true), (203, false)`
-/// that currently hold fewer than `pool_size` parked idle sockets.
-pub fn DcCarouselPool.prewarm_targets(pool: DcCarouselPool) -> Vec<DcTarget> {
-    let pool_size = Shared.with_mutex(pool.state) { mut st => st.config.pool_size }
+priv linear struct PrewarmScanOutcome {
+    missing: Vec<DcTarget>
+    expired: Vec<IdleEntry>
+}
+
+/// Evicts stale idle sockets past `MAX_IDLE_STREAM_AGE_NS` and returns active hot-DC targets
+/// (cold-start baseline `(DC2, false, false)` plus any target used within `HOT_DC_WINDOW_NS`)
+/// that currently hold fewer than `pool_size` live idle sockets.
+pub fn DcCarouselPool.prewarm_targets(
+    pool: DcCarouselPool,
+) -> Vec<DcTarget> needs { std.sys.Clock, std.sys.Net, tls.Tls } {
+    let now_ns = std.sys.Clock.now()
+    let (pool_size, active_targets) = Shared.with_mutex(pool.state) { mut st =>
+        (st.config.pool_size, st.active_prewarm_targets(now_ns))
+    }
     if pool_size == 0 {
         return []
     }
-    let primaries: [DcTarget; 5] = [
-        DcTarget { dc: 2, is_test_dc: false, is_media: false },
-        DcTarget { dc: 2, is_test_dc: false, is_media: true },
-        DcTarget { dc: 4, is_test_dc: false, is_media: false },
-        DcTarget { dc: 4, is_test_dc: false, is_media: true },
-        DcTarget { dc: 203, is_test_dc: false, is_media: false },
-    ]
-    Shared.with_mutex(pool.idle) { mut ipool =>
+    let scan = Shared.with_mutex(pool.idle) { mut ipool =>
         if ipool.closed {
-            return []
-        }
-        let out: Vec<DcTarget> = []
-        let view_entries = Vec.view_linear(ipool.entries)
-        for p in primaries {
-            let count: u64 = 0
-            for i in 0u64..view_entries.len() {
-                if view_entries[i].target == p {
-                    count += 1
+            PrewarmScanOutcome {
+                missing: [],
+                expired: Vec.new_linear<IdleEntry>(),
+            }
+        } else {
+            let old = std.mem.replace(mut ipool.entries, Vec.new_linear<IdleEntry>())
+            let expired = Vec.new_linear<IdleEntry>()
+            Vec.drain_with(move old) { move entry =>
+                if entry.sock.is_idle_healthy(now_ns, MAX_IDLE_STREAM_AGE_NS) {
+                    Vec.push_linear(mut ipool.entries, move entry)
+                } else {
+                    Vec.push_linear(mut expired, move entry)
                 }
             }
-            if count < pool_size {
-                out.push(p)
+            let missing: Vec<DcTarget> = []
+            let view_entries = Vec.view_linear(ipool.entries)
+            for target in active_targets {
+                let count: u64 = 0
+                for i in 0u64..view_entries.len() {
+                    if view_entries[i].target == target {
+                        count += 1
+                    }
+                }
+                if count < pool_size {
+                    missing.push(target)
+                }
             }
+            PrewarmScanOutcome { missing, expired }
         }
-        out
     }
+    let PrewarmScanOutcome { missing, expired } = scan
+    let rotated = Vec.len_linear(expired)
+    Vec.drain_with(move expired) { move e => idle_entry_close(move e) }
+    if rotated > 0 {
+        Shared.with_mutex(pool.state) { mut st => st.stats.sockets_rotated += rotated }
+    }
+    missing
 }
 
-/// Dials one fresh streaming socket for `target` via `connect_stream_socket` and parks it
+/// Dials one fresh streaming socket for `target` without refreshing `hot_targets` and parks it
 /// in the idle pool via `return_idle_socket`. Returns `true` if the socket was parked.
 pub fn DcCarouselPool.prewarm_one(
     pool: DcCarouselPool,
@@ -697,7 +745,7 @@ pub fn DcCarouselPool.prewarm_one(
     if !needs_more {
         return false
     }
-    match move (try pool.connect_stream_socket(target)) {
+    match move (try connect_stream_socket_internal(pool, target, Set.new())) {
         .Ok(sock) => pool.return_idle_socket(move sock, target),
         .Err(_) => false,
     }
@@ -819,6 +867,7 @@ priv fn make_public_dial_req(
     use_tls: bool,
     frag_tls: bool,
     frag_strategy: freetg.transport.TlsFragStrategy,
+    timeout_ms: u64,
 ) -> DialRequest {
     let cf_host = "kws$dc.$base_domain"
     DialRequest {
@@ -834,7 +883,7 @@ priv fn make_public_dial_req(
         use_tls,
         frag_tls: if use_tls { frag_tls } else { false },
         frag_strategy: if use_tls { frag_strategy } else { .None },
-        timeout_ms: CF_PUBLIC_ATTEMPT_TIMEOUT_MS,
+        timeout_ms,
     }
 }
 
@@ -938,6 +987,7 @@ priv fn run_happy_eyeballs_round(
     use_tls: bool,
     frag_tls: bool,
     frag_strategy: freetg.transport.TlsFragStrategy,
+    timeout_ms: u64,
     excluded: Set<Endpoint>,
     mut tried_domains: Set<str>,
 ) -> RoundResult needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, tls.Tls, StreamDialer } {
@@ -957,7 +1007,7 @@ priv fn run_happy_eyeballs_round(
         mut tried_domains,
         std.sys.Clock.now(),
     )
-    let req1 = make_public_dial_req(dc, dst_ip, ip1, cf_port, dom1, use_tls, frag_tls, frag_strategy)
+    let req1 = make_public_dial_req(dc, dst_ip, ip1, cf_port, dom1, use_tls, frag_tls, frag_strategy, timeout_ms)
 
     let phase: PhaseOutcome = scope {
         let arm1 = fork { run_public_arm(1, req1, dom1, roots, ch, done) }
@@ -994,7 +1044,7 @@ priv fn run_happy_eyeballs_round(
                     mut tried_domains,
                     std.sys.Clock.now(),
                 )
-                let req2 = make_public_dial_req(dc, dst_ip, ip2, cf_port, dom2, use_tls, frag_tls, frag_strategy)
+                let req2 = make_public_dial_req(dc, dst_ip, ip2, cf_port, dom2, use_tls, frag_tls, frag_strategy, timeout_ms)
                 let _ = arm2_ch.try_send(ArmSpec { req: req2, domain: dom2 })
                 let arm2 = fork { run_public_arm_from_channel(2, arm2_ch, roots, ch, done) }
 
@@ -1070,7 +1120,7 @@ priv fn run_happy_eyeballs_round(
                 mut tried_domains,
                 std.sys.Clock.now(),
             )
-            let req2 = make_public_dial_req(dc, dst_ip, ip2, cf_port, dom2, use_tls, frag_tls, frag_strategy)
+            let req2 = make_public_dial_req(dc, dst_ip, ip2, cf_port, dom2, use_tls, frag_tls, frag_strategy, timeout_ms)
             let t0 = std.sys.Clock.now()
             let res2 = try StreamDialer.dial(req2, roots)
             match move res2 {
@@ -1137,9 +1187,12 @@ pub fn DcCarouselPool.connect_tg_direct_socket(
         .Err(err) => {
             let now_ns = std.sys.Clock.now()
             let cls = classify_transport_error(err)
+            let proto_unsupported = is_tls_protocol_version_error(err)
             Shared.with_mutex(pool.state) { mut st =>
                 st.stats.sockets_failed += 1
-                if cls == .LocalOffline {
+                if proto_unsupported {
+                    st.direct_ws_proto_unsupported = true
+                } else if cls == .LocalOffline {
                     st.network_state = .Offline
                 } else {
                     st.mark_direct_ws_failed(dc, now_ns)
@@ -1164,7 +1217,12 @@ priv fn connect_cf_public_socket_excluding(
     let tried_domains: Set<str> = Set.new()
     let last_err: Option<freetg.transport.TransportError> = .None
 
-    for _ in 0u64..2u64 {
+    for round_idx in 0u64..3u64 {
+        let timeout_ms = if round_idx == 0 {
+            CF_PUBLIC_ATTEMPT_TIMEOUT_MS
+        } else {
+            CF_PUBLIC_RETRY_TIMEOUT_MS
+        }
         let round = run_happy_eyeballs_round(
             pool,
             dc,
@@ -1173,6 +1231,7 @@ priv fn connect_cf_public_socket_excluding(
             use_tls,
             frag_tls,
             frag_strategy,
+            timeout_ms,
             excluded,
             mut tried_domains,
         )
@@ -1356,11 +1415,7 @@ priv fn connect_custom_worker_socket(
     }
 }
 
-/// Dials a fresh upstream streaming WebSocket following the exact FreeTG cascade while skipping
-/// any endpoints in `excluded`:
-/// Direct TG WS (DC2/DC4) -> explicit CF Port 80 -> Custom Worker -> Public CF Pool 443.
-/// Never blindly falls back to CF Port 80 on a Port 443 timeout.
-pub fn DcCarouselPool.connect_stream_socket_excluding(
+priv fn connect_stream_socket_internal(
     pool: DcCarouselPool,
     target: DcTarget,
     excluded: Set<Endpoint>,
@@ -1458,6 +1513,22 @@ pub fn DcCarouselPool.connect_stream_socket_excluding(
     }
 }
 
+/// Dials a fresh upstream streaming WebSocket following the exact FreeTG cascade while skipping
+/// any endpoints in `excluded`:
+/// Direct TG WS (DC2/DC4) -> explicit CF Port 80 -> Custom Worker -> Public CF Pool 443.
+/// Never blindly falls back to CF Port 80 on a Port 443 timeout.
+pub fn DcCarouselPool.connect_stream_socket_excluding(
+    pool: DcCarouselPool,
+    target: DcTarget,
+    excluded: Set<Endpoint>,
+) -> StreamingSocket needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, tls.Tls, StreamDialer } fails { freetg.transport.TransportError } {
+    let now_ns = std.sys.Clock.now()
+    Shared.with_mutex(pool.state) { mut st =>
+        st.record_target_used(target, now_ns)
+    }
+    connect_stream_socket_internal(pool, target, excluded)?
+}
+
 /// Dials a fresh upstream streaming WebSocket following the exact FreeTG cascade:
 /// Direct TG WS (DC2/DC4) -> explicit CF Port 80 -> Custom Worker -> Public CF Pool 443.
 /// Never blindly falls back to CF Port 80 on a Port 443 timeout.
@@ -1473,6 +1544,10 @@ pub fn DcCarouselPool.acquire_stream_socket(
     pool: DcCarouselPool,
     target: DcTarget,
 ) -> StreamingSocket needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, tls.Tls, StreamDialer } fails { freetg.transport.TransportError } {
+    let now_ns = std.sys.Clock.now()
+    Shared.with_mutex(pool.state) { mut st =>
+        st.record_target_used(target, now_ns)
+    }
     if pop_idle_socket(pool, target) is .Some(sock) {
         return sock
     }
