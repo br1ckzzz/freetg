@@ -35,6 +35,7 @@ from .app_config import (
     get_port_owner_process,
     is_port_available,
     load_config,
+    resolve_bloodcore_binary,
     resolve_theme,
     resource_path,
     sanitize_worker_domain,
@@ -45,6 +46,7 @@ from .app_config import (
     tg_proxy_url,
     to_freetg_config,
 )
+from .bloodcore_bridge import BloodCoreEngine
 from .carousel import DcCarouselPool
 from .crypto import (
     AES_BACKEND_NAME,
@@ -174,6 +176,7 @@ _PROXY_RESTART_KEYS = frozenset({
     "port",
     "secret",
     "worker_domain",
+    "engine",
     "mode",
     "bypass_mode",
     "desync_profile",
@@ -558,7 +561,7 @@ class _ScrollableFrame(tk.Frame):
 
 
 class ProxyController:
-    """Manages FreeTGProxyServer lifecycle inside a dedicated asyncio daemon thread."""
+    """Manages BloodCoreEngine or FreeTGProxyServer lifecycle behind a unified interface."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -567,6 +570,9 @@ class ProxyController:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stop_event: Optional[asyncio.Event] = None
         self._server: Optional[FreeTGProxyServer] = None
+        self._bloodcore: Optional[BloodCoreEngine] = None
+        self._active_engine: str = "python"
+        self._active_cfg: Dict[str, Any] = {}
         self._last_error: Optional[str] = None
         self._autotune_thread: Optional[threading.Thread] = None
         self._autotune_cancel = threading.Event()
@@ -574,13 +580,45 @@ class ProxyController:
         self._watch_thread: Optional[threading.Thread] = None
         self._watch_cfg: Dict[str, Any] = {}
 
+    @property
+    def active_engine(self) -> str:
+        with self._lock:
+            return self._active_engine
+
     def is_running(self) -> bool:
         with self._lock:
+            if self._bloodcore is not None:
+                return self._bloodcore.is_running()
             return bool(self._thread and self._thread.is_alive() and self._server is not None)
 
     @property
     def last_error(self) -> Optional[str]:
         return self._last_error
+
+    @staticmethod
+    def _select_engine(cfg: Dict[str, Any]) -> Tuple[str, Optional[Path]]:
+        pref = str(cfg.get("engine", "auto")).strip().lower()
+        if pref not in ("auto", "bloodcore", "python"):
+            pref = "auto"
+        mode = str(cfg.get("mode", "auto")).strip().lower()
+        if pref == "python":
+            return "python", None
+        bin_path = resolve_bloodcore_binary()
+        if pref == "bloodcore":
+            if bin_path is not None:
+                return "bloodcore", bin_path
+            log.warning(
+                "Engine 'bloodcore' requested, but freetg-bloodcore binary was not found; "
+                "falling back to Python engine"
+            )
+            return "python", None
+        # auto: prefer BloodCore unless stateless V2 (/v2/slice) is explicitly selected
+        if mode == "v2":
+            log.info("Mode 'v2' selected; using Python engine for stateless /v2/slice support")
+            return "python", None
+        if bin_path is not None:
+            return "bloodcore", bin_path
+        return "python", None
 
     def start(
         self,
@@ -604,6 +642,8 @@ class ProxyController:
         wait_ready: float = 10.0,
     ) -> Tuple[bool, Optional[str]]:
         with self._lock:
+            if self._bloodcore is not None and self._bloodcore.is_running():
+                return True, None
             if self._thread and self._thread.is_alive():
                 return True, None
             self._last_error = None
@@ -635,6 +675,39 @@ class ProxyController:
                 on_error(err)
             return False, err
 
+        selected_engine, bin_path = self._select_engine(cfg)
+        pref_engine = str(cfg.get("engine", "auto")).strip().lower()
+        if selected_engine == "bloodcore" and bin_path is not None:
+            bc = BloodCoreEngine(bin_path)
+            ok_bc, err_bc = bc.start(cfg, stats_interval=1.0, wait_ready=wait_ready)
+            if ok_bc:
+                with self._lock:
+                    self._bloodcore = bc
+                    self._active_engine = "bloodcore"
+                    self._active_cfg = dict(cfg)
+                log.info("ProxyController started BloodCore native engine (%s)", bin_path.name)
+                return True, None
+
+            low_err = str(err_bc or "").lower()
+            is_port_conflict = any(
+                tok in low_err for tok in ("10048", "address already in use", "eaddrinuse", "bind")
+            )
+            if pref_engine == "auto" and not is_port_conflict:
+                log.warning(
+                    "BloodCore failed to start (%s); falling back to Python FreeTGProxyServer",
+                    err_bc,
+                )
+            else:
+                err_msg = (
+                    _format_listen_error(engine_cfg.host, engine_cfg.ports[0], OSError(err_bc))
+                    if is_port_conflict
+                    else (err_bc or "Не удалось запустить BloodCore")
+                )
+                self._last_error = err_msg
+                if on_error:
+                    on_error(err_msg)
+                return False, err_msg
+
         ready = threading.Event()
         start_error: Dict[str, Optional[str]] = {"msg": None}
 
@@ -648,6 +721,8 @@ class ProxyController:
                 self._loop = loop
                 self._stop_event = stop_ev
                 self._server = server
+                self._active_engine = "python"
+                self._active_cfg = dict(cfg)
 
             async def _runner() -> None:
                 try:
@@ -711,9 +786,14 @@ class ProxyController:
         self._autotune_cancel.set()
         self.stop_zapret_watcher()
         with self._lock:
+            bc = self._bloodcore
+            self._bloodcore = None
             loop = self._loop
             stop_ev = self._stop_event
             thread = self._thread
+
+        if bc is not None:
+            bc.stop(timeout=timeout)
 
         if loop is not None and stop_ev is not None:
             try:
@@ -748,8 +828,13 @@ class ProxyController:
     def handle_system_resume(self) -> None:
         """Reset transient cooldowns and flush stale idle sockets immediately after OS wake-up."""
         with self._lock:
+            bc = self._bloodcore
             srv = self._server
             loop = self._loop
+        if bc is not None and bc.is_running():
+            log.info("OS resume detected (WM_POWERBROADCAST); sending BloodCore resume command")
+            bc.handle_system_resume()
+            return
         if srv is None or loop is None or loop.is_closed():
             return
         log.info("OS resume detected (WM_POWERBROADCAST); flushing stale idle sockets & cooldowns")
@@ -778,17 +863,31 @@ class ProxyController:
 
         def _tune() -> None:
             with self._lock:
+                bc = self._bloodcore
                 srv = self._server
                 loop = self._loop
-            if srv is None or loop is None or cancel_ev.is_set():
+                active_cfg = dict(self._active_cfg)
+            bc_active = bc is not None and bc.is_running()
+            if (not bc_active and (srv is None or loop is None)) or cancel_ev.is_set():
                 return
+
+            if srv is not None:
+                worker_domain = srv.config.worker_domain
+                active_mode = srv.config.mode
+                init_frag = bool(srv.carousel.frag_tls)
+            else:
+                worker_domain = sanitize_worker_domain(str(active_cfg.get("worker_domain", "")))
+                active_mode = str(active_cfg.get("mode", "auto")).lower()
+                if active_mode not in ("auto", "v1", "v2"):
+                    active_mode = "auto"
+                init_frag = bool(active_cfg.get("frag_tls", False))
 
             notes: List[str] = []
 
             async def _probe_once(*, use_frag: bool = False, prefer_port80: bool = False) -> Tuple[bool, int, Optional[str]]:
                 probe_pool = DcCarouselPool(
-                    worker_domain=srv.config.worker_domain,
-                    mode=srv.config.mode,
+                    worker_domain=worker_domain,
+                    mode=active_mode,
                     pool_size=0,
                     frag_tls=use_frag,
                     prefer_port80_cf=prefer_port80,
@@ -814,8 +913,17 @@ class ProxyController:
                 if cancel_ev.is_set():
                     return
                 with self._lock:
-                    if self._server is not srv:
-                        return
+                    cur_bc = self._bloodcore
+                    cur_srv = self._server
+                if bc is not None and cur_bc is bc:
+                    bc.set_live_bypass(
+                        frag_tls=frag,
+                        frag_strategy="record2" if frag else "none",
+                        prefer_port80_cf=port80,
+                    )
+                    return
+                if srv is None or loop is None or cur_srv is not srv:
+                    return
                 srv.carousel.frag_tls = frag
                 srv.carousel.prefer_port80_cf = port80
                 try:
@@ -830,7 +938,6 @@ class ProxyController:
                 if cancel_ev.is_set():
                     return
                 # 1. Direct Port 443 (works out-of-the-box with router zapret1/zapret2 or open CF)
-                init_frag = bool(srv.carousel.frag_tls)
                 ok443, sent_b, err443 = probe_loop.run_until_complete(
                     _probe_once(use_frag=init_frag, prefer_port80=False)
                 )
@@ -881,7 +988,7 @@ class ProxyController:
                             if cancel_ev.is_set():
                                 return
                             ok_w, err_w = desync_manager.start(
-                                srv.config.worker_domain,
+                                worker_domain,
                                 profile=prof,
                                 engine="zapret2",
                                 include_tg_web=include_tg_web,
@@ -963,10 +1070,17 @@ class ProxyController:
 
     def get_status_snapshot(self) -> Dict[str, Any]:
         with self._lock:
+            bc = self._bloodcore
             srv = self._server
             running = bool(self._thread and self._thread.is_alive() and srv is not None)
+            active_eng = self._active_engine
+        if bc is not None:
+            snap = bc.get_status_snapshot()
+            if not snap.get("running") and not snap.get("err") and self._last_error:
+                snap["err"] = self._last_error
+            return snap
         if not running or srv is None:
-            return {"running": False, "err": self._last_error}
+            return {"running": False, "err": self._last_error, "engine": active_eng}
         st = srv.carousel.stats
         health = srv.carousel.get_pool_health()
         last_route = health.get("last_route")
@@ -1012,6 +1126,7 @@ class ProxyController:
             "last_rtt_ms": health["last_rtt_ms"],
             "last_dc": health["last_dc"],
             "last_route": last_route,
+            "engine": "python",
         }
 
 
@@ -2037,6 +2152,11 @@ class SettingsDialog:
         ("auto", "Авто (по порядку)"),
         *((k, f"Профиль {i}: {ZAPRET2_PROFILE_LABELS.get(k, k)}") for i, k in enumerate(ZAPRET2_PROFILE_ORDER, 1)),
     ]
+    _ENGINE_ITEMS: List[Tuple[str, str]] = [
+        ("auto", "Авто (BloodCore / Python)"),
+        ("bloodcore", "BloodCore (Native)"),
+        ("python", "Python"),
+    ]
     _MODE_ITEMS: List[Tuple[str, str]] = [
         ("auto", "Авто (V1 / V2)"),
         ("v1", "V1 — WebSocket стриминг"),
@@ -2100,6 +2220,9 @@ class SettingsDialog:
         self.domain_var = tk.StringVar(value=str(self._cfg.get("worker_domain", "")))
         self._bypass_val = str(self._cfg.get("bypass_mode", "auto")).lower()
         self._profile_val = str(self._cfg.get("desync_profile", "auto")).lower()
+        self._engine_val = str(self._cfg.get("engine", "auto")).lower()
+        if self._engine_val not in ("auto", "bloodcore", "python"):
+            self._engine_val = "auto"
         self._mode_val = str(self._cfg.get("mode", "auto")).lower()
         self.pool_var = tk.StringVar(value=str(self._cfg.get("pool_size", 3)))
         self.auto_tune_var = tk.BooleanVar(value=bool(self._cfg.get("auto_tune", True)))
@@ -2126,6 +2249,8 @@ class SettingsDialog:
             self._bypass_val = self._combo_value(self._bypass_combo)
         if hasattr(self, "_profile_combo") and self._profile_combo.winfo_exists():
             self._profile_val = self._combo_value(self._profile_combo)
+        if hasattr(self, "_engine_combo") and self._engine_combo.winfo_exists():
+            self._engine_val = self._combo_value(self._engine_combo)
         if hasattr(self, "_mode_combo") and self._mode_combo.winfo_exists():
             self._mode_val = self._combo_value(self._mode_combo)
         if self._worker_has_placeholder:
@@ -2335,6 +2460,12 @@ class SettingsDialog:
         self._adv_frame = tk.Frame(body, bg=p["surface"], highlightbackground=p["border"], highlightthickness=1)
         adv_in = tk.Frame(self._adv_frame, bg=p["surface"])
         adv_in.pack(fill="x", padx=12, pady=10)
+
+        e_row = tk.Frame(adv_in, bg=p["surface"])
+        e_row.pack(fill="x", pady=(0, 6))
+        tk.Label(e_row, text="Движок прокси:", bg=p["surface"], fg=p["muted"], font=("Segoe UI", 8), width=15, anchor="w").pack(side="left")
+        self._engine_combo = self._make_combo(e_row, self._ENGINE_ITEMS, self._engine_val)
+        self._engine_combo.pack(side="left", fill="x", expand=True)
 
         m_row = tk.Frame(adv_in, bg=p["surface"])
         m_row.pack(fill="x", pady=(0, 6))
@@ -2843,6 +2974,7 @@ class SettingsDialog:
             "port": port,
             "secret": secret,
             "worker_domain": worker_domain,
+            "engine": self._combo_value(self._engine_combo),
             "mode": self._combo_value(self._mode_combo),
             "bypass_mode": bypass_mode,
             "desync_profile": self._combo_value(self._profile_combo),

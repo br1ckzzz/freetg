@@ -34,6 +34,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "port": 1080,
     "secret": DEFAULT_SECRET,
     "worker_domain": DEFAULT_WORKER_DOMAIN,
+    "engine": "auto",
     "mode": "auto",
     "bypass_mode": "auto",
     "desync_profile": "auto",
@@ -88,6 +89,37 @@ def _exe_dir() -> Optional[Path]:
     except OSError:
         p = Path(os.path.realpath(base))
     return p.parent if p.is_file() or p.suffix else p
+
+
+def resolve_bloodcore_binary() -> Optional[Path]:
+    """Locate the native freetg-bloodcore binary if available on disk."""
+    bin_name = "freetg-bloodcore.exe" if sys.platform == "win32" else "freetg-bloodcore"
+
+    env_val = os.environ.get("FREETG_BLOODCORE_BIN", "").strip()
+    if env_val:
+        try:
+            env_path = Path(env_val).expanduser()
+            if env_path.is_file():
+                return env_path.resolve()
+        except OSError:
+            pass
+
+    candidates = []
+    exe_dir = _exe_dir()
+    if exe_dir is not None:
+        candidates.append(exe_dir / bin_name)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / bin_name)
+    candidates.append(PROJECT_ROOT / "bloodcore" / bin_name)
+
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate.resolve()
+        except OSError:
+            continue
+    return None
 
 
 def _migrate_into_portable(portable_dir: Path) -> None:

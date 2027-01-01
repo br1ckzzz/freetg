@@ -1101,5 +1101,393 @@ class FragmentedTlsLiveTest(unittest.IsolatedAsyncioTestCase):
             await server.stop()
 
 
+_MOCK_BLOODCORE_SCRIPT = r"""
+import json, sys
+
+sys.stderr.write("INFO boot secret=dd" + "a1b2c3d4e5f60718293a4b5c6d7e8f90" + "\n")
+sys.stderr.flush()
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+emit({"event": "ready", "version": "0.5.0", "host": "127.0.0.1", "ports": [1080]})
+emit({
+    "event": "stats",
+    "active_conns": 2,
+    "total_conns": 10,
+    "bad_conns": 0,
+    "dropped_conns": 0,
+    "reqs_ok": 50,
+    "reqs_retried": 0,
+    "reqs_failed": 1,
+    "sockets_open": 5,
+    "sockets_rotated": 0,
+    "idle": 3,
+    "bytes_tx": 1024,
+    "bytes_rx": 4096,
+    "domains_healthy": 19,
+    "domains_total": 19,
+    "has_custom_worker": False,
+    "workers_healthy": 0,
+    "workers_total": 0,
+    "workers_429": 0,
+    "network_state": "ok",
+    "last_rtt_ms": 120,
+    "last_dc": 2,
+    "last_route": "cf_pool",
+    "frag_tls": False,
+    "frag_strategy": "none",
+    "prefer_port80_cf": False,
+})
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    cmd = msg.get("cmd")
+    if cmd == "resume":
+        emit({"event": "ack", "cmd": "resume", "ok": True, "detail": ""})
+        emit({"event": "stats", "network_state": "offline"})
+    elif cmd == "set_bypass":
+        emit({"event": "ack", "cmd": "set_bypass", "ok": True, "detail": ""})
+        emit({
+            "event": "stats",
+            "network_state": "degraded",
+            "frag_tls": bool(msg.get("frag_tls")),
+            "frag_strategy": str(msg.get("frag_strategy", "none")),
+            "prefer_port80_cf": bool(msg.get("prefer_port80_cf")),
+        })
+    elif cmd == "probe_deep":
+        emit({
+            "event": "probe_result",
+            "id": msg.get("id", ""),
+            "ok": True,
+            "bytes_sent": int(msg.get("target_bytes", 22000)) + 80,
+            "detail": "",
+        })
+    elif cmd == "stats":
+        emit({"event": "stats", "reqs_ok": 55, "network_state": "ok"})
+    elif cmd == "shutdown":
+        emit({"event": "ack", "cmd": "shutdown", "ok": True, "detail": ""})
+        sys.exit(0)
+"""
+
+
+class BloodCoreBridgeTests(unittest.TestCase):
+    def test_engine_config_default_roundtrip_and_binary_resolution(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from freetg import app_config
+
+        self.assertEqual(app_config.DEFAULT_CONFIG["engine"], "auto")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            cfg_file = td / "config.json"
+            bak_file = td / "config.json.bak"
+            with patch.object(app_config, "APP_DIR", td), \
+                 patch.object(app_config, "CONFIG_FILE", cfg_file), \
+                 patch.object(app_config, "CONFIG_BACKUP_FILE", bak_file):
+                cfg = dict(app_config.DEFAULT_CONFIG)
+                cfg["engine"] = "bloodcore"
+                app_config.save_config(cfg)
+                loaded = app_config.load_config()
+                self.assertEqual(loaded["engine"], "bloodcore")
+
+                # Legacy config without "engine" key must default to "auto"
+                cfg_file.write_text('{"host":"127.0.0.1","port":1080}', encoding="utf-8")
+                legacy = app_config.load_config()
+                self.assertEqual(legacy["engine"], "auto")
+
+            fake_bin = td / ("freetg-bloodcore.exe" if os.name == "nt" else "freetg-bloodcore")
+            fake_bin.write_bytes(b"mock-bin")
+            with patch.dict(os.environ, {"FREETG_BLOODCORE_BIN": str(fake_bin)}):
+                resolved = app_config.resolve_bloodcore_binary()
+                self.assertEqual(resolved, fake_bin.resolve())
+
+            with patch.dict(os.environ, {"FREETG_BLOODCORE_BIN": ""}), \
+                 patch.object(app_config, "_exe_dir", return_value=td / "no_exe"), \
+                 patch.object(app_config, "PROJECT_ROOT", td / "no_proj"):
+                self.assertIsNone(app_config.resolve_bloodcore_binary())
+
+    def test_build_bloodcore_cli_args(self):
+        from pathlib import Path
+        from freetg.bloodcore_bridge import build_bloodcore_args
+
+        args = build_bloodcore_args(
+            {
+                "host": "127.0.0.1",
+                "port": 1088,
+                "secret": "dd" + DEFAULT_SECRET,
+                "mode": "v1",
+                "bypass_mode": "auto",
+                "pool_size": 4,
+                "worker_domain": "https://my.workers.dev/",
+                "frag_tls": True,
+                "verbose": True,
+            },
+            stats_interval=1.0,
+            config_dir=Path("/tmp/freetg_cfg"),
+        )
+        self.assertIn("--control-stdio", args)
+        self.assertIn("--frag-tls", args)
+        self.assertIn("-v", args)
+        pairs = {args[i]: args[i + 1] for i in range(len(args) - 1) if args[i].startswith("--")}
+        self.assertEqual(pairs["--host"], "127.0.0.1")
+        self.assertEqual(pairs["--port"], "1088")
+        self.assertEqual(pairs["--secret"], DEFAULT_SECRET)
+        self.assertEqual(pairs["--mode"], "v1")
+        self.assertEqual(pairs["--bypass-mode"], "auto")
+        self.assertEqual(pairs["--pool-size"], "4")
+        self.assertEqual(pairs["--stats-interval"], "1")
+        self.assertEqual(pairs["--worker-domain"], "my.workers.dev")
+        self.assertEqual(pairs["--config-dir"], str(Path("/tmp/freetg_cfg")))
+
+    def test_bloodcore_engine_mock_subprocess_jsonl_protocol(self):
+        import logging
+        import sys
+        from unittest.mock import patch
+        from freetg.bloodcore_bridge import BloodCoreEngine
+        from freetg.desync import desync_manager
+
+        secret = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        captured_logs: list[str] = []
+
+        class _ListHandler(logging.Handler):
+            def emit(self, record):
+                captured_logs.append(self.format(record))
+
+        bc_logger = logging.getLogger("freetg.bloodcore")
+        handler = _ListHandler()
+        bc_logger.addHandler(handler)
+        prev_level = bc_logger.level
+        bc_logger.setLevel(logging.DEBUG)
+
+        eng = BloodCoreEngine(command_prefix=[sys.executable, "-u", "-c", _MOCK_BLOODCORE_SCRIPT])
+        try:
+            with patch.object(desync_manager, "is_external_winws_running", return_value=False), \
+                 patch.object(desync_manager, "is_running", return_value=False):
+                ok, err = eng.start(
+                    {
+                        "host": "127.0.0.1",
+                        "port": 1080,
+                        "secret": secret,
+                        "mode": "auto",
+                        "bypass_mode": "auto",
+                        "pool_size": 3,
+                    },
+                    stats_interval=1.0,
+                    wait_ready=5.0,
+                )
+                self.assertTrue(ok, err)
+                self.assertTrue(eng.is_running())
+                self.assertEqual(eng.version, "0.5.0")
+
+                # Wait briefly for initial stats event
+                deadline = time.monotonic() + 3.0
+                snap = eng.get_status_snapshot()
+                while snap["reqs_ok"] != 50 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    snap = eng.get_status_snapshot()
+
+                expected_keys = {
+                    "running",
+                    "mode",
+                    "active_conns",
+                    "total_conns",
+                    "reqs_ok",
+                    "reqs_failed",
+                    "tx",
+                    "rx",
+                    "tx_ru",
+                    "rx_ru",
+                    "idle",
+                    "desync",
+                    "desync_detail",
+                    "domains_healthy",
+                    "domains_total",
+                    "has_custom_worker",
+                    "workers_healthy",
+                    "workers_total",
+                    "workers_429",
+                    "network_state",
+                    "last_rtt_ms",
+                    "last_dc",
+                    "last_route",
+                    "engine",
+                }
+                self.assertTrue(expected_keys.issubset(set(snap.keys())))
+                self.assertTrue(snap["running"])
+                self.assertEqual(snap["engine"], "bloodcore")
+                self.assertEqual(snap["active_conns"], 2)
+                self.assertEqual(snap["total_conns"], 10)
+                self.assertEqual(snap["reqs_ok"], 50)
+                self.assertEqual(snap["reqs_failed"], 1)
+                self.assertEqual(snap["idle"], 3)
+                self.assertEqual(snap["tx"], "1.0KB")
+                self.assertEqual(snap["rx"], "4.0KB")
+                self.assertEqual(snap["tx_ru"], "1.0 КБ")
+                self.assertEqual(snap["rx_ru"], "4.0 КБ")
+                self.assertEqual(snap["domains_healthy"], 19)
+                self.assertEqual(snap["domains_total"], 19)
+                self.assertIs(snap["network_state"], True)
+                self.assertEqual(snap["last_rtt_ms"], 120)
+                self.assertEqual(snap["last_dc"], 2)
+                self.assertEqual(snap["last_route"], "cf_pool")
+                self.assertEqual(snap["desync"], "CF Port 443")
+
+                # Verify stderr log forwarding redacted the secret
+                joined_logs = "\n".join(captured_logs)
+                self.assertNotIn(secret, joined_logs)
+                self.assertIn("<REDACTED_SECRET>", joined_logs)
+
+                # handle_system_resume -> ack + network_state="offline" -> None
+                self.assertTrue(eng.handle_system_resume())
+                deadline = time.monotonic() + 3.0
+                while eng.get_status_snapshot()["network_state"] is not None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertIsNone(eng.get_status_snapshot()["network_state"])
+                self.assertEqual(eng.last_ack["cmd"], "resume")
+
+                # set_live_bypass -> ack + frag_tls=True, strategy=record2, network_state="degraded" -> False
+                self.assertTrue(
+                    eng.set_live_bypass(frag_tls=True, frag_strategy="record2", prefer_port80_cf=False)
+                )
+                deadline = time.monotonic() + 3.0
+                while eng.get_status_snapshot()["network_state"] is not False and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                snap2 = eng.get_status_snapshot()
+                self.assertIs(snap2["network_state"], False)
+                self.assertEqual(snap2["desync"], "TLS-фраг")
+                self.assertEqual(snap2["desync_detail"], "record2")
+
+                # probe_deep_stream correlated event
+                p_ok, p_bytes, p_err = eng.probe_deep_stream(dc=2, target_bytes=22000, timeout=5.0)
+                self.assertTrue(p_ok, p_err)
+                self.assertEqual(p_bytes, 22080)
+                self.assertIsNone(p_err)
+
+                # Clean shutdown
+                eng.stop(timeout=5.0)
+                self.assertFalse(eng.is_running())
+                stopped_snap = eng.get_status_snapshot()
+                self.assertFalse(stopped_snap["running"])
+                self.assertEqual(stopped_snap["engine"], "bloodcore")
+        finally:
+            eng.stop(timeout=2.0)
+            bc_logger.removeHandler(handler)
+            bc_logger.setLevel(prev_level)
+
+    def test_bloodcore_engine_early_exit_returns_error(self):
+        import sys
+        from freetg.bloodcore_bridge import BloodCoreEngine
+
+        eng = BloodCoreEngine(
+            command_prefix=[
+                sys.executable,
+                "-u",
+                "-c",
+                "import sys; sys.stderr.write('ERROR bind: address already in use\\n'); sys.stderr.flush(); sys.exit(1)",
+            ]
+        )
+        ok, err = eng.start(
+            {"host": "127.0.0.1", "port": 1080, "secret": DEFAULT_SECRET},
+            wait_ready=5.0,
+        )
+        self.assertFalse(ok)
+        self.assertIsNotNone(err)
+        self.assertIn("address already in use", err.lower())
+        self.assertFalse(eng.is_running())
+
+    def test_proxy_controller_engine_selection_and_python_fallback(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from freetg import tray_app
+        from freetg.app_config import DEFAULT_CONFIG, find_free_port
+        from freetg.tray_app import ProxyController, _PROXY_RESTART_KEYS
+
+        self.assertIn("engine", _PROXY_RESTART_KEYS)
+
+        fake_exe = Path("freetg-bloodcore.exe")
+        with patch.object(tray_app, "resolve_bloodcore_binary", return_value=fake_exe):
+            self.assertEqual(ProxyController._select_engine({"engine": "python", "mode": "auto"}), ("python", None))
+            self.assertEqual(ProxyController._select_engine({"engine": "auto", "mode": "auto"}), ("bloodcore", fake_exe))
+            self.assertEqual(ProxyController._select_engine({"engine": "auto", "mode": "v2"}), ("python", None))
+            self.assertEqual(ProxyController._select_engine({"engine": "bloodcore", "mode": "v2"}), ("bloodcore", fake_exe))
+
+        with patch.object(tray_app, "resolve_bloodcore_binary", return_value=None):
+            self.assertEqual(ProxyController._select_engine({"engine": "auto", "mode": "auto"}), ("python", None))
+            self.assertEqual(ProxyController._select_engine({"engine": "bloodcore", "mode": "auto"}), ("python", None))
+
+        # Live fallback test: engine="python" and engine="bloodcore" with missing binary both run Python server
+        for engine_pref in ("python", "bloodcore"):
+            ctrl = ProxyController()
+            port = find_free_port("127.0.0.1")
+            cfg = dict(DEFAULT_CONFIG)
+            cfg.update({
+                "host": "127.0.0.1",
+                "port": port,
+                "engine": engine_pref,
+                "bypass_mode": "direct",
+                "builtin_desync": False,
+                "pool_size": 0,
+                "auto_tune": False,
+            })
+            try:
+                with patch.object(tray_app, "resolve_bloodcore_binary", return_value=None):
+                    ok, err = ctrl.start(cfg, stats_interval=0, wait_ready=5.0)
+                self.assertTrue(ok, err)
+                self.assertTrue(ctrl.is_running())
+                self.assertEqual(ctrl.active_engine, "python")
+                snap = ctrl.get_status_snapshot()
+                self.assertTrue(snap["running"])
+                self.assertEqual(snap["engine"], "python")
+            finally:
+                ctrl.stop(timeout=4.0, stop_desync=False)
+            self.assertFalse(ctrl.is_running())
+
+        # ProxyController delegating to BloodCoreEngine when binary is resolved
+        import sys
+        from freetg.bloodcore_bridge import BloodCoreEngine
+
+        ctrl_bc = ProxyController()
+        cfg_bc = dict(DEFAULT_CONFIG)
+        cfg_bc.update({
+            "host": "127.0.0.1",
+            "port": 1080,
+            "engine": "auto",
+            "mode": "auto",
+            "bypass_mode": "direct",
+            "builtin_desync": False,
+        })
+        try:
+            with patch.object(tray_app, "resolve_bloodcore_binary", return_value=fake_exe), \
+                 patch.object(
+                     tray_app,
+                     "BloodCoreEngine",
+                     side_effect=lambda _p: BloodCoreEngine(
+                         command_prefix=[sys.executable, "-u", "-c", _MOCK_BLOODCORE_SCRIPT]
+                     ),
+                 ):
+                ok, err = ctrl_bc.start(cfg_bc, wait_ready=5.0)
+            self.assertTrue(ok, err)
+            self.assertTrue(ctrl_bc.is_running())
+            self.assertEqual(ctrl_bc.active_engine, "bloodcore")
+            snap = ctrl_bc.get_status_snapshot()
+            self.assertTrue(snap["running"])
+            self.assertEqual(snap["engine"], "bloodcore")
+            ctrl_bc.handle_system_resume()
+            deadline = time.monotonic() + 3.0
+            while ctrl_bc.get_status_snapshot()["network_state"] is not None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertIsNone(ctrl_bc.get_status_snapshot()["network_state"])
+        finally:
+            ctrl_bc.stop(timeout=4.0, stop_desync=False)
+        self.assertFalse(ctrl_bc.is_running())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
