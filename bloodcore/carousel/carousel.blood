@@ -1653,7 +1653,7 @@ priv fn run_deep_probe_attempt(
     target_bytes: u64,
     attempt: u64,
     move sock: StreamingSocket,
-) -> DeepProbeAttempt needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls } {
+) -> DeepProbeAttempt needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls, freetg.crypto.Aes256CtrAccel } {
     defer StreamingSocket.close(move sock)
 
     let ep = sock.endpoint()
@@ -1829,7 +1829,7 @@ pub fn DcCarouselPool.probe_deep_stream(
     pool: DcCarouselPool,
     dc: u16,
     target_bytes: u64,
-) -> DeepProbeResult needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls, StreamDialer } {
+) -> DeepProbeResult needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls, StreamDialer, freetg.crypto.Aes256CtrAccel } {
     let target = if target_bytes > 0 { target_bytes } else { DEEP_PROBE_DEFAULT_TARGET_BYTES }
     let excluded: Set<Endpoint> = Set.new()
     let last_err = "no response from DC"

@@ -451,7 +451,7 @@ priv fn relay_client_scratch_to_ws(
     mut can_replay: bool,
     received_downstream: bool,
     pool: freetg.carousel.DcCarouselPool,
-) -> bool needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls } {
+) -> bool needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls, freetg.crypto.Aes256CtrAccel } {
     let n = client_scratch.len()
     if n == 0 {
         return true
@@ -649,7 +649,7 @@ priv fn step_session_pump(
     prefetched: Shared<Mutex<Vec<u8>>>,
     pool: freetg.carousel.DcCarouselPool,
     verbose: bool,
-) -> PumpStep needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
+) -> PumpStep needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.crypto.Aes256CtrAccel } {
     let did_work = false
 
     // 1a. Drain any prefetched bytes captured during dial watching
@@ -808,7 +808,7 @@ priv fn run_session_reactor_polled(
     prefetched: Shared<Mutex<Vec<u8>>>,
     pool: freetg.carousel.DcCarouselPool,
     verbose: bool,
-) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
+) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.crypto.Aes256CtrAccel } {
     defer {
         let _ = (try std.sys.Poll.close(mut poller)).is_ok()
     }
@@ -997,7 +997,7 @@ priv fn run_session_reactor_fallback(
     prefetched: Shared<Mutex<Vec<u8>>>,
     pool: freetg.carousel.DcCarouselPool,
     verbose: bool,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.crypto.Aes256CtrAccel } {
     let idle_ticks: u64 = 0
     loop {
         st.poll_client_ready = true
@@ -1049,7 +1049,7 @@ pub fn run_streaming_with_socket(
     pool: freetg.carousel.DcCarouselPool,
     move initial_ws: freetg.carousel.StreamingSocket,
     prefetched: Shared<Mutex<Vec<u8>>>,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer, freetg.crypto.Aes256CtrAccel } {
     defer hs.decryptor.wipe()
     defer hs.encryptor.wipe()
 
@@ -1291,7 +1291,7 @@ pub fn run_client_session(
     move client_fd: std.os.Fd,
     mut hs: freetg.crypto.ClientHandshake,
     pool: freetg.carousel.DcCarouselPool,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer, freetg.crypto.Aes256CtrAccel } {
     defer hs.decryptor.wipe()
     defer hs.encryptor.wipe()
 

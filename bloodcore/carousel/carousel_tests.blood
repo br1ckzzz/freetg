@@ -1396,7 +1396,7 @@ priv fn run_mock_tg_dc_probe_server(
     freeze_at_bytes: u64,
     valid_packets: std.sync.Atomic<u64>,
     stop_flag: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, freetg.crypto.Aes256CtrAccel } {
     let .Ok(fd) = (try srv_ch.recv()) else { return }
     defer std.sys.Net.close_quiet(move fd)
 
@@ -1489,6 +1489,7 @@ test "carousel_probe_deep_stream_succeeds_over_22kb_stream" {
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(101)
         let up_ch = std.sync.Channel.new<StagedProbeSocket>(2)
@@ -1530,6 +1531,7 @@ test "carousel_probe_deep_stream_detects_tspu_freeze_on_direct_ws" {
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(202)
 
@@ -1582,6 +1584,7 @@ test "carousel_probe_deep_stream_detects_tspu_freeze_on_cf_pool" {
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(203)
 
@@ -1625,6 +1628,7 @@ test "carousel_probe_deep_stream_retries_first_packet_failure_excluding_endpoint
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(303)
         let up_ch = std.sync.Channel.new<StagedProbeSocket>(3)

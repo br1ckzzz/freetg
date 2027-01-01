@@ -9,6 +9,25 @@ pub const AES256_KEY_LEN: u64 = 32
 /// AES block / CTR counter length in bytes.
 pub const AES_BLOCK_LEN: u64 = 16
 
+/// Minimum remaining byte count (4 AES blocks) required to invoke `Aes256CtrAccel`.
+priv const AES_ACCEL_MIN_BYTES: u64 = 64
+
+/// Swappable hardware AES-256-CTR whole-block accelerator (software default for VM tests;
+/// overridden with AWS-LC AES-NI in native release builds).
+pub shareable service Aes256CtrAccel default Aes256CtrAccel.Software {
+    fn xor_blocks(key: [u8; 32], mut counter: [u8; 16], mut data: [u8]) -> bool
+}
+
+/// Pure-Blood fallback layer (returns `false` so callers run the pure-Blood block loop).
+pub layer Aes256CtrAccel.Software: Aes256CtrAccel {
+    fn xor_blocks(key: [u8; 32], mut counter: [u8; 16], mut data: [u8]) -> bool {
+        let _ = key
+        let _ = counter
+        let _ = data
+        false
+    }
+}
+
 priv const AES256_ROUNDS: u64 = 14
 priv const AES256_RK_WORDS: u64 = 60
 
@@ -173,6 +192,7 @@ priv fn inc_counter_be(mut ctr: [u8; 16]) {
 
 /// Stateful streaming AES-256-CTR cipher with full 128-bit big-endian counter increment.
 pub struct Aes256Ctr {
+    priv raw_key: [u8; 32]
     priv rk: [u32; 60]
     priv counter: [u8; 16]
     priv ks_block: [u8; 16]
@@ -182,6 +202,7 @@ pub struct Aes256Ctr {
 /// Constructs an AES-256-CTR cipher from fixed 32-byte key and 16-byte IV.
 pub fn Aes256Ctr.new(key: [u8; 32], iv: [u8; 16]) -> Aes256Ctr {
     Aes256Ctr {
+        raw_key: key,
         rk: expand_key_256(key),
         counter: iv,
         ks_block: [0; 16],
@@ -219,16 +240,36 @@ priv fn refill_block(mut c: Aes256Ctr) {
 }
 
 /// XORs `data` in place with the AES-256-CTR keystream.
-pub fn Aes256Ctr.apply_in_place(mut c: Aes256Ctr, mut data: [u8]) {
+pub fn Aes256Ctr.apply_in_place(
+    mut c: Aes256Ctr,
+    mut data: [u8],
+) needs { Aes256CtrAccel } {
     let i: u64 = 0
     let n = data.len()
+    if i < n && c.ks_pos < AES_BLOCK_LEN {
+        let avail = AES_BLOCK_LEN - c.ks_pos
+        let rem = n - i
+        let step = if avail < rem { avail } else { rem }
+        for j in 0u64..step {
+            data[i + j] ^= c.ks_block[c.ks_pos + j]
+        }
+        c.ks_pos += step
+        i += step
+    }
+    let rem = n - i
+    if rem >= AES_ACCEL_MIN_BYTES {
+        let aligned = (rem / AES_BLOCK_LEN) * AES_BLOCK_LEN
+        if Aes256CtrAccel.xor_blocks(c.raw_key, mut c.counter, mut data[i..i + aligned]) {
+            i += aligned
+        }
+    }
     while i < n {
         if c.ks_pos >= AES_BLOCK_LEN {
             refill_block(mut c)
         }
         let avail = AES_BLOCK_LEN - c.ks_pos
-        let rem = n - i
-        let step = if avail < rem { avail } else { rem }
+        let tail_rem = n - i
+        let step = if avail < tail_rem { avail } else { tail_rem }
         for j in 0u64..step {
             data[i + j] ^= c.ks_block[c.ks_pos + j]
         }
@@ -243,17 +284,26 @@ pub fn Aes256Ctr.apply_bytes_in_place(
     mut buf: std.bytes.Bytes,
     start: u64,
     end: u64,
-) requires start <= end && end <= buf.len() {
+) needs { Aes256CtrAccel } requires start <= end && end <= buf.len() {
     if start == end { return }
     let dst = buf.slice_mut(start, end)
     c.apply_in_place(mut dst)
 }
 
 /// Decrypts `data` with `dec` and immediately re-encrypts it with `enc` in place,
-/// advancing both AES-256-CTR keystreams in a single pass with zero heap allocations.
-pub fn reencrypt_in_place(mut dec: Aes256Ctr, mut enc: Aes256Ctr, mut data: [u8]) {
-    let i: u64 = 0
+/// advancing both AES-256-CTR keystreams with zero heap allocations.
+pub fn reencrypt_in_place(
+    mut dec: Aes256Ctr,
+    mut enc: Aes256Ctr,
+    mut data: [u8],
+) needs { Aes256CtrAccel } {
     let n = data.len()
+    if n >= AES_ACCEL_MIN_BYTES {
+        dec.apply_in_place(mut data)
+        enc.apply_in_place(mut data)
+        return
+    }
+    let i: u64 = 0
     while i < n {
         if dec.ks_pos >= AES_BLOCK_LEN {
             refill_block(mut dec)
@@ -276,7 +326,11 @@ pub fn reencrypt_in_place(mut dec: Aes256Ctr, mut enc: Aes256Ctr, mut data: [u8]
 }
 
 /// Appends the XOR of `src` and the AES-256-CTR keystream into `out`.
-pub fn Aes256Ctr.apply_into(mut c: Aes256Ctr, src: [u8], mut out: std.bytes.Bytes) {
+pub fn Aes256Ctr.apply_into(
+    mut c: Aes256Ctr,
+    src: [u8],
+    mut out: std.bytes.Bytes,
+) needs { Aes256CtrAccel } {
     let n = src.len()
     if n == 0 {
         return
@@ -287,14 +341,17 @@ pub fn Aes256Ctr.apply_into(mut c: Aes256Ctr, src: [u8], mut out: std.bytes.Byte
 }
 
 /// Returns a newly allocated `Vec<u8>` containing `src XOR keystream`.
-pub fn Aes256Ctr.apply_vec(mut c: Aes256Ctr, src: [u8]) -> Vec<u8> {
+pub fn Aes256Ctr.apply_vec(
+    mut c: Aes256Ctr,
+    src: [u8],
+) -> Vec<u8> needs { Aes256CtrAccel } {
     let b = std.bytes.Bytes.with_capacity(src.len())
     c.apply_into(src, mut b)
     b.into_vec()
 }
 
 /// Generates 64 bytes of raw keystream on the stack and advances the cipher by 64 bytes.
-pub fn Aes256Ctr.keystream_64(mut c: Aes256Ctr) -> [u8; 64] {
+pub fn Aes256Ctr.keystream_64(mut c: Aes256Ctr) -> [u8; 64] needs { Aes256CtrAccel } {
     let ks: [u8; 64] = [0; 64]
     c.apply_in_place(mut ks)
     ks
@@ -314,8 +371,9 @@ pub fn Aes256Ctr.advance(mut c: Aes256Ctr, count: u64) {
     }
 }
 
-/// Securely clears round keys, counter, and cached keystream block.
+/// Securely clears raw key, round keys, counter, and cached keystream block.
 pub fn Aes256Ctr.wipe(mut c: Aes256Ctr) {
+    std.mem.volatile_zero(mut c.raw_key)
     std.mem.volatile_zero_slice(mut c.rk)
     std.mem.volatile_zero(mut c.counter)
     std.mem.volatile_zero(mut c.ks_block)

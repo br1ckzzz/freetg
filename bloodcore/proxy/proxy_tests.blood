@@ -83,7 +83,7 @@ priv fn make_test_client_init(
     secret: [u8; 16],
     dc_idx: i16,
     seed: u8,
-) -> freetg.crypto.RelayInit {
+) -> freetg.crypto.RelayInit needs { freetg.crypto.Aes256CtrAccel } {
     let rnd: [u8; 64] = [0; 64]
     for i in 0u64..64u64 {
         rnd[i] = ((i * 29 + seed.to_u64() * 13 + 7) & 0xff).to_u8()
@@ -145,7 +145,7 @@ priv fn run_echo_dc_ws_server(
     srv_ch: std.sync.Channel<std.os.Fd>,
     expect_atomic_worker_frame: bool,
     saw_expected_request: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, freetg.crypto.Aes256CtrAccel } {
     let .Ok(fd) = (try srv_ch.recv()) else { return }
     defer std.sys.Net.close_quiet(move fd)
 
@@ -189,6 +189,7 @@ test "proxy_e2e_tcp_mtproto_streaming_roundtrip_and_bad_handshake" {
         std.sim.SimHost,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(42)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -324,6 +325,7 @@ test "proxy_cancel_on_client_gone_aborts_stalled_dial" {
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
         let (cli_peer, srv_side) = std.sim.SimNet.pair()?
@@ -373,7 +375,7 @@ priv fn run_drop_then_echo_servers(
     drop_ch: std.sync.Channel<std.os.Fd>,
     good_ch: std.sync.Channel<std.os.Fd>,
     saw_retry_req: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, freetg.crypto.Aes256CtrAccel } {
     // Upstream #1: read relay_init + first packet, then close immediately with 0 downstream bytes!
     if (try drop_ch.recv()) is .Ok(bad_fd) {
         let rx1 = std.bytes.Bytes.new()
@@ -395,6 +397,7 @@ test "proxy_64k_retry_buffer_replays_after_pre_first_byte_drop" {
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(99)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -519,6 +522,7 @@ test "proxy_direct_tg_ws_midstream_freeze_24k_threshold" {
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(5)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -629,6 +633,7 @@ test "proxy_custom_worker_uses_atomic_first_ws_frame" {
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(13)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -676,7 +681,7 @@ test "proxy_custom_worker_uses_atomic_first_ws_frame" {
     } }
 }
 
-priv fn wiped_cipher_zero_block() -> Vec<u8> {
+priv fn wiped_cipher_zero_block() -> Vec<u8> needs { freetg.crypto.Aes256CtrAccel } {
     let ref_c = freetg.crypto.Aes256Ctr.new([0x11; 32], [0x22; 16])
     ref_c.wipe()
     ref_c.apply_vec([0u8; 16])
@@ -703,6 +708,7 @@ test "proxy_session_key_zeroization_and_requests_failed_accounting" {
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(77)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -825,6 +831,7 @@ test "proxy_background_prewarmer_populates_idle_pool" {
         std.sim.SimHost,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(55)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -1012,6 +1019,7 @@ test "proxy_poll_accept_loop_multi_listener_and_stop_flag" {
         std.sim.SimHost,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(61)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -1126,6 +1134,7 @@ test "proxy_poll_open_failure_falls_back_cleanly" {
         std.sim.SimHost,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(62)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -1245,6 +1254,7 @@ test "proxy_connections_dropped_accounting_and_stats_format" {
         std.sim.SimHost,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(63)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -1350,6 +1360,7 @@ test "proxy_prewarmer_uses_prewarm_targets_skips_full_buckets" {
         std.sim.SimHost,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(64)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -1465,7 +1476,7 @@ priv fn read_client_mtproto_packets(
     cli_fd: std.os.Fd,
     mut cli_dec: freetg.crypto.Aes256Ctr,
     want_count: u64,
-) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, freetg.crypto.Aes256CtrAccel } {
     let plain_acc = std.bytes.Bytes.new()
     let rx_tmp = std.bytes.Bytes.new()
     let packets: Vec<Vec<u8>> = []
@@ -1515,7 +1526,7 @@ priv fn run_full_duplex_integrity_server(
     reply_bodies: Vec<Vec<u8>>,
     verified_ok: std.sync.Atomic<bool>,
     aligned_frame_count: std.sync.Atomic<u64>,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, freetg.crypto.Aes256CtrAccel } {
     let .Ok(fd) = (try srv_ch.recv()) else { return }
     defer std.sys.Net.close_quiet(move fd)
 
@@ -1595,7 +1606,7 @@ priv fn run_full_duplex_integrity_server(
 priv fn run_full_duplex_integrity_case(
     is_cf_direct: bool,
     seed_val: u64,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, tls.Tls } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, tls.Tls, freetg.crypto.Aes256CtrAccel } {
     let secret = try { freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)? } catch {
         _ => {
             assert false
@@ -1765,6 +1776,7 @@ test "proxy_zero_alloc_full_duplex_cf_direct_and_worker_integrity" {
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(101)
         run_full_duplex_integrity_case(true, 101)
@@ -1775,7 +1787,7 @@ test "proxy_zero_alloc_full_duplex_cf_direct_and_worker_integrity" {
 priv fn run_delayed_two_step_ws_server(
     srv_ch: std.sync.Channel<std.os.Fd>,
     seen_both: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, freetg.crypto.Aes256CtrAccel } {
     let .Ok(fd) = (try srv_ch.recv()) else { return }
     defer std.sys.Net.close_quiet(move fd)
 
@@ -1817,6 +1829,7 @@ test "proxy_session_poll_reactor_wakes_both_fds_and_falls_back_on_failing_poll" 
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(303)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -1981,6 +1994,7 @@ test "proxy_session_buffered_ws_rx_drains_without_poll_stall" {
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(304)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -2124,7 +2138,7 @@ priv fn run_drop_clear_cooldowns_then_echo(
     good_ch: std.sync.Channel<std.os.Fd>,
     pool_ch: std.sync.Channel<freetg.carousel.DcCarouselPool>,
     saw_retry_req: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls, freetg.crypto.Aes256CtrAccel } {
     let .Ok(pool) = (try pool_ch.recv()) else { return }
     defer freetg.carousel.DcCarouselPool.release(move pool)
 
@@ -2151,6 +2165,7 @@ test "proxy_retry_excludes_failed_endpoint_via_per_session_excluded_eps" {
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(404)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -2269,6 +2284,7 @@ test "proxy_cf_pool_midstream_freeze_auto_promotes_record_split2" {
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(505)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -2376,6 +2392,7 @@ test "proxy_cf_pool_above_max_bytes_does_not_trigger_freeze" {
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(506)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -2646,6 +2663,7 @@ test "proxy_ipc_build_stats_and_dispatch_all_commands" {
         std.sim.SimRandom,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(701)
         let roots = Shared.new(tls.TrustStore.new())
@@ -2773,6 +2791,7 @@ test "proxy_serve_listeners_control_stdio_and_rotating_proxy_log_in_simhost" {
         std.sys.Dns.Memory,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(702)
         let raw_secret = "0123456789abcdef0123456789abcdef"

@@ -14,110 +14,114 @@ test "normalize_secret_accepts_plain_and_dd_prefix" {
 }
 
 test "obfs2_python_byte_for_byte_parity_vector" {
-    // Exact vector produced by Python `freetg/crypto.py` (DC -4 media, SECURE tag)
-    let secret = normalize_secret("dd${DEFAULT_SECRET}")?
-    let rnd: [u8; 64] = [0; 64]
-    for i in 0u64..64u64 {
-        rnd[i] = ((i * 37 + 17) & 0xff).to_u8()
+    provide { Aes256CtrAccel.Software } {
+        // Exact vector produced by Python `freetg/crypto.py` (DC -4 media, SECURE tag)
+        let secret = normalize_secret("dd${DEFAULT_SECRET}")?
+        let rnd: [u8; 64] = [0; 64]
+        for i in 0u64..64u64 {
+            rnd[i] = ((i * 37 + 17) & 0xff).to_u8()
+        }
+        let built = build_client_obfs2_from_entropy(rnd, [0x12, 0x34], secret, -4, .Secure)
+
+        let expected_hs: [u8; 64] = [0; 64]
+        let _ = std.enc.hex_decode(
+            "11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04ae7f815fb924c8ca",
+            mut expected_hs,
+        )?
+        assert built.init_bytes.eq(expected_hs)
+
+        let .Some(hs) = try_handshake(expected_hs, secret) else {
+            assert false
+            return
+        }
+        assert hs.dc_id == 4
+        assert hs.dc_idx == -4
+        assert hs.is_media
+        assert !hs.is_test_dc
+        assert hs.proto_tag == .Secure
+
+        // Client -> Server encrypted payload parity
+        let sample_plain = b"Hello FreeTG BloodCore MTProto!!"
+        let c2s_wire = built.encryptor.apply_vec(sample_plain)
+        let expected_c2s: [u8; 32] = [0; 32]
+        let _ = std.enc.hex_decode(
+            "6d0ad504c5ed0bf95492e9f9fe00a093a024f76f70dfcae2e5c2112c17121e43",
+            mut expected_c2s,
+        )?
+        assert c2s_wire.view_of().eq(expected_c2s)
+        let decrypted_c2s = hs.decryptor.apply_vec(c2s_wire)
+        assert decrypted_c2s.view_of().eq(sample_plain)
+
+        // Server -> Client encrypted reply parity (Intermediate frame for 24 bytes of 0xaa)
+        let reply_plain: [u8; 28] = [0xaa; 28]
+        reply_plain[0] = 24
+        reply_plain[1] = 0
+        reply_plain[2] = 0
+        reply_plain[3] = 0
+        let s2c_wire = hs.encryptor.apply_vec(reply_plain)
+        let expected_s2c: [u8; 28] = [0; 28]
+        let _ = std.enc.hex_decode(
+            "90878d8122a93072d59afcf742186160ab44188b06feafa2d508bce6",
+            mut expected_s2c,
+        )?
+        assert s2c_wire.view_of().eq(expected_s2c)
+        let decrypted_s2c = built.decryptor.apply_vec(s2c_wire)
+        assert decrypted_s2c.view_of().eq(reply_plain)
     }
-    let built = build_client_obfs2_from_entropy(rnd, [0x12, 0x34], secret, -4, .Secure)
-
-    let expected_hs: [u8; 64] = [0; 64]
-    let _ = std.enc.hex_decode(
-        "11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04ae7f815fb924c8ca",
-        mut expected_hs,
-    )?
-    assert built.init_bytes.eq(expected_hs)
-
-    let .Some(hs) = try_handshake(expected_hs, secret) else {
-        assert false
-        return
-    }
-    assert hs.dc_id == 4
-    assert hs.dc_idx == -4
-    assert hs.is_media
-    assert !hs.is_test_dc
-    assert hs.proto_tag == .Secure
-
-    // Client -> Server encrypted payload parity
-    let sample_plain = b"Hello FreeTG BloodCore MTProto!!"
-    let c2s_wire = built.encryptor.apply_vec(sample_plain)
-    let expected_c2s: [u8; 32] = [0; 32]
-    let _ = std.enc.hex_decode(
-        "6d0ad504c5ed0bf95492e9f9fe00a093a024f76f70dfcae2e5c2112c17121e43",
-        mut expected_c2s,
-    )?
-    assert c2s_wire.view_of().eq(expected_c2s)
-    let decrypted_c2s = hs.decryptor.apply_vec(c2s_wire)
-    assert decrypted_c2s.view_of().eq(sample_plain)
-
-    // Server -> Client encrypted reply parity (Intermediate frame for 24 bytes of 0xaa)
-    let reply_plain: [u8; 28] = [0xaa; 28]
-    reply_plain[0] = 24
-    reply_plain[1] = 0
-    reply_plain[2] = 0
-    reply_plain[3] = 0
-    let s2c_wire = hs.encryptor.apply_vec(reply_plain)
-    let expected_s2c: [u8; 28] = [0; 28]
-    let _ = std.enc.hex_decode(
-        "90878d8122a93072d59afcf742186160ab44188b06feafa2d508bce6",
-        mut expected_s2c,
-    )?
-    assert s2c_wire.view_of().eq(expected_s2c)
-    let decrypted_s2c = built.decryptor.apply_vec(s2c_wire)
-    assert decrypted_s2c.view_of().eq(reply_plain)
 }
 
 test "obfs2_all_tags_media_and_test_dc" {
-    let secret = normalize_secret(DEFAULT_SECRET)?
-    let rnd: [u8; 64] = [0; 64]
-    for i in 0u64..64u64 { rnd[i] = ((i * 19 + 5) & 0xff).to_u8() }
+    provide { Aes256CtrAccel.Software } {
+        let secret = normalize_secret(DEFAULT_SECRET)?
+        let rnd: [u8; 64] = [0; 64]
+        for i in 0u64..64u64 { rnd[i] = ((i * 19 + 5) & 0xff).to_u8() }
 
-    let tags: [ProtoTag; 3] = [.Abridged, .Intermediate, .Secure]
-    let cases: [(i16, u16, bool, bool); 4] = [
-        (2, 2, false, false),
-        (-4, 4, true, false),
-        (10002, 2, false, true),
-        (-10005, 5, true, true),
-    ]
-    for tag in tags {
-        for c in cases {
-            let built = build_client_obfs2_from_entropy(rnd, [0xab, 0xcd], secret, c.0, tag)
-            let .Some(parsed) = try_handshake(built.init_bytes, secret) else {
-                assert false
-                return
+        let tags: [ProtoTag; 3] = [.Abridged, .Intermediate, .Secure]
+        let cases: [(i16, u16, bool, bool); 4] = [
+            (2, 2, false, false),
+            (-4, 4, true, false),
+            (10002, 2, false, true),
+            (-10005, 5, true, true),
+        ]
+        for tag in tags {
+            for c in cases {
+                let built = build_client_obfs2_from_entropy(rnd, [0xab, 0xcd], secret, c.0, tag)
+                let .Some(parsed) = try_handshake(built.init_bytes, secret) else {
+                    assert false
+                    return
+                }
+                assert parsed.dc_id == c.1
+                assert parsed.is_media == c.2
+                assert parsed.is_test_dc == c.3
+                assert parsed.proto_tag == tag
             }
-            assert parsed.dc_id == c.1
-            assert parsed.is_media == c.2
-            assert parsed.is_test_dc == c.3
-            assert parsed.proto_tag == tag
         }
+
+        // Wrong secret or zero DC must be rejected cleanly
+        let built = build_client_obfs2_from_entropy(rnd, [0, 0], secret, 2, .Secure)
+        let wrong_secret: [u8; 16] = [0x99; 16]
+        assert try_handshake(built.init_bytes, wrong_secret).is_none()
+
+        let zero_dc = build_client_obfs2_from_entropy(rnd, [0, 0], secret, 0, .Secure)
+        assert try_handshake(zero_dc.init_bytes, secret).is_none()
+
+        let zero_test_dc = build_client_obfs2_from_entropy(rnd, [0, 0], secret, 10000, .Secure)
+        assert try_handshake(zero_test_dc.init_bytes, secret).is_none()
+
+        let neg_zero_test_dc = build_client_obfs2_from_entropy(rnd, [0, 0], secret, -10000, .Secure)
+        assert try_handshake(neg_zero_test_dc.init_bytes, secret).is_none()
+
+        // i16.MIN (-32768) must not trap on negation; matches Python abs(-32768) - 10000 = 22768
+        let min_dc = build_client_obfs2_from_entropy(rnd, [0, 0], secret, -32768, .Secure)
+        let .Some(parsed_min) = try_handshake(min_dc.init_bytes, secret) else {
+            assert false
+            return
+        }
+        assert parsed_min.dc_id == 22768
+        assert parsed_min.dc_idx == -22768
+        assert parsed_min.is_media
+        assert parsed_min.is_test_dc
     }
-
-    // Wrong secret or zero DC must be rejected cleanly
-    let built = build_client_obfs2_from_entropy(rnd, [0, 0], secret, 2, .Secure)
-    let wrong_secret: [u8; 16] = [0x99; 16]
-    assert try_handshake(built.init_bytes, wrong_secret).is_none()
-
-    let zero_dc = build_client_obfs2_from_entropy(rnd, [0, 0], secret, 0, .Secure)
-    assert try_handshake(zero_dc.init_bytes, secret).is_none()
-
-    let zero_test_dc = build_client_obfs2_from_entropy(rnd, [0, 0], secret, 10000, .Secure)
-    assert try_handshake(zero_test_dc.init_bytes, secret).is_none()
-
-    let neg_zero_test_dc = build_client_obfs2_from_entropy(rnd, [0, 0], secret, -10000, .Secure)
-    assert try_handshake(neg_zero_test_dc.init_bytes, secret).is_none()
-
-    // i16.MIN (-32768) must not trap on negation; matches Python abs(-32768) - 10000 = 22768
-    let min_dc = build_client_obfs2_from_entropy(rnd, [0, 0], secret, -32768, .Secure)
-    let .Some(parsed_min) = try_handshake(min_dc.init_bytes, secret) else {
-        assert false
-        return
-    }
-    assert parsed_min.dc_id == 22768
-    assert parsed_min.dc_idx == -22768
-    assert parsed_min.is_media
-    assert parsed_min.is_test_dc
 }
 
 test "obfs2_reserved_prefixes_rejected" {
@@ -136,7 +140,7 @@ test "obfs2_reserved_prefixes_rejected" {
 }
 
 test "generate_relay_init_with_fixed_random_roundtrips" {
-    provide { std.sys.Random.Fixed } {
+    provide { std.sys.Random.Fixed, Aes256CtrAccel.Software } {
         let init = generate_relay_init(.Secure, -2)?
         assert !is_reserved_obfs2_prefix(init.init_bytes)
 

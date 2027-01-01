@@ -426,7 +426,7 @@ pub fn resolve_proxy_config(
     (proxy, app_cfg, cfg_path)
 }
 
-priv fn run_crypto_selftest() needs { std.sys.Random } fails { SelftestError } {
+priv fn run_crypto_selftest() needs { std.sys.Random, freetg.crypto.Aes256CtrAccel } fails { SelftestError } {
     let secret = try { freetg.crypto.normalize_secret("dd${freetg.crypto.DEFAULT_SECRET}")? } catch {
         e => fail .CheckFailed { detail: "normalize_secret: $e" }
     }
@@ -663,7 +663,7 @@ priv fn run_config_and_proxy_selftest() fails { SelftestError } {
     }
 }
 
-priv fn run_selftest() needs { std.sys.Random } fails { SelftestError } {
+priv fn run_selftest() needs { std.sys.Random, freetg.crypto.Aes256CtrAccel } fails { SelftestError } {
     run_crypto_selftest()?
     run_transport_selftest()?
     run_carousel_selftest()?
@@ -783,7 +783,7 @@ priv fn probe_carousel_deep(
     prefer_port80_cf: bool,
     frag_tls: bool,
     frag_strategy: freetg.transport.TlsFragStrategy,
-) -> freetg.carousel.DeepProbeResult needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
+) -> freetg.carousel.DeepProbeResult needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, freetg.crypto.Aes256CtrAccel } fails { freetg.transport.TransportError } {
     let store = try { tls.TrustStore.system()? } catch {
         e => fail .Tls { detail: "system_roots: $e" }
     }
@@ -857,7 +857,7 @@ priv fn run_proxy_server(
     control_stdio: bool,
     log_dir: Option<str>,
     log_max_mb: u64,
-) needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
+) needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, tls.Tls, freetg.crypto.Aes256CtrAccel } fails { freetg.transport.TransportError } {
     let secret = try { freetg.crypto.normalize_secret(cfg.secret_hex())? } catch {
         e => fail .Tls { detail: "invalid secret: $e" }
     }
@@ -1018,7 +1018,7 @@ Proxy flags:
 """
 }
 
-pub fn main() -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, std.sys.Signals, freetg.crypto.Aes256CtrAccel } fails { std.sys.IoError } {
     let parsed = try { parse_cli_args(std.os.args())? } catch {
         e => {
             std.sys.Stdio.eprintln("CLI_ERROR: $e")
@@ -1162,7 +1162,7 @@ pub fn main() -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio,
 }
 
 test "main_selftest_passes_under_fixed_random" {
-    provide { std.sys.Random.Fixed } {
+    provide { std.sys.Random.Fixed, freetg.crypto.Aes256CtrAccel.Software } {
         run_selftest()?
     }
 }

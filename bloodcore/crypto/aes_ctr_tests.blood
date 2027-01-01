@@ -21,14 +21,16 @@ test "aes256_ctr_nist_sp800_38a_f55" {
         mut expected,
     )?
 
-    let c = Aes256Ctr.new(key, iv)
-    let ct = c.apply_vec(pt)
-    assert ct.view_of().eq(expected)
+    provide { Aes256CtrAccel.Software } {
+        let c = Aes256Ctr.new(key, iv)
+        let ct = c.apply_vec(pt)
+        assert ct.view_of().eq(expected)
 
-    // Decrypting ciphertext with fresh cipher restores plaintext
-    let d = Aes256Ctr.new(key, iv)
-    let back = d.apply_vec(ct)
-    assert back.view_of().eq(pt)
+        // Decrypting ciphertext with fresh cipher restores plaintext
+        let d = Aes256Ctr.new(key, iv)
+        let back = d.apply_vec(ct)
+        assert back.view_of().eq(pt)
+    }
 }
 
 test "aes256_ctr_streaming_chunk_invariance" {
@@ -39,35 +41,39 @@ test "aes256_ctr_streaming_chunk_invariance" {
     for i in 0u64..16u64 { iv[i] = (0xf0 + i).to_u8() }
     for i in 0u64..64u64 { pt[i] = (i * 13 + 5).to_u8() }
 
-    let c_whole = Aes256Ctr.new(key, iv)
-    let whole = c_whole.apply_vec(pt)
+    provide { Aes256CtrAccel.Software } {
+        let c_whole = Aes256Ctr.new(key, iv)
+        let whole = c_whole.apply_vec(pt)
 
-    let c_split = Aes256Ctr.new(key, iv)
-    let out = std.bytes.Bytes.new()
-    c_split.apply_into(pt[0..3], mut out)
-    c_split.apply_into(pt[3..20], mut out)
-    c_split.apply_into(pt[20..21], mut out)
-    c_split.apply_into(pt[21..64], mut out)
-    assert out.view_of().eq(whole)
+        let c_split = Aes256Ctr.new(key, iv)
+        let out = std.bytes.Bytes.new()
+        c_split.apply_into(pt[0..3], mut out)
+        c_split.apply_into(pt[3..20], mut out)
+        c_split.apply_into(pt[20..21], mut out)
+        c_split.apply_into(pt[21..64], mut out)
+        assert out.view_of().eq(whole)
+    }
 }
 
 test "aes256_ctr_128bit_counter_wrap_and_from_slices" {
-    let key: [u8; 32] = [0x42; 32]
-    let iv: [u8; 16] = [0xff; 16]
-    let c = Aes256Ctr.new(key, iv)
-    let ks = c.keystream_64()
-    // Block 0 uses 0xff..ff, block 1 wraps to 0x00..00 -> distinct blocks
-    assert !ks[0..16].eq(ks[16..32])
+    provide { Aes256CtrAccel.Software } {
+        let key: [u8; 32] = [0x42; 32]
+        let iv: [u8; 16] = [0xff; 16]
+        let c = Aes256Ctr.new(key, iv)
+        let ks = c.keystream_64()
+        // Block 0 uses 0xff..ff, block 1 wraps to 0x00..00 -> distinct blocks
+        assert !ks[0..16].eq(ks[16..32])
 
-    let bad_key = try Aes256Ctr.from_slices(b"short", iv)
-    assert bad_key.is_err()
-    let bad_iv = try Aes256Ctr.from_slices(key, b"short")
-    assert bad_iv.is_err()
+        let bad_key = try Aes256Ctr.from_slices(b"short", iv)
+        assert bad_key.is_err()
+        let bad_iv = try Aes256Ctr.from_slices(key, b"short")
+        assert bad_iv.is_err()
 
-    // wipe clears keystream state without trapping
-    c.wipe()
-    let after = c.keystream_64()
-    assert !after[0..16].eq(ks[0..16])
+        // wipe clears keystream state without trapping
+        c.wipe()
+        let after = c.keystream_64()
+        assert !after[0..16].eq(ks[0..16])
+    }
 }
 
 test "aes256_ctr_roundtrip_property" (seed: u64, mut random: std.Tape) {
@@ -80,18 +86,23 @@ test "aes256_ctr_roundtrip_property" (seed: u64, mut random: std.Tape) {
     for _ in 0u64..len { pt.push_byte(random.pick(256).to_u8()) }
     let split = if len > 0 { random.pick(len + 1) } else { 0 }
 
-    let enc = Aes256Ctr.new(key, iv)
-    let ct = std.bytes.Bytes.with_capacity(len)
-    enc.apply_into(pt.view_range(0, split), mut ct)
-    enc.apply_into(pt.view_range(split, len), mut ct)
+    provide { Aes256CtrAccel.Software } {
+        let enc = Aes256Ctr.new(key, iv)
+        let ct = std.bytes.Bytes.with_capacity(len)
+        enc.apply_into(pt.view_range(0, split), mut ct)
+        enc.apply_into(pt.view_range(split, len), mut ct)
 
-    let dec = Aes256Ctr.new(key, iv)
-    let recovered = dec.apply_vec(ct)
-    assert recovered.view_of().eq(pt)
+        let dec = Aes256Ctr.new(key, iv)
+        let recovered = dec.apply_vec(ct)
+        assert recovered.view_of().eq(pt)
+    }
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_apply_in_place_16k(mut c: Aes256Ctr, mut buf: std.bytes.Bytes) {
+priv fn zero_alloc_apply_in_place_16k(
+    mut c: Aes256Ctr,
+    mut buf: std.bytes.Bytes,
+) needs { Aes256CtrAccel } {
     let slice = buf.slice_mut(0, buf.len())
     c.apply_in_place(mut slice)
 }
@@ -102,7 +113,7 @@ priv fn zero_alloc_apply_bytes_in_place_range(
     mut buf: std.bytes.Bytes,
     start: u64,
     end: u64,
-) {
+) needs { Aes256CtrAccel } {
     c.apply_bytes_in_place(mut buf, start, end)
 }
 
@@ -111,7 +122,7 @@ priv fn zero_alloc_reencrypt_in_place_16k(
     mut dec: Aes256Ctr,
     mut enc: Aes256Ctr,
     mut buf: std.bytes.Bytes,
-) {
+) needs { Aes256CtrAccel } {
     let slice = buf.slice_mut(0, buf.len())
     reencrypt_in_place(mut dec, mut enc, mut slice)
 }
@@ -136,82 +147,275 @@ test "aes256_ctr_zero_alloc_16k_and_reencrypt_parity" {
         src.push_byte(((i * 31 + 19) & 0xff).to_u8())
     }
 
-    // 1. apply_in_place zero-alloc on 16 KiB buffer vs apply_vec parity
-    let buf_apply = std.bytes.Bytes.with_capacity(size)
-    buf_apply.push_bytes(src.view_of())
-    let c_in_place = Aes256Ctr.new(k1, iv1)
-    zero_alloc_apply_in_place_16k(mut c_in_place, mut buf_apply)
+    provide { Aes256CtrAccel.Software } {
+        // 1. apply_in_place zero-alloc on 16 KiB buffer vs apply_vec parity
+        let buf_apply = std.bytes.Bytes.with_capacity(size)
+        buf_apply.push_bytes(src.view_of())
+        let c_in_place = Aes256Ctr.new(k1, iv1)
+        zero_alloc_apply_in_place_16k(mut c_in_place, mut buf_apply)
 
-    let c_ref = Aes256Ctr.new(k1, iv1)
-    let expected_apply = c_ref.apply_vec(src.view_of())
-    assert buf_apply.view_of().eq(expected_apply)
+        let c_ref = Aes256Ctr.new(k1, iv1)
+        let expected_apply = c_ref.apply_vec(src.view_of())
+        assert buf_apply.view_of().eq(expected_apply)
 
-    // 2. apply_bytes_in_place zero-alloc on subrange + empty range
-    let buf_sub = std.bytes.Bytes.with_capacity(size)
-    buf_sub.push_bytes(src.view_of())
-    let c_sub = Aes256Ctr.new(k1, iv1)
-    zero_alloc_apply_bytes_in_place_range(mut c_sub, mut buf_sub, 100, 100)
-    assert buf_sub.view_of().eq(src.view_of())
-    zero_alloc_apply_bytes_in_place_range(mut c_sub, mut buf_sub, 13, 4099)
-    let c_sub_ref = Aes256Ctr.new(k1, iv1)
-    let expected_sub = c_sub_ref.apply_vec(src.view_range(13, 4099))
-    assert buf_sub.view_range(0, 13).eq(src.view_range(0, 13))
-    assert buf_sub.view_range(13, 4099).eq(expected_sub)
-    assert buf_sub.view_range(4099, size).eq(src.view_range(4099, size))
+        // 2. apply_bytes_in_place zero-alloc on subrange + empty range
+        let buf_sub = std.bytes.Bytes.with_capacity(size)
+        buf_sub.push_bytes(src.view_of())
+        let c_sub = Aes256Ctr.new(k1, iv1)
+        zero_alloc_apply_bytes_in_place_range(mut c_sub, mut buf_sub, 100, 100)
+        assert buf_sub.view_of().eq(src.view_of())
+        zero_alloc_apply_bytes_in_place_range(mut c_sub, mut buf_sub, 13, 4099)
+        let c_sub_ref = Aes256Ctr.new(k1, iv1)
+        let expected_sub = c_sub_ref.apply_vec(src.view_range(13, 4099))
+        assert buf_sub.view_range(0, 13).eq(src.view_range(0, 13))
+        assert buf_sub.view_range(13, 4099).eq(expected_sub)
+        assert buf_sub.view_range(4099, size).eq(src.view_range(4099, size))
 
-    // 3. reencrypt_in_place zero-alloc on 16 KiB buffer vs dec.apply_vec + enc.apply_vec parity
-    let buf_reenc = std.bytes.Bytes.with_capacity(size)
-    buf_reenc.push_bytes(src.view_of())
-    let dec_fast = Aes256Ctr.new(k1, iv1)
-    let enc_fast = Aes256Ctr.new(k2, iv2)
-    zero_alloc_reencrypt_in_place_16k(mut dec_fast, mut enc_fast, mut buf_reenc)
+        // 3. reencrypt_in_place zero-alloc on 16 KiB buffer vs dec.apply_vec + enc.apply_vec parity
+        let buf_reenc = std.bytes.Bytes.with_capacity(size)
+        buf_reenc.push_bytes(src.view_of())
+        let dec_fast = Aes256Ctr.new(k1, iv1)
+        let enc_fast = Aes256Ctr.new(k2, iv2)
+        zero_alloc_reencrypt_in_place_16k(mut dec_fast, mut enc_fast, mut buf_reenc)
 
-    let dec_ref = Aes256Ctr.new(k1, iv1)
-    let enc_ref = Aes256Ctr.new(k2, iv2)
-    let plain_ref = dec_ref.apply_vec(src.view_of())
-    let expected_reenc = enc_ref.apply_vec(plain_ref.view_of())
-    assert buf_reenc.view_of().eq(expected_reenc)
+        let dec_ref = Aes256Ctr.new(k1, iv1)
+        let enc_ref = Aes256Ctr.new(k2, iv2)
+        let plain_ref = dec_ref.apply_vec(src.view_of())
+        let expected_reenc = enc_ref.apply_vec(plain_ref.view_of())
+        assert buf_reenc.view_of().eq(expected_reenc)
+    }
 }
 
 test "aes256_ctr_reencrypt_in_place_misaligned_streaming_parity" {
-    let k1: [u8; 32] = [0x5a; 32]
-    let iv1: [u8; 16] = [0x11; 16]
-    let k2: [u8; 32] = [0xa5; 32]
-    let iv2: [u8; 16] = [0xfe; 16]
+    provide { Aes256CtrAccel.Software } {
+        let k1: [u8; 32] = [0x5a; 32]
+        let iv1: [u8; 16] = [0x11; 16]
+        let k2: [u8; 32] = [0xa5; 32]
+        let iv2: [u8; 16] = [0xfe; 16]
 
-    let dec_fast = Aes256Ctr.new(k1, iv1)
-    let enc_fast = Aes256Ctr.new(k2, iv2)
-    let dec_ref = Aes256Ctr.new(k1, iv1)
-    let enc_ref = Aes256Ctr.new(k2, iv2)
+        let dec_fast = Aes256Ctr.new(k1, iv1)
+        let enc_fast = Aes256Ctr.new(k2, iv2)
+        let dec_ref = Aes256Ctr.new(k1, iv1)
+        let enc_ref = Aes256Ctr.new(k2, iv2)
 
-    // Advance dec and enc by different unaligned offsets so ks_pos diverges
-    dec_fast.advance(3)
-    dec_ref.advance(3)
-    enc_fast.advance(11)
-    enc_ref.advance(11)
+        // Advance dec and enc by different unaligned offsets so ks_pos diverges
+        dec_fast.advance(3)
+        dec_ref.advance(3)
+        enc_fast.advance(11)
+        enc_ref.advance(11)
 
-    let data = std.bytes.Bytes.with_capacity(137)
-    for i in 0u64..137u64 {
-        data.push_byte(((i * 9 + 4) & 0xff).to_u8())
+        let data = std.bytes.Bytes.with_capacity(137)
+        for i in 0u64..137u64 {
+            data.push_byte(((i * 9 + 4) & 0xff).to_u8())
+        }
+        let work = std.bytes.Bytes.with_capacity(137)
+        work.push_bytes(data.view_of())
+
+        // Empty slice must be a no-op
+        let empty_s = work.slice_mut(0, 0)
+        reencrypt_in_place(mut dec_fast, mut enc_fast, mut empty_s)
+
+        // Re-encrypt in irregular chunks
+        let s1 = work.slice_mut(0, 5)
+        reencrypt_in_place(mut dec_fast, mut enc_fast, mut s1)
+        let s2 = work.slice_mut(5, 29)
+        reencrypt_in_place(mut dec_fast, mut enc_fast, mut s2)
+        let s3 = work.slice_mut(29, 30)
+        reencrypt_in_place(mut dec_fast, mut enc_fast, mut s3)
+        let s4 = work.slice_mut(30, 137)
+        reencrypt_in_place(mut dec_fast, mut enc_fast, mut s4)
+
+        let mid = dec_ref.apply_vec(data.view_of())
+        let expected = enc_ref.apply_vec(mid.view_of())
+        assert work.view_of().eq(expected)
     }
-    let work = std.bytes.Bytes.with_capacity(137)
-    work.push_bytes(data.view_of())
+}
 
-    // Empty slice must be a no-op
-    let empty_s = work.slice_mut(0, 0)
-    reencrypt_in_place(mut dec_fast, mut enc_fast, mut empty_s)
+@derive(Copy)
+priv struct AccelSpyStats {
+    calls: u64 = 0
+    bytes: u64 = 0
+    last_key: [u8; 32] = [0; 32]
+    last_counter_in: [u8; 16] = [0; 16]
+}
 
-    // Re-encrypt in irregular chunks
-    let s1 = work.slice_mut(0, 5)
-    reencrypt_in_place(mut dec_fast, mut enc_fast, mut s1)
-    let s2 = work.slice_mut(5, 29)
-    reencrypt_in_place(mut dec_fast, mut enc_fast, mut s2)
-    let s3 = work.slice_mut(29, 30)
-    reencrypt_in_place(mut dec_fast, mut enc_fast, mut s3)
-    let s4 = work.slice_mut(30, 137)
-    reencrypt_in_place(mut dec_fast, mut enc_fast, mut s4)
+priv layer SpyAes256CtrAccel(
+    stats: Shared<Mutex<AccelSpyStats>>,
+): Aes256CtrAccel {
+    fn xor_blocks(key: [u8; 32], mut counter: [u8; 16], mut data: [u8]) -> bool {
+        let n = data.len()
+        if n == 0 || (n % AES_BLOCK_LEN) != 0 {
+            return false
+        }
+        Shared.with_mutex(stats) { mut st =>
+            st.calls += 1
+            st.bytes += n
+            st.last_key = key
+            st.last_counter_in = counter
+        }
+        let rk = expand_key_256(key)
+        let off: u64 = 0
+        while off < n {
+            let ks = encrypt_block_256(rk, counter)
+            inc_counter_be(mut counter)
+            for j in 0u64..AES_BLOCK_LEN {
+                data[off + j] ^= ks[j]
+            }
+            off += AES_BLOCK_LEN
+        }
+        true
+    }
+}
 
-    let mid = dec_ref.apply_vec(data.view_of())
-    let expected = enc_ref.apply_vec(mid.view_of())
-    assert work.view_of().eq(expected)
+priv fn run_accel_hook_checks() needs { Aes256CtrAccel } {
+    let key: [u8; 32] = [0; 32]
+    let iv: [u8; 16] = [0; 16]
+    for i in 0u64..32u64 { key[i] = (i * 13 + 5).to_u8() }
+    for i in 0u64..16u64 { iv[i] = (0xf0 + i).to_u8() }
+
+    // Reference counter after 1 block (iv + 1)
+    let iv_plus_1 = iv
+    inc_counter_be(mut iv_plus_1)
+
+    // (a1) Misaligned streaming 5 B + 200 B + 7 B (212 B total):
+    // 5 B leaves 11 B in block 0; 200 B consumes 11 B, accelerates 176 B (11 blocks), leaves 13 B tail.
+    let pt_212 = std.bytes.Bytes.with_capacity(212)
+    for i in 0u64..212u64 { pt_212.push_byte(((i * 29 + 11) & 0xff).to_u8()) }
+
+    let c_sw_212 = Aes256Ctr.new(key, iv)
+    let ref_212 = c_sw_212.apply_vec(pt_212.view_of())
+
+    let spy_a1 = Shared.new_mutex(AccelSpyStats {})
+    defer Shared.release_mutex(move spy_a1)
+    provide { SpyAes256CtrAccel(spy_a1) } {
+        let c_accel = Aes256Ctr.new(key, iv)
+        let out = std.bytes.Bytes.with_capacity(212)
+        c_accel.apply_into(pt_212.view_range(0, 5), mut out)
+        let s1 = Shared.with_mutex(spy_a1) { mut st => st }
+        assert s1.calls == 0 && s1.bytes == 0
+
+        c_accel.apply_into(pt_212.view_range(5, 205), mut out)
+        let s2 = Shared.with_mutex(spy_a1) { mut st => st }
+        assert s2.calls == 1 && s2.bytes == 176
+        assert s2.last_key.eq(key)
+        assert s2.last_counter_in.eq(iv_plus_1)
+
+        c_accel.apply_into(pt_212.view_range(205, 212), mut out)
+        let s3 = Shared.with_mutex(spy_a1) { mut st => st }
+        assert s3.calls == 1 && s3.bytes == 176
+        assert out.view_of().eq(ref_212.view_of())
+        assert c_accel.counter.eq(c_sw_212.counter)
+        assert c_accel.ks_pos == c_sw_212.ks_pos
+    }
+
+    // (a2) Misaligned streaming 5 B + 205 B + 7 B (217 B total):
+    // 5 B leaves 11 B in block 0; 205 B consumes 11 B, leaving 194 B -> accelerates exact 192 B (12 blocks) + 2 B tail!
+    let pt_217 = std.bytes.Bytes.with_capacity(217)
+    for i in 0u64..217u64 { pt_217.push_byte(((i * 37 + 3) & 0xff).to_u8()) }
+
+    let c_sw_217 = Aes256Ctr.new(key, iv)
+    let ref_217 = c_sw_217.apply_vec(pt_217.view_of())
+
+    let spy_a2 = Shared.new_mutex(AccelSpyStats {})
+    defer Shared.release_mutex(move spy_a2)
+    provide { SpyAes256CtrAccel(spy_a2) } {
+        let c_accel = Aes256Ctr.new(key, iv)
+        let out = std.bytes.Bytes.with_capacity(217)
+        c_accel.apply_into(pt_217.view_range(0, 5), mut out)
+        c_accel.apply_into(pt_217.view_range(5, 210), mut out)
+        c_accel.apply_into(pt_217.view_range(210, 217), mut out)
+
+        let st = Shared.with_mutex(spy_a2) { mut s => s }
+        assert st.calls == 1
+        assert st.bytes == 192
+        assert st.last_key.eq(key)
+        assert st.last_counter_in.eq(iv_plus_1)
+        assert out.view_of().eq(ref_217.view_of())
+        assert c_accel.counter.eq(c_sw_217.counter)
+        assert c_accel.ks_pos == c_sw_217.ks_pos
+    }
+
+    // (a3) reencrypt_in_place accelerates both dec and enc on >= 64 B buffers with misaligned ks_pos
+    let key2: [u8; 32] = [0x9c; 32]
+    let iv2: [u8; 16] = [0x22; 16]
+    let spy_re = Shared.new_mutex(AccelSpyStats {})
+    defer Shared.release_mutex(move spy_re)
+    let dec_sw = Aes256Ctr.new(key, iv)
+    let enc_sw = Aes256Ctr.new(key2, iv2)
+    dec_sw.advance(3)
+    enc_sw.advance(11)
+    let expected_re = enc_sw.apply_vec(dec_sw.apply_vec(pt_217.view_of()).view_of())
+
+    provide { SpyAes256CtrAccel(spy_re) } {
+        let dec_hw = Aes256Ctr.new(key, iv)
+        let enc_hw = Aes256Ctr.new(key2, iv2)
+        dec_hw.advance(3)
+        enc_hw.advance(11)
+        let buf = std.bytes.Bytes.with_capacity(217)
+        buf.push_bytes(pt_217.view_of())
+        let sl = buf.slice_mut(0, 217)
+        reencrypt_in_place(mut dec_hw, mut enc_hw, mut sl)
+        assert buf.view_of().eq(expected_re.view_of())
+        let st = Shared.with_mutex(spy_re) { mut s => s }
+        // dec: 217 - 13 = 204 -> 192 B; enc: 217 - 5 = 212 -> 208 B; total 400 B across 2 calls.
+        assert st.calls == 2
+        assert st.bytes == 400
+    }
+
+    // (b) Short writes (< 64 B) stay in fast pure-Blood path (calls == 0)
+    let spy_short = Shared.new_mutex(AccelSpyStats {})
+    defer Shared.release_mutex(move spy_short)
+    let short_pt = std.bytes.Bytes.with_capacity(127)
+    for i in 0u64..127u64 { short_pt.push_byte(((i * 19 + 7) & 0xff).to_u8()) }
+    let c_sw_short = Aes256Ctr.new(key, iv)
+    let expected_short = c_sw_short.apply_vec(short_pt.view_of())
+
+    provide { SpyAes256CtrAccel(spy_short) } {
+        let c_short = Aes256Ctr.new(key, iv)
+        let out_short = std.bytes.Bytes.with_capacity(127)
+        c_short.apply_into(short_pt.view_range(0, 0), mut out_short)
+        c_short.apply_into(short_pt.view_range(0, 1), mut out_short)
+        c_short.apply_into(short_pt.view_range(1, 16), mut out_short)
+        c_short.apply_into(short_pt.view_range(16, 32), mut out_short)
+        c_short.apply_into(short_pt.view_range(32, 64), mut out_short)
+        c_short.apply_into(short_pt.view_range(64, 127), mut out_short) // 63 B (< 64 B)
+
+        let st = Shared.with_mutex(spy_short) { mut s => s }
+        assert st.calls == 0
+        assert st.bytes == 0
+        assert out_short.view_of().eq(expected_short.view_of())
+    }
+
+    // (c) Aes256Ctr.wipe() zeroes raw_key along with rk/counter/ks_block
+    let c_wipe = Aes256Ctr.new(key, iv)
+    let _ = c_wipe.apply_vec(pt_212.view_range(0, 19))
+    c_wipe.wipe()
+    assert c_wipe.raw_key.eq([0u8; 32])
+    assert c_wipe.counter.eq([0u8; 16])
+    assert c_wipe.ks_block.eq([0u8; 16])
+    assert c_wipe.ks_pos == AES_BLOCK_LEN
+    for i in 0u64..AES256_RK_WORDS {
+        assert c_wipe.rk[i] == 0
+    }
+
+    let spy_wipe = Shared.new_mutex(AccelSpyStats {})
+    defer Shared.release_mutex(move spy_wipe)
+    provide { SpyAes256CtrAccel(spy_wipe) } {
+        let zeros: [u8; 64] = [0; 64]
+        c_wipe.apply_in_place(mut zeros)
+        let st = Shared.with_mutex(spy_wipe) { mut s => s }
+        assert st.calls == 1
+        assert st.bytes == 64
+        assert st.last_key.eq([0u8; 32])
+        assert st.last_counter_in.eq([0u8; 16])
+    }
+}
+
+test "aes256_ctr_accel_hook_misaligned_streaming_short_writes_and_wipe" {
+    provide { std.tasks.Tasks.Deterministic, Aes256CtrAccel.Software } {
+        scope {
+            let t = fork { run_accel_hook_checks() }
+            std.tasks.Task.join_ok(move t)
+        }
+    }
 }

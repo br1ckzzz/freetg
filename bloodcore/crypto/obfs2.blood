@@ -128,7 +128,10 @@ priv fn derive_secret_key(prekey: [u8], secret: [u8; 16]) -> [u8; 32] {
 }
 
 /// Verifies and decrypts a 64-byte local obfuscated2 client handshake using `secret`.
-pub fn try_handshake(handshake: [u8], secret: [u8; 16]) -> Option<ClientHandshake> {
+pub fn try_handshake(
+    handshake: [u8],
+    secret: [u8; 16],
+) -> Option<ClientHandshake> needs { Aes256CtrAccel } {
     if handshake.len() != HANDSHAKE_LEN {
         return .None
     }
@@ -226,7 +229,7 @@ pub fn build_relay_init_from_entropy(
     tail_pad: [u8; 2],
     proto_tag: ProtoTag,
     dc_idx: i16,
-) -> RelayInit {
+) -> RelayInit needs { Aes256CtrAccel } {
     let enc_key: [u8; 32] = [0; 32]
     let enc_iv: [u8; 16] = [0; 16]
     for i in 0u64..PREKEY_LEN { enc_key[i] = rnd64[SKIP_LEN + i] }
@@ -278,7 +281,7 @@ pub fn build_client_obfs2_from_entropy(
     secret: [u8; 16],
     dc_idx: i16,
     proto_tag: ProtoTag,
-) -> RelayInit {
+) -> RelayInit needs { Aes256CtrAccel } {
     let enc_prekey_iv: [u8; 48] = [0; 48]
     for i in 0u64..48u64 { enc_prekey_iv[i] = rnd64[SKIP_LEN + i] }
     let enc_key = derive_secret_key(enc_prekey_iv[0..PREKEY_LEN], secret)
@@ -327,7 +330,7 @@ pub fn build_client_obfs2_from_entropy(
 pub fn generate_relay_init(
     proto_tag: ProtoTag,
     dc_idx: i16,
-) -> RelayInit needs { std.sys.Random } fails { CryptoError } {
+) -> RelayInit needs { std.sys.Random, Aes256CtrAccel } fails { CryptoError } {
     for _ in 0u64..MAX_RELAY_INIT_ATTEMPTS {
         let raw = try { std.sys.Random.bytes(66)? } catch {
             std.os.Errno { .. } => fail .RngFailure
