@@ -1,0 +1,165 @@
+/// Persistent fast-node RTT and discovered Cloudflare domain cache (`carousel_cache.json`).
+namespace freetg.config
+
+/// Default cache filename inside the FreeTG configuration directory.
+pub const CAROUSEL_CACHE_FILENAME: str = "carousel_cache.json"
+
+/// On-disk schema version for `carousel_cache.json`.
+pub const CAROUSEL_CACHE_VERSION: u64 = 1
+
+/// Maximum number of deduplicated public Cloudflare domains persisted on disk.
+pub const MAX_CACHED_DOMAINS: u64 = 64
+
+/// Maximum number of fastest `(ip, port)` endpoints persisted on disk.
+pub const MAX_CACHED_ENDPOINTS: u64 = 16
+
+/// Maximum cache age in seconds before entries are ignored as stale (7 days).
+pub const MAX_CACHE_AGE_SECS: i64 = 86_400 * 7
+
+/// Single measured Cloudflare/edge endpoint RTT record.
+@derive(Eq, Show, std.Json)
+pub struct CachedEndpointRtt {
+    pub ip: str
+    pub port: u16
+    pub rtt_ms: u64
+}
+
+/// Persistent schema for `carousel_cache.json`.
+@derive(Eq, Show, std.Json)
+pub struct CarouselCache {
+    pub version: u64 = CAROUSEL_CACHE_VERSION
+    pub updated_wall_secs: i64 = 0
+    pub domains: Vec<str>
+    pub fast_endpoints: Vec<CachedEndpointRtt>
+}
+
+/// Returns the `carousel_cache.json` path inside `config_dir`.
+pub fn carousel_cache_path(config_dir: str) -> str {
+    std.path.join(config_dir, CAROUSEL_CACHE_FILENAME)
+}
+
+/// Normalizes, deduplicates, sorts, and bounds a `CarouselCache` snapshot.
+pub fn sanitize_carousel_cache(cache: CarouselCache) -> CarouselCache {
+    let clean_domains: Vec<str> = []
+    let seen_domains = Set.new<str>()
+    for raw in cache.domains {
+        if clean_domains.len() >= MAX_CACHED_DOMAINS {
+            break
+        }
+        let dom = std.text.ascii_lower_str(raw.trim())
+        if dom.is_empty()
+            || !dom.contains(".")
+            || dom.starts_with(".")
+            || dom.ends_with(".")
+            || dom.contains(" ")
+            || dom.contains("\t")
+            || dom.contains("\r")
+            || dom.contains("\n")
+            || freetg.carousel.is_blocked_public_domain(dom)
+        {
+            continue
+        }
+        if !seen_domains.contains(dom) {
+            seen_domains.insert(dom.clone())
+            clean_domains.push(move dom)
+        }
+    }
+
+    let valid_eps: Vec<CachedEndpointRtt> = []
+    for ep in cache.fast_endpoints {
+        let ip = ep.ip.trim().clone()
+        if ip.is_empty() || ep.port == 0 || ep.rtt_ms == 0 {
+            continue
+        }
+        valid_eps.push(CachedEndpointRtt {
+            ip,
+            port: ep.port,
+            rtt_ms: ep.rtt_ms,
+        })
+    }
+
+    valid_eps.sort_by { a, b =>
+        if a.rtt_ms < b.rtt_ms {
+            .Less
+        } else if a.rtt_ms > b.rtt_ms {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let clean_endpoints: Vec<CachedEndpointRtt> = []
+    let seen_eps = Set.new<str>()
+    for ep in valid_eps {
+        if clean_endpoints.len() >= MAX_CACHED_ENDPOINTS {
+            break
+        }
+        let key = "${ep.ip}|${ep.port}"
+        if !seen_eps.contains(key) {
+            seen_eps.insert(move key)
+            clean_endpoints.push(ep.clone())
+        }
+    }
+
+    CarouselCache {
+        version: CAROUSEL_CACHE_VERSION,
+        updated_wall_secs: cache.updated_wall_secs,
+        domains: clean_domains,
+        fast_endpoints: clean_endpoints,
+    }
+}
+
+/// Decodes `carousel_cache.json`, verifies `version == CAROUSEL_CACHE_VERSION`,
+/// and returns a sanitized `CarouselCache`.
+pub fn parse_carousel_cache_json(text: str) -> CarouselCache fails { ConfigError } {
+    let decoded = try { std.json.decode<CarouselCache>(text)? } catch {
+        e => fail .MalformedJson { detail: e.format() }
+    }
+    if decoded.version != CAROUSEL_CACHE_VERSION {
+        fail .MalformedJson { detail: "unsupported carousel cache version: ${decoded.version}" }
+    }
+    sanitize_carousel_cache(decoded)
+}
+
+/// Sanitizes `cache` and serializes it as pretty-printed JSON.
+pub fn format_carousel_cache_json(cache: CarouselCache) -> str {
+    let clean = sanitize_carousel_cache(cache)
+    let compact = std.json.encode(clean)
+    std.json.format_pretty(compact) ?? compact
+}
+
+/// Loads `carousel_cache.json` from `cache_path`, returning `.None` if missing,
+/// unreadable, malformed, wrong schema version, or older than `MAX_CACHE_AGE_SECS`.
+pub fn load_carousel_cache_at(
+    cache_path: str,
+    now_wall_secs: i64,
+) -> Option<CarouselCache> needs { std.sys.Fs } {
+    let exists = (try std.sys.Fs.exists(cache_path)).ok() ?? false
+    if !exists {
+        return .None
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(cache_path)
+    let .Some(text) = text_opt else { return .None }
+    let .Ok(cache) = try parse_carousel_cache_json(text) else { return .None }
+    if cache.updated_wall_secs < 0 {
+        return .None
+    }
+    if now_wall_secs >= cache.updated_wall_secs
+        && (now_wall_secs - cache.updated_wall_secs) > MAX_CACHE_AGE_SECS
+    {
+        return .None
+    }
+    .Some(cache)
+}
+
+/// Creates parent directories if needed and atomically persists `cache` to `cache_path`.
+pub fn save_carousel_cache_at(
+    cache_path: str,
+    cache: CarouselCache,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(cache_path)) is .Ok(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let payload = format_carousel_cache_json(cache)
+    std.sys.Fs.write_atomic(cache_path, payload)?
+}

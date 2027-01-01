@@ -179,3 +179,182 @@ test "config_port_probing_in_simnet" {
         }
     }
 }
+
+test "carousel_cache_json_roundtrip_and_sanitization" {
+    assert carousel_cache_path("/app/FreeTG").ends_with(CAROUSEL_CACHE_FILENAME)
+
+    let raw = CarouselCache {
+        version: CAROUSEL_CACHE_VERSION,
+        updated_wall_secs: 1_700_000_000,
+        domains: [
+            "  LoveTrue.CO.UK  ",
+            "pclead.co.uk",
+            "  PCLEAD.CO.UK ",
+            "lovetrue.co.uk",
+            "",
+            "   ",
+            "localhost",
+            ".leading.dot",
+            "trailing.dot.",
+            "OffShor.co.uk",
+            "cakeisalie.co.uk",
+        ],
+        fast_endpoints: [
+            CachedEndpointRtt { ip: "162.159.140.229", port: 443, rtt_ms: 120 },
+            CachedEndpointRtt { ip: "", port: 443, rtt_ms: 15 },
+            CachedEndpointRtt { ip: "   ", port: 443, rtt_ms: 15 },
+            CachedEndpointRtt { ip: "104.27.192.10", port: 0, rtt_ms: 20 },
+            CachedEndpointRtt { ip: "104.27.192.10", port: 443, rtt_ms: 0 },
+            CachedEndpointRtt { ip: " 141.101.120.15 ", port: 443, rtt_ms: 95 },
+            CachedEndpointRtt { ip: "141.101.120.15", port: 443, rtt_ms: 38 },
+            CachedEndpointRtt { ip: "141.101.120.15", port: 80, rtt_ms: 60 },
+        ],
+    }
+
+    let formatted = format_carousel_cache_json(raw)
+    assert formatted.contains("\"version\": 1")
+    assert formatted.contains("lovetrue.co.uk")
+    assert !formatted.contains("pclead.co.uk")
+
+    let parsed = parse_carousel_cache_json(formatted)?
+    assert parsed.version == CAROUSEL_CACHE_VERSION
+    assert parsed.updated_wall_secs == 1_700_000_000
+    assert parsed.domains == ["lovetrue.co.uk", "offshor.co.uk", "cakeisalie.co.uk"]
+    assert parsed.fast_endpoints.len() == 3
+    assert parsed.fast_endpoints[0] == CachedEndpointRtt { ip: "141.101.120.15", port: 443, rtt_ms: 38 }
+    assert parsed.fast_endpoints[1] == CachedEndpointRtt { ip: "141.101.120.15", port: 80, rtt_ms: 60 }
+    assert parsed.fast_endpoints[2] == CachedEndpointRtt { ip: "162.159.140.229", port: 443, rtt_ms: 120 }
+
+    // Reject wrong version and malformed JSON
+    let bad_ver = """
+{
+  "version": 99,
+  "updated_wall_secs": 1700000000,
+  "domains": ["lovetrue.co.uk"],
+  "fast_endpoints": []
+}
+"""
+    assert (try parse_carousel_cache_json(bad_ver)).is_err()
+    assert (try parse_carousel_cache_json("{\"version\": 0, \"updated_wall_secs\": 10, \"domains\": [], \"fast_endpoints\": []}")).is_err()
+    assert (try parse_carousel_cache_json("{{{corrupt")).is_err()
+    assert (try parse_carousel_cache_json("[1, 2, 3]")).is_err()
+
+    // Unknown future fields are ignored gracefully
+    let future_json = """
+{
+  "version": 1,
+  "updated_wall_secs": 1700000000,
+  "domains": ["lovetrue.co.uk"],
+  "fast_endpoints": [],
+  "future_extra_field": {"nested": [1, 2, 3]}
+}
+"""
+    let future_parsed = parse_carousel_cache_json(future_json)?
+    assert future_parsed.domains == ["lovetrue.co.uk"]
+}
+
+test "carousel_cache_sanitization_enforces_limits" {
+    let many_domains: Vec<str> = []
+    for i in 0u64..80u64 {
+        many_domains.push("node${i}.example.net")
+    }
+
+    let many_eps: Vec<CachedEndpointRtt> = []
+    for i in 0u64..24u64 {
+        // Insert in descending RTT order so capping must keep the 16 fastest
+        let rtt = (24u64 - i) * 10u64
+        many_eps.push(CachedEndpointRtt {
+            ip: "104.18.0.${i + 1}",
+            port: 443,
+            rtt_ms: rtt,
+        })
+    }
+
+    let sanitized = sanitize_carousel_cache(CarouselCache {
+        version: CAROUSEL_CACHE_VERSION,
+        updated_wall_secs: 500,
+        domains: many_domains,
+        fast_endpoints: many_eps,
+    })
+
+    assert sanitized.domains.len() == MAX_CACHED_DOMAINS
+    assert sanitized.domains[0] == "node0.example.net"
+    assert sanitized.domains[63] == "node63.example.net"
+
+    assert sanitized.fast_endpoints.len() == MAX_CACHED_ENDPOINTS
+    assert sanitized.fast_endpoints[0].rtt_ms == 10
+    assert sanitized.fast_endpoints[15].rtt_ms == 160
+    for i in 1u64..sanitized.fast_endpoints.len() {
+        assert sanitized.fast_endpoints[i - 1].rtt_ms <= sanitized.fast_endpoints[i].rtt_ms
+    }
+}
+
+test "carousel_cache_disk_load_save_and_ttl_in_simhost" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        std.tasks.Tasks.Deterministic,
+    } {
+        scope {
+            let t = fork {
+                let cache_path = carousel_cache_path("/app/FreeTG/cache")
+                let base_now: i64 = 1_700_000_000
+
+                // Missing file -> .None
+                assert load_carousel_cache_at(cache_path, base_now) is .None
+
+                // Save valid cache (with dirty inputs to verify sanitization on save)
+                let to_save = CarouselCache {
+                    version: CAROUSEL_CACHE_VERSION,
+                    updated_wall_secs: base_now,
+                    domains: ["PCLEAD.CO.UK", "LoveTrue.co.uk", "offshor.co.uk"],
+                    fast_endpoints: [
+                        CachedEndpointRtt { ip: "162.159.136.234", port: 443, rtt_ms: 85 },
+                        CachedEndpointRtt { ip: "141.101.120.15", port: 443, rtt_ms: 25 },
+                    ],
+                }
+                assert (try save_carousel_cache_at(cache_path, to_save)).is_ok()
+
+                // Valid cache within TTL -> .Some(...)
+                let loaded = load_carousel_cache_at(cache_path, base_now + 3_600)
+                if loaded is .Some(c) {
+                    assert c.version == CAROUSEL_CACHE_VERSION
+                    assert c.updated_wall_secs == base_now
+                    assert c.domains == ["lovetrue.co.uk", "offshor.co.uk"]
+                    assert c.fast_endpoints.len() == 2
+                    assert c.fast_endpoints[0].rtt_ms == 25
+                    assert c.fast_endpoints[1].rtt_ms == 85
+                } else {
+                    assert false
+                }
+
+                // Exact TTL boundary -> still valid
+                assert load_carousel_cache_at(cache_path, base_now + MAX_CACHE_AGE_SECS) is .Some(_)
+
+                // Expired TTL -> .None
+                assert load_carousel_cache_at(cache_path, base_now + MAX_CACHE_AGE_SECS + 1) is .None
+
+                // Wrong schema version on disk -> .None
+                let wrong_ver = """
+{
+  "version": 2,
+  "updated_wall_secs": 1700000000,
+  "domains": ["lovetrue.co.uk"],
+  "fast_endpoints": []
+}
+"""
+                assert (try std.sys.Fs.write_atomic(cache_path, wrong_ver)).is_ok()
+                assert load_carousel_cache_at(cache_path, base_now + 10) is .None
+
+                // Corrupt JSON on disk -> .None
+                assert (try std.sys.Fs.write_atomic(cache_path, "{{{corrupted json")).is_ok()
+                assert load_carousel_cache_at(cache_path, base_now + 10) is .None
+            }
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
