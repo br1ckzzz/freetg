@@ -19,6 +19,17 @@ pub enum PrewarmMode {
     Enabled,
 }
 
+/// Controls whether `serve_listeners` spawns the background post-bind refresh fiber
+/// (custom Worker DNS resolution, Flowseal domain fetch, and fast-node cache persistence).
+@derive(Eq, Show)
+pub enum RefreshConfig {
+    Disabled,
+    Enabled {
+        cache_path: Option<str>
+        user_agent: str
+    },
+}
+
 priv const PREWARM_INTERVAL_MS: i64 = 2_000
 priv const PREWARM_POLL_MS: i64 = 50
 priv const ACCEPT_POLL_TIMEOUT_NS: u64 = 250_000_000
@@ -70,10 +81,13 @@ pub fn format_startup_banner(
     out.push_str(")\n")
     let bypass_label = if cfg.prefer_port80_cf {
         "CF Port 80 (ws)"
-    } else if cfg.frag_tls {
-        "TLS ClientHello Frag"
     } else {
-        "direct/auto"
+        match cfg.frag_strategy {
+            .RecordSplit2 => "TLS Record Split 2",
+            .MultiCutSni => "TLS Multi-Cut SNI",
+            .SniSplit => "TLS ClientHello Frag",
+            .None => if cfg.frag_tls { "TLS ClientHello Frag" } else { "direct/auto" },
+        }
     }
     out.push_str("  Bypass        : ")
     out.push_str(bypass_label)
@@ -517,12 +531,125 @@ priv fn run_accept_loop_fallback(
     }
 }
 
+/// Hydrates `pool` from a local `carousel_cache.json` file if present and within TTL.
+pub fn hydrate_pool_from_cache(
+    pool: freetg.carousel.DcCarouselPool,
+    cache_path: str,
+) needs { std.sys.Clock, std.sys.Fs } {
+    let now_wall_secs = std.time.wall_ns() / 1_000_000_000
+    let .Some(cache) = freetg.config.load_carousel_cache_at(cache_path, now_wall_secs) else {
+        return
+    }
+    let fast_eps: Vec<freetg.carousel.EndpointRttEntry> = Vec.with_capacity(cache.fast_endpoints.len())
+    for ep in cache.fast_endpoints {
+        fast_eps.push(freetg.carousel.EndpointRttEntry {
+            ip: ep.ip.clone(),
+            port: ep.port,
+            rtt_ms: ep.rtt_ms,
+        })
+    }
+    pool.seed_cache(cache.domains, fast_eps)
+}
+
+/// Snapshots healthy fast endpoints and public CF domains from `pool` and atomically persists
+/// them to `cache_path`, silently ignoring filesystem I/O errors.
+pub fn persist_pool_cache(
+    pool: freetg.carousel.DcCarouselPool,
+    cache_path: str,
+) needs { std.sys.Clock, std.sys.Fs } {
+    let snap_eps = pool.snapshot_fast_endpoints(freetg.config.MAX_CACHED_ENDPOINTS)
+    let fast_eps: Vec<freetg.config.CachedEndpointRtt> = Vec.with_capacity(snap_eps.len())
+    for ep in snap_eps {
+        fast_eps.push(freetg.config.CachedEndpointRtt {
+            ip: ep.ip.clone(),
+            port: ep.port,
+            rtt_ms: ep.rtt_ms,
+        })
+    }
+    let domains = pool.snapshot_public_domains()
+    let now_wall_secs = std.time.wall_ns() / 1_000_000_000
+    let cache = freetg.config.CarouselCache {
+        version: freetg.config.CAROUSEL_CACHE_VERSION,
+        updated_wall_secs: now_wall_secs,
+        domains,
+        fast_endpoints: fast_eps,
+    }
+    let _ = (try freetg.config.save_carousel_cache_at(cache_path, cache)).is_ok()
+}
+
+/// Runs non-blocking post-bind startup refresh: resolves custom Worker endpoints via DNS,
+/// fetches the latest Flowseal public Cloudflare domain list over HTTPS, and persists the
+/// updated cache snapshot when `cache_path` is `.Some(...)`.
+pub fn run_post_bind_refresh(
+    pool: freetg.carousel.DcCarouselPool,
+    cache_path: Option<str>,
+    user_agent: str,
+) needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
+    let cfg = pool.config()
+    if !cfg.worker_domain.is_empty() {
+        let added = pool.resolve_worker_endpoints()
+        if cfg.verbose {
+            std.sys.Stdio.eprintln("[refresh] resolved $added custom worker endpoint(s)")
+        }
+    }
+
+    let effective_frag = if cfg.frag_strategy != .None {
+        cfg.frag_strategy
+    } else if cfg.frag_tls {
+        freetg.transport.TlsFragStrategy.SniSplit
+    } else {
+        freetg.transport.TlsFragStrategy.None
+    }
+
+    let roots = pool.roots_handle()
+    defer Shared.release(move roots)
+    let fetched = try freetg.transport.fetch_https_text(
+        freetg.carousel.CF_PUBLIC_DOMAINS_HOST,
+        freetg.carousel.CF_PUBLIC_DOMAINS_PATH,
+        user_agent,
+        6_000,
+        roots,
+        effective_frag,
+    )
+    match fetched {
+        .Ok(raw) => {
+            pool.merge_public_domains(raw)
+            if cfg.verbose {
+                let total = pool.snapshot_public_domains().len()
+                std.sys.Stdio.eprintln("[refresh] merged public CF domains (total=$total)")
+            }
+        }
+        .Err(e) => {
+            if cfg.verbose {
+                std.sys.Stdio.eprintln("[refresh] public CF domain fetch skipped: $e")
+            }
+        }
+    }
+
+    if cache_path is .Some(p) {
+        persist_pool_cache(pool, p)
+    }
+}
+
+priv fn run_post_bind_refresh_fiber(
+    pool_ch: std.sync.Channel<freetg.carousel.DcCarouselPool>,
+    cache_path: Option<str>,
+    user_agent: str,
+) needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
+    let .Ok(pool) = (try pool_ch.recv()) else {
+        return
+    }
+    defer freetg.carousel.DcCarouselPool.release(move pool)
+    run_post_bind_refresh(pool, cache_path, user_agent)
+}
+
 /// Runs the local MTProto TCP proxy accept loop on `listeners` until `stop_flag` is set
 /// (or `max_connections` has been accepted when `max_connections > 0`).
 ///
-/// Spawns `worker_count` concurrent session fibers (and an optional background idle pre-warmer
-/// fiber when `prewarm_mode == .Enabled` and `pool.config().pool_size > 0`) inside a structured
-/// `scope` so every accepted client and socket is cleanly joined and closed on shutdown.
+/// Spawns `worker_count` concurrent session fibers, an optional background idle pre-warmer
+/// fiber (`prewarm_mode`), and an optional background post-bind refresh fiber (`refresh_cfg`)
+/// inside a structured `scope` so every accepted client and socket is cleanly joined and closed
+/// on shutdown.
 pub fn serve_listeners(
     move listeners: Vec<std.os.Fd>,
     secret: [u8; 16],
@@ -533,7 +660,8 @@ pub fn serve_listeners(
     max_connections: u64,
     stats_interval_secs: u64,
     prewarm_mode: PrewarmMode,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+    refresh_cfg: RefreshConfig,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
     defer Vec.drain_with(move listeners) { move fd => std.sys.Net.close_quiet(move fd) }
     let workers = if worker_count == 0 {
         1
@@ -558,6 +686,20 @@ pub fn serve_listeners(
         }
     }
 
+    let refresh_pool_ch = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+    defer std.sync.Channel.close_drain(move refresh_pool_ch) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+    let (start_refresh, refresh_cache_path, refresh_ua) = match refresh_cfg {
+        .Disabled => (false, Option.None<str>, ""),
+        .Enabled { cache_path, user_agent } => (true, cache_path.clone(), user_agent.clone()),
+    }
+    if start_refresh {
+        let rp_share = freetg.carousel.DcCarouselPool.share(pool)
+        match refresh_pool_ch.try_send(move rp_share) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => freetg.carousel.DcCarouselPool.release(move item),
+        }
+    }
+
     let stats_handle = Shared.share(stats)
     defer Shared.release_mutex(move stats_handle)
     let prewarm_stop_flag = Shared.share(stop_flag)
@@ -576,6 +718,11 @@ pub fn serve_listeners(
         if start_prewarm {
             let pt = fork { run_prewarmer(prewarm_pool_ch, prewarm_stop_flag, prewarm_stop) }
             Vec.push_linear(mut prewarm_tasks, move pt)
+        }
+        let refresh_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if start_refresh {
+            let rt = fork { run_post_bind_refresh_fiber(refresh_pool_ch, refresh_cache_path, refresh_ua) }
+            Vec.push_linear(mut refresh_tasks, move rt)
         }
 
         let need_fallback = match move open_listener_poller(listeners) {
@@ -608,6 +755,7 @@ pub fn serve_listeners(
         }
 
         prewarm_stop.store(true, .Release)
+        Vec.drain_with(move refresh_tasks) { move t => std.tasks.Task.cancel(move t) }
         Vec.drain_with(move prewarm_tasks) { move t => std.tasks.Task.cancel(move t) }
         std.sync.Channel.close(jobs_ch)
         Vec.drain_with(move worker_tasks) { move t => std.tasks.Task.join_ok(move t) }

@@ -189,6 +189,7 @@ pub struct DialRequest {
     pub is_direct_tg: bool
     pub use_tls: bool
     pub frag_tls: bool
+    pub frag_strategy: freetg.transport.TlsFragStrategy = .None
     pub timeout_ms: u64
 }
 
@@ -215,6 +216,7 @@ pub layer StreamDialer.Live: StreamDialer needs { std.sys.Net, std.sys.Clock, st
             is_cf_direct: req.is_cf_direct,
             use_tls: req.use_tls,
             frag_tls: req.frag_tls,
+            frag_strategy: req.frag_strategy,
             timeout_ms: req.timeout_ms,
         }
         let ws = freetg.transport.WsStream.connect(ws_cfg, roots)?
@@ -265,6 +267,11 @@ pub fn DcCarouselPool.new(
         idle: Shared.new_mutex(move ipool),
         roots,
     }
+}
+
+/// Clones a shared handle to the pool's TLS `TrustStore` (caller must release via `Shared.release`).
+pub fn DcCarouselPool.roots_handle(pool: DcCarouselPool) -> Shared<tls.TrustStore> {
+    Shared.share(pool.roots)
 }
 
 /// Clones a shared handle to the same `DcCarouselPool` (for concurrent client sessions).
@@ -811,6 +818,7 @@ priv fn make_public_dial_req(
     base_domain: str,
     use_tls: bool,
     frag_tls: bool,
+    frag_strategy: freetg.transport.TlsFragStrategy,
 ) -> DialRequest {
     let cf_host = "kws$dc.$base_domain"
     DialRequest {
@@ -825,6 +833,7 @@ priv fn make_public_dial_req(
         is_direct_tg: false,
         use_tls,
         frag_tls: if use_tls { frag_tls } else { false },
+        frag_strategy: if use_tls { frag_strategy } else { .None },
         timeout_ms: CF_PUBLIC_ATTEMPT_TIMEOUT_MS,
     }
 }
@@ -928,6 +937,7 @@ priv fn run_happy_eyeballs_round(
     cf_port: u16,
     use_tls: bool,
     frag_tls: bool,
+    frag_strategy: freetg.transport.TlsFragStrategy,
     excluded: Set<Endpoint>,
     mut tried_domains: Set<str>,
 ) -> RoundResult needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, tls.Tls, StreamDialer } {
@@ -947,7 +957,7 @@ priv fn run_happy_eyeballs_round(
         mut tried_domains,
         std.sys.Clock.now(),
     )
-    let req1 = make_public_dial_req(dc, dst_ip, ip1, cf_port, dom1, use_tls, frag_tls)
+    let req1 = make_public_dial_req(dc, dst_ip, ip1, cf_port, dom1, use_tls, frag_tls, frag_strategy)
 
     let phase: PhaseOutcome = scope {
         let arm1 = fork { run_public_arm(1, req1, dom1, roots, ch, done) }
@@ -984,7 +994,7 @@ priv fn run_happy_eyeballs_round(
                     mut tried_domains,
                     std.sys.Clock.now(),
                 )
-                let req2 = make_public_dial_req(dc, dst_ip, ip2, cf_port, dom2, use_tls, frag_tls)
+                let req2 = make_public_dial_req(dc, dst_ip, ip2, cf_port, dom2, use_tls, frag_tls, frag_strategy)
                 let _ = arm2_ch.try_send(ArmSpec { req: req2, domain: dom2 })
                 let arm2 = fork { run_public_arm_from_channel(2, arm2_ch, roots, ch, done) }
 
@@ -1060,7 +1070,7 @@ priv fn run_happy_eyeballs_round(
                 mut tried_domains,
                 std.sys.Clock.now(),
             )
-            let req2 = make_public_dial_req(dc, dst_ip, ip2, cf_port, dom2, use_tls, frag_tls)
+            let req2 = make_public_dial_req(dc, dst_ip, ip2, cf_port, dom2, use_tls, frag_tls, frag_strategy)
             let t0 = std.sys.Clock.now()
             let res2 = try StreamDialer.dial(req2, roots)
             match move res2 {
@@ -1089,7 +1099,9 @@ pub fn DcCarouselPool.connect_tg_direct_socket(
         fail .Closed
     }
     let host = tg_direct_ws_host(dc, is_media)
-    let frag_tls = Shared.with_mutex(pool.state) { mut st => st.config.frag_tls }
+    let (frag_tls, frag_strategy) = Shared.with_mutex(pool.state) { mut st =>
+        (st.config.frag_tls, st.config.frag_strategy)
+    }
     let req = DialRequest {
         dc,
         dst_ip: dst_ip.clone(),
@@ -1102,6 +1114,7 @@ pub fn DcCarouselPool.connect_tg_direct_socket(
         is_direct_tg: true,
         use_tls: true,
         frag_tls,
+        frag_strategy,
         timeout_ms: DIRECT_WS_CONNECT_TIMEOUT_MS,
     }
     let t0 = std.sys.Clock.now()
@@ -1145,7 +1158,9 @@ priv fn connect_cf_public_socket_excluding(
     excluded: Set<Endpoint>,
 ) -> StreamingSocket needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, tls.Tls, StreamDialer } fails { freetg.transport.TransportError } {
     let cf_port: u16 = if use_tls { 443 } else { 80 }
-    let frag_tls = Shared.with_mutex(pool.state) { mut st => st.config.frag_tls }
+    let (frag_tls, frag_strategy) = Shared.with_mutex(pool.state) { mut st =>
+        (st.config.frag_tls, st.config.frag_strategy)
+    }
     let tried_domains: Set<str> = Set.new()
     let last_err: Option<freetg.transport.TransportError> = .None
 
@@ -1157,6 +1172,7 @@ priv fn connect_cf_public_socket_excluding(
             cf_port,
             use_tls,
             frag_tls,
+            frag_strategy,
             excluded,
             mut tried_domains,
         )
@@ -1198,6 +1214,7 @@ priv struct WorkerAttemptPlan {
     try_port80_first: bool
     allow_port80_for_worker: bool
     frag_tls: bool
+    frag_strategy: freetg.transport.TlsFragStrategy
 }
 
 priv fn connect_custom_worker_socket(
@@ -1232,6 +1249,7 @@ priv fn connect_custom_worker_socket(
                     try_port80_first: p80_first,
                     allow_port80_for_worker: allow_p80,
                     frag_tls: st.config.frag_tls,
+                    frag_strategy: st.config.frag_strategy,
                 })
             }
         }
@@ -1269,6 +1287,7 @@ priv fn connect_custom_worker_socket(
                 is_direct_tg: false,
                 use_tls,
                 frag_tls: if use_tls { plan.frag_tls } else { false },
+                frag_strategy: if use_tls { plan.frag_strategy } else { .None },
                 timeout_ms: CONNECT_TIMEOUT_MS,
             }
             let t0 = std.sys.Clock.now()

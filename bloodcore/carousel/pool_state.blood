@@ -412,6 +412,7 @@ pub struct CarouselConfig {
     pub worker_domain: str = ""
     pub pool_size: u64 = DEFAULT_POOL_SIZE_PER_DC
     pub frag_tls: bool = false
+    pub frag_strategy: freetg.transport.TlsFragStrategy = .None
     pub prefer_port80_cf: bool = false
     pub allow_port80_fallback: bool = true
     pub auto_tls_frag: bool = false
@@ -565,9 +566,9 @@ pub fn CarouselState.mark_endpoint_failed(
 }
 
 /// Records a mid-stream Cloudflare TSPU freeze on `ep`, puts `ep` on 5-minute cooldown,
-/// removes its RTT sample, and auto-promotes `config.frag_tls = true` once
-/// `CF_FREEZE_ADAPT_THRESHOLD` distinct IPs have frozen.
-/// Returns `true` iff this call promoted `frag_tls`.
+/// removes its RTT sample, and auto-promotes `config.frag_tls = true` +
+/// `config.frag_strategy = .RecordSplit2` once `CF_FREEZE_ADAPT_THRESHOLD` distinct IPs have frozen.
+/// Returns `true` iff this call promoted fragmentation.
 pub fn CarouselState.record_cf_tspu_freeze(
     mut st: CarouselState,
     ep: Endpoint,
@@ -577,10 +578,12 @@ pub fn CarouselState.record_cf_tspu_freeze(
     let _ = st.endpoint_rtt_ns.remove(ep)
     let _ = st.cf_tspu_frozen_ips.insert(ep.ip.clone())
     if !st.config.frag_tls
+        && st.config.frag_strategy == .None
         && !st.config.prefer_port80_cf
         && st.cf_tspu_frozen_ips.len() >= CF_FREEZE_ADAPT_THRESHOLD
     {
         st.config.frag_tls = true
+        st.config.frag_strategy = .RecordSplit2
         st.auto_frag_promoted = true
         return true
     }

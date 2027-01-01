@@ -184,8 +184,9 @@ test "proxy_e2e_tcp_mtproto_streaming_roundtrip_and_bad_handshake" {
         std.sim.SimTapeStore(),
         std.sim.SimClockStore(),
         std.sim.SimNetStore(),
-        std.sim.NetEnv,
-        std.sim.SimRandom,
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
     } { provide { std.tasks.SimClock } {
@@ -222,6 +223,7 @@ test "proxy_e2e_tcp_mtproto_streaming_roundtrip_and_bad_handshake" {
 
         provide {
             std.sys.Stdio.Null,
+            std.sys.Dns.Memory,
             ChannelUpstreamDialer(up_ch, 5, counters),
         } {
             let pool_srv = freetg.carousel.DcCarouselPool.share(pool)
@@ -249,7 +251,7 @@ test "proxy_e2e_tcp_mtproto_streaming_roundtrip_and_bad_handshake" {
                     if (try l_box.recv()) is .Ok(ls) {
                         if (try pool_box.recv()) is .Ok(p) {
                             defer freetg.carousel.DcCarouselPool.release(move p)
-                            serve_listeners(move ls, secret, p, stats, stop_flag, 4, 2, 0, .Disabled)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 4, 2, 0, .Disabled, .Disabled)
                         } else {
                             Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
                         }
@@ -814,8 +816,9 @@ test "proxy_background_prewarmer_populates_idle_pool" {
         std.sim.SimTapeStore(),
         std.sim.SimClockStore(),
         std.sim.SimNetStore(),
-        std.sim.NetEnv,
-        std.sim.SimRandom,
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
     } { provide { std.tasks.SimClock } {
@@ -851,6 +854,7 @@ test "proxy_background_prewarmer_populates_idle_pool" {
 
         provide {
             std.sys.Stdio.Null,
+            std.sys.Dns.Memory,
             ChannelUpstreamDialer(up_ch, 1, counters),
         } {
             let pool_srv = freetg.carousel.DcCarouselPool.share(pool)
@@ -873,7 +877,7 @@ test "proxy_background_prewarmer_populates_idle_pool" {
                     if (try l_box.recv()) is .Ok(ls) {
                         if (try pool_box.recv()) is .Ok(p) {
                             defer freetg.carousel.DcCarouselPool.release(move p)
-                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 0, 0, .Enabled)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 0, 0, .Enabled, .Disabled)
                         } else {
                             Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
                         }
@@ -996,8 +1000,9 @@ test "proxy_poll_accept_loop_multi_listener_and_stop_flag" {
         std.sim.SimTapeStore(),
         std.sim.SimClockStore(),
         std.sim.SimNetStore(),
-        std.sim.NetEnv,
-        std.sim.SimRandom,
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
     } { provide { std.tasks.SimClock } {
@@ -1047,6 +1052,7 @@ test "proxy_poll_accept_loop_multi_listener_and_stop_flag" {
 
         provide {
             std.sys.Stdio.Null,
+            std.sys.Dns.Memory,
             SpySimPoll(poll_counters),
             ChannelUpstreamDialer(up_ch, 1, dial_counters),
         } {
@@ -1055,7 +1061,7 @@ test "proxy_poll_accept_loop_multi_listener_and_stop_flag" {
                     if (try l_box.recv()) is .Ok(ls) {
                         if (try pool_box.recv()) is .Ok(p) {
                             defer freetg.carousel.DcCarouselPool.release(move p)
-                            serve_listeners(move ls, secret, p, stats, stop_flag, 4, 0, 0, .Disabled)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 4, 0, 0, .Disabled, .Disabled)
                         } else {
                             Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
                         }
@@ -1104,8 +1110,9 @@ test "proxy_poll_open_failure_falls_back_cleanly" {
         std.sim.SimTapeStore(),
         std.sim.SimClockStore(),
         std.sim.SimNetStore(),
-        std.sim.NetEnv,
-        std.sim.SimRandom,
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
     } { provide { std.tasks.SimClock } {
@@ -1145,6 +1152,7 @@ test "proxy_poll_open_failure_falls_back_cleanly" {
 
         provide {
             std.sys.Stdio.Null,
+            std.sys.Dns.Memory,
             FailingPoll,
             ChannelUpstreamDialer(up_ch, 1, dial_counters),
         } {
@@ -1153,7 +1161,7 @@ test "proxy_poll_open_failure_falls_back_cleanly" {
                     if (try l_box.recv()) is .Ok(ls) {
                         if (try pool_box.recv()) is .Ok(p) {
                             defer freetg.carousel.DcCarouselPool.release(move p)
-                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 0, 0, .Disabled)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 0, 0, .Disabled, .Disabled)
                         } else {
                             Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
                         }
@@ -1217,8 +1225,9 @@ test "proxy_connections_dropped_accounting_and_stats_format" {
         std.sim.SimTapeStore(),
         std.sim.SimClockStore(),
         std.sim.SimNetStore(),
-        std.sim.NetEnv,
-        std.sim.SimRandom,
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
     } { provide { std.tasks.SimClock } {
@@ -1260,6 +1269,7 @@ test "proxy_connections_dropped_accounting_and_stats_format" {
 
         provide {
             std.sys.Stdio.Null,
+            std.sys.Dns.Memory,
             ChannelUpstreamDialer(up_ch, 1, dial_counters),
         } {
             scope {
@@ -1267,7 +1277,7 @@ test "proxy_connections_dropped_accounting_and_stats_format" {
                     if (try l_box.recv()) is .Ok(ls) {
                         if (try pool_box.recv()) is .Ok(p) {
                             defer freetg.carousel.DcCarouselPool.release(move p)
-                            serve_listeners(move ls, secret, p, stats, stop_flag, 1, 0, 0, .Disabled)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 1, 0, 0, .Disabled, .Disabled)
                         } else {
                             Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
                         }
@@ -1316,8 +1326,9 @@ test "proxy_prewarmer_uses_prewarm_targets_skips_full_buckets" {
         std.sim.SimTapeStore(),
         std.sim.SimClockStore(),
         std.sim.SimNetStore(),
-        std.sim.NetEnv,
-        std.sim.SimRandom,
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
     } { provide { std.tasks.SimClock } {
@@ -1353,6 +1364,7 @@ test "proxy_prewarmer_uses_prewarm_targets_skips_full_buckets" {
 
         provide {
             std.sys.Stdio.Null,
+            std.sys.Dns.Memory,
             ChannelUpstreamDialer(up_ch, 1, counters),
         } {
             // Pre-populate DC2 control to pool_size=1 before starting serve_listeners.
@@ -1379,7 +1391,7 @@ test "proxy_prewarmer_uses_prewarm_targets_skips_full_buckets" {
                     if (try l_box.recv()) is .Ok(ls) {
                         if (try pool_box.recv()) is .Ok(p) {
                             defer freetg.carousel.DcCarouselPool.release(move p)
-                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 0, 0, .Enabled)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 0, 0, .Enabled, .Disabled)
                         } else {
                             Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
                         }
@@ -2192,5 +2204,291 @@ test "proxy_retry_excludes_failed_endpoint_via_per_session_excluded_eps" {
         let eps = Shared.with_mutex(recorded_eps) { mut v => v.clone() }
         assert eps.len() == 2
         assert eps[0] != eps[1]
+    } }
+}
+
+test "proxy_startup_banner_shows_active_frag_strategy" {
+    let base = freetg.config.to_proxy_config(freetg.config.AppConfig {}, 30)?
+    assert format_startup_banner(base, [1080u16], "0.4.0").contains("Bypass        : direct/auto")
+
+    let p_sni = freetg.config.to_proxy_config(freetg.config.AppConfig { bypass_mode: "tls_frag" }, 30)?
+    assert format_startup_banner(p_sni, [1080u16], "0.4.0").contains("Bypass        : TLS ClientHello Frag")
+
+    let p_rec = freetg.config.to_proxy_config(freetg.config.AppConfig { bypass_mode: "tls_record_split" }, 30)?
+    assert format_startup_banner(p_rec, [1080u16], "0.4.0").contains("Bypass        : TLS Record Split 2")
+
+    let p_mc = freetg.config.to_proxy_config(freetg.config.AppConfig { bypass_mode: "tls_multi_cut" }, 30)?
+    assert format_startup_banner(p_mc, [1080u16], "0.4.0").contains("Bypass        : TLS Multi-Cut SNI")
+
+    let p_80 = freetg.config.to_proxy_config(freetg.config.AppConfig { bypass_mode: "port80" }, 30)?
+    assert format_startup_banner(p_80, [1080u16], "0.4.0").contains("Bypass        : CF Port 80 (ws)")
+}
+
+test "proxy_cf_pool_midstream_freeze_auto_promotes_record_split2" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(505)
+        let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
+
+        let roots = Shared.new(tls.TrustStore.new())
+        let pool = freetg.carousel.DcCarouselPool.new(
+            freetg.carousel.CarouselConfig { pool_size: 0 },
+            move roots,
+        )
+        defer freetg.carousel.DcCarouselPool.close(move pool)
+        assert pool.get_pool_health().endpoints_healthy == 15
+        assert !pool.config().frag_tls
+        assert pool.config().frag_strategy == .None
+
+        // Below CF_FREEZE_MIN_BYTES (1024B) must NOT trigger record_cf_tspu_freeze.
+        let obfs_small = make_test_client_init(secret, 1, 10)
+        let .Some(hs_small) = freetg.crypto.try_handshake(obfs_small.init_bytes, secret) else {
+            assert false
+            return
+        }
+        let req_small = freetg.crypto.encode_mtproto_reply(b"CF_NON_FREEZE_PAYLOAD_01", .Secure)?
+        let req_small_cipher = obfs_small.encryptor.apply_vec(req_small.view_of())
+
+        let up_ch_s = std.sync.Channel.new<StagedUpstream>(1)
+        let srv_ch_s = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move up_ch_s) { move s => staged_close(move s) }
+        defer std.sync.Channel.close_drain(move srv_ch_s) { move f => std.sys.Net.close_quiet(move f) }
+        let (up_sc, up_ss) = std.sim.SimNet.pair()?
+        match up_ch_s.try_send(StagedUpstream { fd: up_sc }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => staged_close(move item),
+        }
+        send_fd_chan(srv_ch_s, move up_ss)
+
+        let (cli_s, srv_s) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move cli_s)
+        assert send_fd_all_nb(cli_s, req_small_cipher.view_of())
+
+        let counters_s = Shared.new_mutex(DialCounters {})
+        defer Shared.release_mutex(move counters_s)
+        provide { std.sys.Stdio.Null, ChannelUpstreamDialer(up_ch_s, 1, counters_s) } {
+            scope {
+                let t = fork { run_direct_freeze_ws_server(srv_ch_s, 1_024) }
+                run_client_session(move srv_s, mut hs_small, pool)
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+        assert pool.get_pool_health().endpoints_healthy == 15
+        assert !pool.config().frag_tls
+        assert pool.config().frag_strategy == .None
+
+        // Trigger 3 distinct CF Pool mid-stream freezes at 4_096B (CF_FREEZE_MIN_BYTES).
+        for round in 0u64..3u64 {
+            let obfs = make_test_client_init(secret, 1, (20 + round).to_u8())
+            let .Some(hs) = freetg.crypto.try_handshake(obfs.init_bytes, secret) else {
+                assert false
+                return
+            }
+            let req = freetg.crypto.encode_mtproto_reply(b"CF_TSPU_FREEZE_TRIGGER_1", .Secure)?
+            let req_cipher = obfs.encryptor.apply_vec(req.view_of())
+
+            let up_ch = std.sync.Channel.new<StagedUpstream>(1)
+            let srv_ch = std.sync.Channel.new<std.os.Fd>(1)
+            defer std.sync.Channel.close_drain(move up_ch) { move s => staged_close(move s) }
+            defer std.sync.Channel.close_drain(move srv_ch) { move f => std.sys.Net.close_quiet(move f) }
+            let (up_c, up_s) = std.sim.SimNet.pair()?
+            match up_ch.try_send(StagedUpstream { fd: up_c }) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => staged_close(move item),
+            }
+            send_fd_chan(srv_ch, move up_s)
+
+            let (cli_fd, srv_fd) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move cli_fd)
+            assert send_fd_all_nb(cli_fd, req_cipher.view_of())
+
+            let counters = Shared.new_mutex(DialCounters {})
+            defer Shared.release_mutex(move counters)
+            provide { std.sys.Stdio.Null, ChannelUpstreamDialer(up_ch, 1, counters) } {
+                scope {
+                    let t = fork { run_direct_freeze_ws_server(srv_ch, freetg.carousel.CF_FREEZE_MIN_BYTES) }
+                    run_client_session(move srv_fd, mut hs, pool)
+                    std.tasks.Task.join_ok(move t)
+                }
+            }
+
+            assert pool.get_pool_health().endpoints_healthy == 14 - round
+            if round < 2 {
+                assert !pool.config().frag_tls
+                assert pool.config().frag_strategy == .None
+            } else {
+                assert pool.config().frag_tls
+                assert pool.config().frag_strategy == .RecordSplit2
+            }
+        }
+    } }
+}
+
+test "proxy_cf_pool_above_max_bytes_does_not_trigger_freeze" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(506)
+        let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
+
+        let roots = Shared.new(tls.TrustStore.new())
+        let pool = freetg.carousel.DcCarouselPool.new(
+            freetg.carousel.CarouselConfig { pool_size: 0 },
+            move roots,
+        )
+        defer freetg.carousel.DcCarouselPool.close(move pool)
+
+        let obfs = make_test_client_init(secret, 1, 11)
+        let .Some(hs) = freetg.crypto.try_handshake(obfs.init_bytes, secret) else {
+            assert false
+            return
+        }
+        let req = freetg.crypto.encode_mtproto_reply(b"CF_NON_FREEZE_PAYLOAD_01", .Secure)?
+        let req_cipher = obfs.encryptor.apply_vec(req.view_of())
+
+        let up_ch = std.sync.Channel.new<StagedUpstream>(1)
+        let srv_ch = std.sync.Channel.new<std.os.Fd>(1)
+        let cli_ch = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move up_ch) { move s => staged_close(move s) }
+        defer std.sync.Channel.close_drain(move srv_ch) { move f => std.sys.Net.close_quiet(move f) }
+        defer std.sync.Channel.close_drain(move cli_ch) { move f => std.sys.Net.close_quiet(move f) }
+        let (up_c, up_s) = std.sim.SimNet.pair()?
+        match up_ch.try_send(StagedUpstream { fd: up_c }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => staged_close(move item),
+        }
+        send_fd_chan(srv_ch, move up_s)
+
+        let (cli_fd, srv_fd) = std.sim.SimNet.pair()?
+        assert send_fd_all_nb(cli_fd, req_cipher.view_of())
+        send_fd_chan(cli_ch, move cli_fd)
+
+        let counters = Shared.new_mutex(DialCounters {})
+        defer Shared.release_mutex(move counters)
+        provide { std.sys.Stdio.Null, ChannelUpstreamDialer(up_ch, 1, counters) } {
+            scope {
+                let t_up = fork { run_direct_freeze_ws_server(srv_ch, freetg.carousel.CF_FREEZE_MAX_BYTES + 1) }
+                let t_drain = fork {
+                    if (try cli_ch.recv()) is .Ok(cfd) {
+                        defer std.sys.Net.close_quiet(move cfd)
+                        let sink = std.bytes.Bytes.new()
+                        loop {
+                            sink.clear()
+                            match (try std.sys.Net.recv_upto(cfd, mut sink, 16_384)) {
+                                .Ok(0) => break,
+                                .Ok(_) => continue,
+                                .Err(e) => {
+                                    if !(e.kind is .WouldBlock) { break }
+                                    if (try std.tasks.sleep(std.time.millis(1))).is_err() { break }
+                                }
+                            }
+                        }
+                    }
+                }
+                run_client_session(move srv_fd, mut hs, pool)
+                std.tasks.Task.join_ok(move t_up)
+                std.tasks.Task.join_ok(move t_drain)
+            }
+        }
+        assert pool.get_pool_health().endpoints_healthy == 15
+        assert !pool.config().frag_tls
+        assert pool.config().frag_strategy == .None
+    } }
+}
+
+test "proxy_cache_hydrate_persist_and_post_bind_refresh_in_simhost" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        std.sys.Dns.Memory,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock, std.sys.Stdio.Null } {
+        let cache_path = freetg.config.carousel_cache_path("/app/FreeTG")
+
+        // 1. Warm pool with custom public domains + fast RTTs -> persist to disk.
+        let roots1 = Shared.new(tls.TrustStore.new())
+        let warm_pool = freetg.carousel.DcCarouselPool.new(
+            freetg.carousel.CarouselConfig { pool_size: 0 },
+            move roots1,
+        )
+        defer freetg.carousel.DcCarouselPool.close(move warm_pool)
+        warm_pool.seed_cache(
+            ["fast-alpha.example.org", "fast-beta.example.org"],
+            [
+                freetg.carousel.EndpointRttEntry {
+                    ip: freetg.carousel.CF_ANYCAST_IPS[9].clone(),
+                    port: 443,
+                    rtt_ms: 11,
+                },
+                freetg.carousel.EndpointRttEntry {
+                    ip: freetg.carousel.CF_ANYCAST_IPS[3].clone(),
+                    port: 443,
+                    rtt_ms: 27,
+                },
+            ],
+        )
+        persist_pool_cache(warm_pool, cache_path)
+        assert (try std.sys.Fs.exists(cache_path)).ok() == .Some(true)
+
+        // 2. Cold pool hydrates instantly from disk cache!
+        let roots2 = Shared.new(tls.TrustStore.new())
+        let cold_pool = freetg.carousel.DcCarouselPool.new(
+            freetg.carousel.CarouselConfig { pool_size: 0 },
+            move roots2,
+        )
+        defer freetg.carousel.DcCarouselPool.close(move cold_pool)
+        assert cold_pool.snapshot_fast_endpoints(16).is_empty()
+
+        hydrate_pool_from_cache(cold_pool, cache_path)
+        let restored_fast = cold_pool.snapshot_fast_endpoints(16)
+        assert restored_fast.len() == 2
+        assert restored_fast[0].ip == freetg.carousel.CF_ANYCAST_IPS[9]
+        assert restored_fast[0].rtt_ms == 11
+        assert restored_fast[1].ip == freetg.carousel.CF_ANYCAST_IPS[3]
+        assert restored_fast[1].rtt_ms == 27
+        let restored_domains = cold_pool.snapshot_public_domains()
+        assert restored_domains[0] == "fast-alpha.example.org"
+        assert restored_domains[1] == "fast-beta.example.org"
+
+        // 3. Post-bind refresh resolves custom Worker DNS endpoints, tolerates offline GitHub fetch,
+        // and updates the cache file cleanly.
+        std.sys.DnsTable.set("edge.workers.dev", ["198.51.100.42", "198.51.100.43"])
+        std.sys.DnsTable.set_error(
+            freetg.carousel.CF_PUBLIC_DOMAINS_HOST,
+            .NotFound { host: freetg.carousel.CF_PUBLIC_DOMAINS_HOST },
+        )
+        let roots3 = Shared.new(tls.TrustStore.new())
+        let worker_pool = freetg.carousel.DcCarouselPool.new(
+            freetg.carousel.CarouselConfig {
+                worker_domain: "edge.workers.dev",
+                pool_size: 0,
+            },
+            move roots3,
+        )
+        defer freetg.carousel.DcCarouselPool.close(move worker_pool)
+        assert worker_pool.get_pool_health().endpoints_total == 15
+
+        let refresh_cache = freetg.config.carousel_cache_path("/app/FreeTG/refreshed")
+        run_post_bind_refresh(worker_pool, .Some(refresh_cache.clone()), "FreeTG-BloodCore/0.4.0")
+        assert worker_pool.get_pool_health().endpoints_total == 17
+        assert (try std.sys.Fs.exists(refresh_cache)).ok() == .Some(true)
     } }
 }

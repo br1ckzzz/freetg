@@ -104,13 +104,21 @@ test "config_bypass_mode_mapping_and_proxy_url" {
     assert p80.prefer_port80_cf && !p80.frag_tls && p80.allow_port80_fallback
 
     let p_frag = to_proxy_config(AppConfig { bypass_mode: "tls_frag" }, 30)?
-    assert p_frag.frag_tls && !p_frag.prefer_port80_cf && !p_frag.allow_port80_fallback
+    assert p_frag.frag_tls && p_frag.frag_strategy == .SniSplit && !p_frag.prefer_port80_cf && !p_frag.allow_port80_fallback
+
+    let p_rec = to_proxy_config(AppConfig { bypass_mode: "tls_record_split" }, 30)?
+    assert p_rec.frag_tls && p_rec.frag_strategy == .RecordSplit2 && !p_rec.prefer_port80_cf && !p_rec.allow_port80_fallback
+    assert to_carousel_config(p_rec).frag_strategy == .RecordSplit2
+
+    let p_mc = to_proxy_config(AppConfig { bypass_mode: "tls_multi_cut" }, 30)?
+    assert p_mc.frag_tls && p_mc.frag_strategy == .MultiCutSni && !p_mc.prefer_port80_cf && !p_mc.allow_port80_fallback
+    assert to_carousel_config(p_mc).frag_strategy == .MultiCutSni
 
     let p_dir = to_proxy_config(AppConfig { bypass_mode: "direct" }, 30)?
-    assert !p_dir.frag_tls && !p_dir.prefer_port80_cf && !p_dir.allow_port80_fallback
+    assert !p_dir.frag_tls && p_dir.frag_strategy == .None && !p_dir.prefer_port80_cf && !p_dir.allow_port80_fallback
 
     let p_auto = to_proxy_config(AppConfig { bypass_mode: "auto", frag_tls: true }, 30)?
-    assert p_auto.frag_tls && !p_auto.prefer_port80_cf && p_auto.allow_port80_fallback
+    assert p_auto.frag_tls && p_auto.frag_strategy == .SniSplit && !p_auto.prefer_port80_cf && p_auto.allow_port80_fallback
 
     assert get_link_host("") == "127.0.0.1"
     assert get_link_host("0.0.0.0") == "127.0.0.1"

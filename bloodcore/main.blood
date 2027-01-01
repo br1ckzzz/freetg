@@ -1,7 +1,7 @@
 /// Experimental FreeTG BloodCore CLI entry point (parity with `run_freetg.py`).
 namespace freetg
 
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = "0.4.0"
 
 @derive(Eq, Show)
 priv enum SelftestError {
@@ -28,6 +28,7 @@ pub struct CliOptions {
     pub bypass_mode: str = "auto"
     pub pool_size: u64 = freetg.carousel.DEFAULT_POOL_SIZE_PER_DC
     pub frag_tls: bool = false
+    pub frag_strategy: freetg.transport.TlsFragStrategy = .None
     pub use_config: bool = false
     pub config_dir: Option<str> = .None
     pub portable: bool = false
@@ -44,8 +45,29 @@ pub enum CliCommand {
     Help,
     Version,
     Selftest,
-    ProbeWs { ip: str, port: u16, host: str, frag_tls: bool },
-    ProbeDc { dc: u16, is_media: bool, worker_domain: str, prefer_port80_cf: bool, frag_tls: bool },
+    ProbeWs {
+        ip: str
+        port: u16
+        host: str
+        frag_tls: bool
+        frag_strategy: freetg.transport.TlsFragStrategy
+    },
+    ProbeDc {
+        dc: u16
+        is_media: bool
+        worker_domain: str
+        prefer_port80_cf: bool
+        frag_tls: bool
+        frag_strategy: freetg.transport.TlsFragStrategy
+    },
+    ProbeDeep {
+        dc: u16
+        target_bytes: u64
+        worker_domain: str
+        prefer_port80_cf: bool
+        frag_tls: bool
+        frag_strategy: freetg.transport.TlsFragStrategy
+    },
     Serve { opts: CliOptions },
 }
 
@@ -67,6 +89,19 @@ priv fn parse_u64_arg(flag: str, raw: str) -> u64 fails { CliError } {
     }
 }
 
+priv fn parse_frag_strategy_arg(
+    flag: str,
+    raw: str,
+) -> freetg.transport.TlsFragStrategy fails { CliError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "none" => .None,
+        "sni" => .SniSplit,
+        "record2" => .RecordSplit2,
+        "multicut" => .MultiCutSni,
+        _ => fail .InvalidValue { flag: flag.clone(), value: raw.clone() },
+    }
+}
+
 /// Parses command-line arguments (`std.os.args()`) into a typed `CliCommand`.
 pub fn parse_cli_args(args: Vec<str>) -> CliCommand fails { CliError } {
     if args.len() > 0 {
@@ -85,12 +120,30 @@ pub fn parse_cli_args(args: Vec<str>) -> CliCommand fails { CliError } {
                 fail .MissingValue { flag: "--probe-ws <ip> <port> <host>" }
             }
             let port = parse_port_arg("--probe-ws", args[2])?
-            let frag_tls = args.len() >= 5 && args[4] == "--frag-tls"
+            let frag_tls = false
+            let frag_strategy = freetg.transport.TlsFragStrategy.None
+            let i: u64 = 4
+            while i < args.len() {
+                let flag = args[i]
+                if flag == "--frag-tls" {
+                    frag_tls = true
+                } else if flag == "--frag-strategy" {
+                    if i + 1 >= args.len() {
+                        fail .MissingValue { flag: "--frag-strategy" }
+                    }
+                    i += 1
+                    frag_strategy = parse_frag_strategy_arg("--frag-strategy", args[i])?
+                } else {
+                    fail .UnknownFlag { flag: flag.clone() }
+                }
+                i += 1
+            }
             return .ProbeWs {
                 ip: args[1].clone(),
                 port,
                 host: args[3].clone(),
                 frag_tls,
+                frag_strategy,
             }
         }
         if first == "--probe-dc" {
@@ -102,6 +155,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliCommand fails { CliError } {
             let worker_domain = ""
             let prefer_port80_cf = false
             let frag_tls = false
+            let frag_strategy = freetg.transport.TlsFragStrategy.None
             let i: u64 = 2
             while i < args.len() {
                 let flag = args[i]
@@ -111,6 +165,12 @@ pub fn parse_cli_args(args: Vec<str>) -> CliCommand fails { CliError } {
                     prefer_port80_cf = true
                 } else if flag == "--frag-tls" {
                     frag_tls = true
+                } else if flag == "--frag-strategy" {
+                    if i + 1 >= args.len() {
+                        fail .MissingValue { flag: "--frag-strategy" }
+                    }
+                    i += 1
+                    frag_strategy = parse_frag_strategy_arg("--frag-strategy", args[i])?
                 } else if flag == "--worker" {
                     if i + 1 >= args.len() {
                         fail .MissingValue { flag: "--worker" }
@@ -122,7 +182,52 @@ pub fn parse_cli_args(args: Vec<str>) -> CliCommand fails { CliError } {
                 }
                 i += 1
             }
-            return .ProbeDc { dc, is_media, worker_domain, prefer_port80_cf, frag_tls }
+            return .ProbeDc { dc, is_media, worker_domain, prefer_port80_cf, frag_tls, frag_strategy }
+        }
+        if first == "--probe-deep" {
+            let dc: u16 = 2
+            let target_bytes: u64 = 22_000
+            let worker_domain = ""
+            let prefer_port80_cf = false
+            let frag_tls = false
+            let frag_strategy = freetg.transport.TlsFragStrategy.None
+            let i: u64 = 1
+            while i < args.len() {
+                let flag = args[i]
+                if flag == "--dc" {
+                    if i + 1 >= args.len() {
+                        fail .MissingValue { flag: "--dc" }
+                    }
+                    i += 1
+                    dc = parse_port_arg("--dc", args[i])?
+                } else if flag == "--bytes" {
+                    if i + 1 >= args.len() {
+                        fail .MissingValue { flag: "--bytes" }
+                    }
+                    i += 1
+                    target_bytes = parse_u64_arg("--bytes", args[i])?
+                } else if flag == "--worker" {
+                    if i + 1 >= args.len() {
+                        fail .MissingValue { flag: "--worker" }
+                    }
+                    i += 1
+                    worker_domain = args[i].clone()
+                } else if flag == "--port80" {
+                    prefer_port80_cf = true
+                } else if flag == "--frag-tls" {
+                    frag_tls = true
+                } else if flag == "--frag-strategy" {
+                    if i + 1 >= args.len() {
+                        fail .MissingValue { flag: "--frag-strategy" }
+                    }
+                    i += 1
+                    frag_strategy = parse_frag_strategy_arg("--frag-strategy", args[i])?
+                } else {
+                    fail .UnknownFlag { flag: flag.clone() }
+                }
+                i += 1
+            }
+            return .ProbeDeep { dc, target_bytes, worker_domain, prefer_port80_cf, frag_tls, frag_strategy }
         }
     }
 
@@ -169,7 +274,13 @@ pub fn parse_cli_args(args: Vec<str>) -> CliCommand fails { CliError } {
             if i + 1 >= args.len() { fail .MissingValue { flag: "--bypass-mode" } }
             i += 1
             let bm = std.text.ascii_lower_str(args[i].trim())
-            if bm != "auto" && bm != "port80" && bm != "tls_frag" && bm != "direct" {
+            if bm != "auto"
+                && bm != "port80"
+                && bm != "tls_frag"
+                && bm != "tls_record_split"
+                && bm != "tls_multi_cut"
+                && bm != "direct"
+            {
                 fail .InvalidValue { flag: "--bypass-mode", value: args[i].clone() }
             }
             opts.bypass_mode = bm
@@ -179,6 +290,10 @@ pub fn parse_cli_args(args: Vec<str>) -> CliCommand fails { CliError } {
             opts.pool_size = parse_u64_arg("--pool-size", args[i])?
         } else if arg == "--frag-tls" {
             opts.frag_tls = true
+        } else if arg == "--frag-strategy" {
+            if i + 1 >= args.len() { fail .MissingValue { flag: "--frag-strategy" } }
+            i += 1
+            opts.frag_strategy = parse_frag_strategy_arg("--frag-strategy", args[i])?
         } else if arg == "--use-config" {
             opts.use_config = true
         } else if arg == "--config-dir" {
@@ -237,6 +352,15 @@ pub fn resolve_proxy_config(
         if opts.verbose {
             proxy.verbose = true
         }
+        if opts.frag_strategy != .None {
+            proxy.frag_strategy = opts.frag_strategy
+            proxy.frag_tls = true
+        } else if opts.frag_tls {
+            proxy.frag_tls = true
+            if proxy.frag_strategy == .None {
+                proxy.frag_strategy = .SniSplit
+            }
+        }
         return (proxy, saved, cfg_path)
     }
 
@@ -252,18 +376,31 @@ pub fn resolve_proxy_config(
         }
     }
 
+    let effective_bypass_mode = if opts.bypass_mode == "auto" {
+        match opts.frag_strategy {
+            .RecordSplit2 => "tls_record_split",
+            .MultiCutSni => "tls_multi_cut",
+            .SniSplit | .None => "auto",
+        }
+    } else {
+        opts.bypass_mode.clone()
+    }
     let app_cfg = freetg.config.AppConfig {
         host: opts.host.clone(),
         port: primary_port,
         secret: opts.secret.clone(),
         worker_domain: freetg.carousel.sanitize_worker_domain(opts.worker_domain),
         mode: opts.mode.clone(),
-        bypass_mode: opts.bypass_mode.clone(),
+        bypass_mode: effective_bypass_mode,
         pool_size: opts.pool_size,
-        frag_tls: opts.frag_tls,
+        frag_tls: opts.frag_tls || opts.frag_strategy != .None,
         verbose: opts.verbose,
     }
     let proxy = freetg.config.to_proxy_config(app_cfg, opts.stats_interval_secs)?
+    if opts.frag_strategy != .None {
+        proxy.frag_strategy = opts.frag_strategy
+        proxy.frag_tls = true
+    }
     proxy.ports = ports
     (proxy, app_cfg, cfg_path)
 }
@@ -518,6 +655,7 @@ priv fn probe_ws_endpoint(
     host: str,
     use_tls: bool,
     frag_tls: bool,
+    frag_strategy: freetg.transport.TlsFragStrategy,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
     let store = if use_tls {
         try { tls.TrustStore.system()? } catch {
@@ -538,6 +676,7 @@ priv fn probe_ws_endpoint(
         is_cf_direct: true,
         use_tls,
         frag_tls,
+        frag_strategy,
         timeout_ms: 3000,
     }
     let ws = freetg.transport.WsStream.connect(cfg, roots)?
@@ -562,6 +701,7 @@ priv fn probe_carousel_dc(
     worker_domain: str,
     prefer_port80_cf: bool,
     frag_tls: bool,
+    frag_strategy: freetg.transport.TlsFragStrategy,
 ) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
     let store = try { tls.TrustStore.system()? } catch {
         e => fail .Tls { detail: "system_roots: $e" }
@@ -572,6 +712,7 @@ priv fn probe_carousel_dc(
             worker_domain: worker_domain.clone(),
             pool_size: 1,
             frag_tls,
+            frag_strategy,
             prefer_port80_cf,
         },
         move roots,
@@ -614,6 +755,35 @@ priv fn probe_carousel_dc(
     summary
 }
 
+priv fn probe_carousel_deep(
+    dc: u16,
+    target_bytes: u64,
+    worker_domain: str,
+    prefer_port80_cf: bool,
+    frag_tls: bool,
+    frag_strategy: freetg.transport.TlsFragStrategy,
+) -> freetg.carousel.DeepProbeResult needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
+    let store = try { tls.TrustStore.system()? } catch {
+        e => fail .Tls { detail: "system_roots: $e" }
+    }
+    let roots = Shared.new(move store)
+    let pool = freetg.carousel.DcCarouselPool.new(
+        freetg.carousel.CarouselConfig {
+            worker_domain: worker_domain.clone(),
+            pool_size: 0,
+            frag_tls,
+            frag_strategy,
+            prefer_port80_cf,
+        },
+        move roots,
+    )
+    defer freetg.carousel.DcCarouselPool.close(move pool)
+
+    provide { freetg.carousel.StreamDialer.Live } {
+        pool.probe_deep_stream(dc, target_bytes)
+    }
+}
+
 priv fn run_signal_watcher(
     stop_flag: Shared<std.sync.Atomic<bool>>,
     done: std.sync.Atomic<bool>,
@@ -651,7 +821,8 @@ priv fn run_signal_watcher(
 priv fn run_proxy_server(
     cfg: freetg.config.ProxyConfig,
     workers: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
+    cache_path: str,
+) needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
     let secret = try { freetg.crypto.normalize_secret(cfg.secret_hex())? } catch {
         e => fail .Tls { detail: "invalid secret: $e" }
     }
@@ -661,6 +832,9 @@ priv fn run_proxy_server(
     let roots = Shared.new(move store)
     let pool = freetg.carousel.DcCarouselPool.new(freetg.config.to_carousel_config(cfg), move roots)
     defer freetg.carousel.DcCarouselPool.close(move pool)
+
+    // Instant local cache hydration BEFORE binding (<1 ms, no network I/O).
+    freetg.proxy.hydrate_pool_from_cache(pool, cache_path)
 
     let listeners = Vec.new_linear<std.os.Fd>()
     errdefer Vec.drain_with(move listeners) { move fd => std.sys.Net.close_quiet(move fd) }
@@ -686,6 +860,10 @@ priv fn run_proxy_server(
     } else {
         freetg.proxy.PrewarmMode.Disabled
     }
+    let refresh_cfg = freetg.proxy.RefreshConfig.Enabled {
+        cache_path: .Some(cache_path.clone()),
+        user_agent: "FreeTG-BloodCore/$VERSION",
+    }
 
     provide { freetg.carousel.StreamDialer.Live } {
         scope {
@@ -700,11 +878,14 @@ priv fn run_proxy_server(
                 0,
                 cfg.stats_interval_secs,
                 prewarm_mode,
+                refresh_cfg,
             )
             sig_done.store(true, .Release)
             std.tasks.Task.cancel(move sig_task)
         }
     }
+
+    freetg.proxy.persist_pool_cache(pool, cache_path)
 
     let final_srv = Shared.with_mutex(stats) { mut s => s }
     let final_line = freetg.proxy.format_stats_line(final_srv, pool.stats(), pool.active_idle_count())
@@ -717,8 +898,9 @@ FreeTG BloodCore $VERSION - Native Carousel MTProto Proxy (parity with run_freet
 Usage:
   freetg-bloodcore [proxy flags]
   freetg-bloodcore --version | --selftest | --help
-  freetg-bloodcore --probe-ws <ip> <port> <host> [--frag-tls]
-  freetg-bloodcore --probe-dc <dc> [--media] [--worker <dom>] [--port80] [--frag-tls]
+  freetg-bloodcore --probe-ws <ip> <port> <host> [--frag-tls] [--frag-strategy none|sni|record2|multicut]
+  freetg-bloodcore --probe-dc <dc> [--media] [--worker <dom>] [--port80] [--frag-tls] [--frag-strategy none|sni|record2|multicut]
+  freetg-bloodcore --probe-deep [--dc <n>] [--bytes <n>] [--worker <dom>] [--port80] [--frag-tls] [--frag-strategy none|sni|record2|multicut]
 
 Proxy flags:
   --host <ip>              Listen IP (default: 127.0.0.1)
@@ -728,9 +910,10 @@ Proxy flags:
   --secret <hex>           32-char hex MTProto secret (or 34-char starting with dd)
   --worker-domain <dom>    Optional Cloudflare Worker domain(s)
   --mode auto|v1|v2        Worker protocol mode (default: auto)
-  --bypass-mode <mode>     auto | port80 | tls_frag | direct (default: auto)
+  --bypass-mode <mode>     auto | port80 | tls_frag | tls_record_split | tls_multi_cut | direct (default: auto)
   --pool-size <n>          Pre-warmed sockets per DC (default: 3, 0 disables)
   --frag-tls               Fragment TLS ClientHello around SNI
+  --frag-strategy <strat>  TLS anti-DPI strategy: none | sni | record2 | multicut (default: none)
   --use-config             Load saved FreeTG config.json as base settings
   --config-dir <dir>       Override directory for config.json / config.json.bak
   --portable               Use ./FreeTG_data for config.json
@@ -742,7 +925,7 @@ Proxy flags:
 """
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError } {
     let parsed = try { parse_cli_args(std.os.args())? } catch {
         e => {
             std.sys.Stdio.eprintln("CLI_ERROR: $e")
@@ -777,11 +960,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Rand
                 1
             }
         }
-        .ProbeWs { ip, port, host, frag_tls } => {
+        .ProbeWs { ip, port, host, frag_tls, frag_strategy } => {
             let use_tls = port != 80
             let ok = provide { std.tasks.PoolTasks, tls.Unaudited } {
                 try {
-                    probe_ws_endpoint(ip, port, host, use_tls, frag_tls)?
+                    probe_ws_endpoint(ip, port, host, use_tls, frag_tls, frag_strategy)?
                     true
                 } catch {
                     e => {
@@ -797,10 +980,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Rand
                 1
             }
         }
-        .ProbeDc { dc, is_media, worker_domain, prefer_port80_cf, frag_tls } => {
+        .ProbeDc { dc, is_media, worker_domain, prefer_port80_cf, frag_tls, frag_strategy } => {
             let out: Option<str> = provide { std.tasks.PoolTasks, tls.Unaudited } {
                 try {
-                    .Some(probe_carousel_dc(dc, is_media, worker_domain, prefer_port80_cf, frag_tls)?)
+                    .Some(probe_carousel_dc(dc, is_media, worker_domain, prefer_port80_cf, frag_tls, frag_strategy)?)
                 } catch {
                     e => {
                         std.sys.Stdio.eprintln("PROBE_DC_FAILED: $e")
@@ -812,6 +995,26 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Rand
                 std.sys.Stdio.write_out("$line\n")?
                 0
             } else {
+                1
+            }
+        }
+        .ProbeDeep { dc, target_bytes, worker_domain, prefer_port80_cf, frag_tls, frag_strategy } => {
+            let res: freetg.carousel.DeepProbeResult = provide { std.tasks.PoolTasks, tls.Unaudited } {
+                try {
+                    probe_carousel_deep(dc, target_bytes, worker_domain, prefer_port80_cf, frag_tls, frag_strategy)?
+                } catch {
+                    e => freetg.carousel.DeepProbeResult {
+                        ok: false,
+                        bytes_sent: 0,
+                        detail: "$e",
+                    }
+                }
+            }
+            if res.ok {
+                std.sys.Stdio.write_out("PROBE_DEEP_OK dc=$dc bytes=${res.bytes_sent}\n")?
+                0
+            } else {
+                std.sys.Stdio.eprintln("PROBE_DEEP_FAILED dc=$dc bytes=${res.bytes_sent} detail=${res.detail}")
                 1
             }
         }
@@ -836,9 +1039,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Rand
                 return 0
             }
 
+            let cfg_dir = match (try std.path.parent(cfg_path)) {
+                .Ok(p) => if p.is_empty() { "." } else { p },
+                .Err(_) => ".",
+            }
+            let cache_path = freetg.config.carousel_cache_path(cfg_dir)
+
             let ok = provide { std.tasks.PoolTasks, tls.Unaudited } {
                 try {
-                    run_proxy_server(proxy_cfg, opts.workers)?
+                    run_proxy_server(proxy_cfg, opts.workers, cache_path)?
                     true
                 } catch {
                     e => {
@@ -859,13 +1068,61 @@ test "main_selftest_passes_under_fixed_random" {
 }
 
 test "main_cli_parse_and_resolve_config_parity" {
+    assert VERSION == "0.4.0"
     assert parse_cli_args(["--help"])? == .Help
     assert parse_cli_args(["--version"])? == .Version
     assert parse_cli_args(["--selftest"])? == .Selftest
     assert parse_cli_args(["--probe-ws", "141.101.120.15", "443", "lovetrue.co.uk", "--frag-tls"])?
-        == .ProbeWs { ip: "141.101.120.15", port: 443, host: "lovetrue.co.uk", frag_tls: true }
-    assert parse_cli_args(["--probe-dc", "2", "--media", "--port80", "--worker", "my.workers.dev"])?
-        == .ProbeDc { dc: 2, is_media: true, worker_domain: "my.workers.dev", prefer_port80_cf: true, frag_tls: false }
+        == .ProbeWs {
+            ip: "141.101.120.15",
+            port: 443,
+            host: "lovetrue.co.uk",
+            frag_tls: true,
+            frag_strategy: .None,
+        }
+    assert parse_cli_args([
+        "--probe-ws", "141.101.120.15", "443", "lovetrue.co.uk", "--frag-strategy", "record2",
+    ])? == .ProbeWs {
+        ip: "141.101.120.15",
+        port: 443,
+        host: "lovetrue.co.uk",
+        frag_tls: false,
+        frag_strategy: .RecordSplit2,
+    }
+    assert parse_cli_args([
+        "--probe-dc", "2", "--media", "--port80", "--worker", "my.workers.dev", "--frag-strategy", "multicut",
+    ])? == .ProbeDc {
+        dc: 2,
+        is_media: true,
+        worker_domain: "my.workers.dev",
+        prefer_port80_cf: true,
+        frag_tls: false,
+        frag_strategy: .MultiCutSni,
+    }
+    assert parse_cli_args(["--probe-deep"])? == .ProbeDeep {
+        dc: 2,
+        target_bytes: 22_000,
+        worker_domain: "",
+        prefer_port80_cf: false,
+        frag_tls: false,
+        frag_strategy: .None,
+    }
+    assert parse_cli_args([
+        "--probe-deep",
+        "--dc", "4",
+        "--bytes", "32768",
+        "--worker", "my.workers.dev",
+        "--port80",
+        "--frag-tls",
+        "--frag-strategy", "record2",
+    ])? == .ProbeDeep {
+        dc: 4,
+        target_bytes: 32_768,
+        worker_domain: "my.workers.dev",
+        prefer_port80_cf: true,
+        frag_tls: true,
+        frag_strategy: .RecordSplit2,
+    }
 
     let cmd = parse_cli_args([
         "--host", "0.0.0.0",
@@ -875,7 +1132,8 @@ test "main_cli_parse_and_resolve_config_parity" {
         "--secret", "dd${freetg.crypto.DEFAULT_SECRET}",
         "--worker-domain", "my.workers.dev",
         "--mode", "v2",
-        "--bypass-mode", "tls_frag",
+        "--bypass-mode", "tls_record_split",
+        "--frag-strategy", "multicut",
         "--pool-size", "0",
         "--stats-interval", "0",
         "--config-dir", "/cfg/test",
@@ -888,22 +1146,27 @@ test "main_cli_parse_and_resolve_config_parity" {
     }
     assert opts.host == "0.0.0.0" && opts.port == 1080 && opts.auto_port
     assert opts.extra_ports.len() == 1 && opts.extra_ports[0] == 1088
-    assert opts.mode == "v2" && opts.bypass_mode == "tls_frag" && opts.pool_size == 0
+    assert opts.mode == "v2" && opts.bypass_mode == "tls_record_split" && opts.pool_size == 0
+    assert opts.frag_strategy == .MultiCutSni
     assert opts.print_link_only && opts.verbose
     assert opts.workers == 128
 
-    let w_cmd = parse_cli_args(["--workers", "256"])?
+    let w_cmd = parse_cli_args(["--workers", "256", "--bypass-mode", "tls_multi_cut"])?
     let .Serve { opts: w_opts } = w_cmd else {
         assert false
         return
     }
     assert w_opts.workers == 256
+    assert w_opts.bypass_mode == "tls_multi_cut"
 
     // Error cases
     assert (try parse_cli_args(["--unknown-flag"])).is_err()
     assert (try parse_cli_args(["--port", "99999"])).is_err()
     assert (try parse_cli_args(["--mode", "v9"])).is_err()
     assert (try parse_cli_args(["--bypass-mode", "nope"])).is_err()
+    assert (try parse_cli_args(["--frag-strategy", "invalid"])).is_err()
+    assert (try parse_cli_args(["--probe-deep", "--dc", "0"])).is_err()
+    assert (try parse_cli_args(["--probe-deep", "--frag-strategy", "bad"])).is_err()
 
     // Full resolve_proxy_config with --use-config + --auto-port under MemFs + SimNet
     provide {

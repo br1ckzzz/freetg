@@ -391,6 +391,7 @@ priv struct AttemptState {
     ws_closed: bool = false
     ws_write_error: bool = false
     direct_ws_marked: bool = false
+    cf_freeze_marked: bool = false
     stream_rx_bytes: u64 = 0
     silent_pings: u64 = 0
     last_tx_ns: u64 = 0
@@ -549,13 +550,43 @@ priv enum TimerStep {
     Stop,
 }
 
+priv fn maybe_record_cf_tspu_freeze(
+    ws: freetg.carousel.StreamingSocket,
+    hs: freetg.crypto.ClientHandshake,
+    mut st: AttemptState,
+    pool: freetg.carousel.DcCarouselPool,
+    verbose: bool,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    if !ws.is_direct_tg
+        && !st.cf_freeze_marked
+        && !st.client_eof
+        && st.stream_rx_bytes >= freetg.carousel.CF_FREEZE_MIN_BYTES
+        && st.stream_rx_bytes <= freetg.carousel.CF_FREEZE_MAX_BYTES
+    {
+        st.cf_freeze_marked = true
+        let promoted = pool.record_cf_tspu_freeze(ws.endpoint())
+        if verbose {
+            if promoted {
+                std.sys.Stdio.eprintln(
+                    "[session] DC${hs.dc_id} CF TSPU freeze at ${st.stream_rx_bytes}B on ${ws.cf_ip}:${ws.cf_port} -> auto-promoted to RecordSplit2",
+                )
+            } else {
+                std.sys.Stdio.eprintln(
+                    "[session] DC${hs.dc_id} CF TSPU freeze at ${st.stream_rx_bytes}B on ${ws.cf_ip}:${ws.cf_port}",
+                )
+            }
+        }
+    }
+}
+
 priv fn check_session_timers(
     mut ws: freetg.carousel.StreamingSocket,
     hs: freetg.crypto.ClientHandshake,
     mut st: AttemptState,
     can_replay: bool,
     pool: freetg.carousel.DcCarouselPool,
-) -> TimerStep needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls } {
+    verbose: bool,
+) -> TimerStep needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
     let now_ns = std.sys.Clock.now()
     if !st.received_downstream {
         let threshold = if can_replay {
@@ -590,6 +621,7 @@ priv fn check_session_timers(
                 st.direct_ws_marked = true
                 pool.mark_direct_ws_failed(hs.dc_id)
             }
+            maybe_record_cf_tspu_freeze(ws, hs, mut st, pool, verbose)
             st.ws_closed = true
             return .Stop
         }
@@ -746,7 +778,7 @@ priv fn step_session_pump(
     }
 
     // 3. Initial response timeout & keepalive PING timers
-    match check_session_timers(mut ws, hs, mut st, can_replay, pool) {
+    match check_session_timers(mut ws, hs, mut st, can_replay, pool, verbose) {
         .Stop => return .Stop,
         .SentPing => { did_work = true }
         .Ok => {}
@@ -809,7 +841,7 @@ priv fn run_session_reactor_polled(
     }
 
     loop {
-        match check_session_timers(mut ws, hs, mut st, can_replay, pool) {
+        match check_session_timers(mut ws, hs, mut st, can_replay, pool, verbose) {
             .Stop => return true,
             .SentPing | .Ok => {}
         }
@@ -1209,6 +1241,11 @@ pub fn run_streaming_with_socket(
         {
             st.direct_ws_marked = true
             pool.mark_direct_ws_failed(hs.dc_id)
+        }
+
+        // Universal Cloudflare Pool TSPU 4..=32 KiB mid-stream freeze detection
+        if st.ws_closed || st.ws_write_error {
+            maybe_record_cf_tspu_freeze(ws, hs, mut st, pool, verbose)
         }
 
         let should_retry = !st.received_downstream && can_replay && !st.client_eof && attempt < 2

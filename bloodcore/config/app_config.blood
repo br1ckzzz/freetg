@@ -54,6 +54,7 @@ pub struct ProxyConfig {
     pub mode: str = "auto"
     pub pool_size: u64 = freetg.carousel.DEFAULT_POOL_SIZE_PER_DC
     pub frag_tls: bool = false
+    pub frag_strategy: freetg.transport.TlsFragStrategy = .None
     pub prefer_port80_cf: bool = false
     pub allow_port80_fallback: bool = true
     pub auto_tls_frag: bool = false
@@ -70,6 +71,7 @@ impl Eq for ProxyConfig {
             && a.mode == b.mode
             && a.pool_size == b.pool_size
             && a.frag_tls == b.frag_tls
+            && a.frag_strategy == b.frag_strategy
             && a.prefer_port80_cf == b.prefer_port80_cf
             && a.allow_port80_fallback == b.allow_port80_fallback
             && a.auto_tls_frag == b.auto_tls_frag
@@ -281,11 +283,22 @@ pub fn to_proxy_config(
     let mode = if mode_low == "v1" || mode_low == "v2" { mode_low } else { "auto" }
 
     let bmode = std.text.ascii_lower_str(cfg.bypass_mode.trim())
-    let (frag_tls, prefer_port80_cf, allow_port80_fallback) = match bmode {
-        "port80" => (false, true, true),
-        "tls_frag" => (true, false, false),
-        "windivert" | "windivert1" | "direct" => (false, false, false),
-        _ => (cfg.frag_tls, false, true),
+    let (frag_tls, frag_strategy, prefer_port80_cf, allow_port80_fallback) = match bmode {
+        "port80" => (false, freetg.transport.TlsFragStrategy.None, true, true),
+        "tls_frag" => (true, freetg.transport.TlsFragStrategy.SniSplit, false, false),
+        "tls_record_split" => (true, freetg.transport.TlsFragStrategy.RecordSplit2, false, false),
+        "tls_multi_cut" => (true, freetg.transport.TlsFragStrategy.MultiCutSni, false, false),
+        "windivert" | "windivert1" | "direct" => (false, freetg.transport.TlsFragStrategy.None, false, false),
+        _ => (
+            cfg.frag_tls,
+            if cfg.frag_tls {
+                freetg.transport.TlsFragStrategy.SniSplit
+            } else {
+                freetg.transport.TlsFragStrategy.None
+            },
+            false,
+            true,
+        ),
     }
 
     let secret_bytes = try { freetg.crypto.normalize_secret(cfg.secret)? } catch {
@@ -305,6 +318,7 @@ pub fn to_proxy_config(
         mode,
         pool_size: clamped_pool,
         frag_tls,
+        frag_strategy,
         prefer_port80_cf,
         allow_port80_fallback,
         auto_tls_frag: false,
@@ -319,6 +333,7 @@ pub fn to_carousel_config(cfg: ProxyConfig) -> freetg.carousel.CarouselConfig {
         worker_domain: cfg.worker_domain.clone(),
         pool_size: cfg.pool_size,
         frag_tls: cfg.frag_tls,
+        frag_strategy: cfg.frag_strategy,
         prefer_port80_cf: cfg.prefer_port80_cf,
         allow_port80_fallback: cfg.allow_port80_fallback,
         auto_tls_frag: cfg.auto_tls_frag,

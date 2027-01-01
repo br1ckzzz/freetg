@@ -1021,16 +1021,26 @@ test "carousel_cf_tspu_freeze_detector_and_auto_frag_promotion" {
     assert !st.config.frag_tls
     assert !st.auto_frag_promoted
 
-    // 3rd distinct IP -> promotes frag_tls & auto_frag_promoted!
+    // 3rd distinct IP -> promotes frag_tls, frag_strategy = .RecordSplit2 & auto_frag_promoted!
     assert st.record_cf_tspu_freeze(ep3, 5_000)
     assert st.cf_tspu_frozen_ips.len() == 3
     assert st.config.frag_tls
+    assert st.config.frag_strategy == .RecordSplit2
     assert st.auto_frag_promoted
 
     // 4th distinct IP -> already promoted, returns false.
     assert !st.record_cf_tspu_freeze(ep4, 6_000)
     assert st.cf_tspu_frozen_ips.len() == 4
     assert st.config.frag_tls
+    assert st.config.frag_strategy == .RecordSplit2
+
+    // Explicit frag_strategy != .None must never be overwritten by auto-promotion.
+    let st_mc = CarouselState.new(CarouselConfig { frag_strategy: .MultiCutSni })
+    assert !st_mc.record_cf_tspu_freeze(ep1, 10)
+    assert !st_mc.record_cf_tspu_freeze(ep2, 20)
+    assert !st_mc.record_cf_tspu_freeze(ep3, 30)
+    assert st_mc.config.frag_strategy == .MultiCutSni
+    assert !st_mc.auto_frag_promoted
 
     // clear_all_cooldowns resets cf_tspu_frozen_ips and endpoint_cooldown.
     st.clear_all_cooldowns()
@@ -1059,9 +1069,79 @@ test "carousel_cf_tspu_freeze_detector_and_auto_frag_promotion" {
         assert !pool.record_cf_tspu_freeze(Endpoint { ip: CF_ANYCAST_IPS[4].clone(), port: 443 })
         assert !pool.record_cf_tspu_freeze(Endpoint { ip: CF_ANYCAST_IPS[5].clone(), port: 443 })
         assert !pool.config().frag_tls
+        assert pool.config().frag_strategy == .None
         assert pool.record_cf_tspu_freeze(Endpoint { ip: CF_ANYCAST_IPS[6].clone(), port: 443 })
         assert pool.config().frag_tls
+        assert pool.config().frag_strategy == .RecordSplit2
         assert pool.get_pool_health().endpoints_healthy == 12
+    } }
+}
+
+test "carousel_propagates_frag_strategy_to_all_dial_tiers" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Succeed { delay_ms: 5 }, // 1: Direct TG WS (DC2) -> RecordSplit2
+            .Succeed { delay_ms: 5 }, // 2: Public CF Pool 443 (DC1) -> RecordSplit2
+            .Succeed { delay_ms: 5 }, // 3: Custom Worker 443 (DC2) -> MultiCutSni
+            .Succeed { delay_ms: 5 }, // 4: Public CF Port 80 (DC1) -> .None (plain HTTP)
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let p_rec = make_test_pool(CarouselConfig {
+            pool_size: 0,
+            frag_tls: true,
+            frag_strategy: .RecordSplit2,
+        })
+        defer DcCarouselPool.close(move p_rec)
+
+        let p_worker = make_test_pool(CarouselConfig {
+            worker_domain: "my.workers.dev",
+            pool_size: 0,
+            frag_tls: true,
+            frag_strategy: .MultiCutSni,
+        })
+        defer DcCarouselPool.close(move p_worker)
+
+        let p_p80 = make_test_pool(CarouselConfig {
+            pool_size: 0,
+            prefer_port80_cf: true,
+            frag_tls: true,
+            frag_strategy: .RecordSplit2,
+        })
+        defer DcCarouselPool.close(move p_p80)
+
+        provide { ScriptedDialer(mock_st) } {
+            let s1 = p_rec.connect_stream_socket(DcTarget { dc: 2 })?
+            assert s1.is_direct_tg
+            StreamingSocket.close(move s1)
+
+            let s2 = p_rec.connect_stream_socket(DcTarget { dc: 1 })?
+            assert !s2.is_direct_tg && s2.is_cf_direct
+            StreamingSocket.close(move s2)
+
+            let s3 = p_worker.connect_stream_socket(DcTarget { dc: 2 })?
+            assert s3.host == "my.workers.dev"
+            StreamingSocket.close(move s3)
+
+            let s4 = p_p80.connect_stream_socket(DcTarget { dc: 1 })?
+            assert s4.cf_port == 80
+            StreamingSocket.close(move s4)
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 4
+            assert m.dials[0].req.is_direct_tg && m.dials[0].req.frag_strategy == .RecordSplit2
+            assert !m.dials[1].req.is_direct_tg && m.dials[1].req.frag_strategy == .RecordSplit2
+            assert m.dials[2].req.http_host == "my.workers.dev" && m.dials[2].req.frag_strategy == .MultiCutSni
+            assert !m.dials[3].req.use_tls && m.dials[3].req.frag_strategy == .None && !m.dials[3].req.frag_tls
+        }
     } }
 }
 
