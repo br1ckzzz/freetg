@@ -237,14 +237,61 @@ pub fn Aes256Ctr.apply_in_place(mut c: Aes256Ctr, mut data: [u8]) {
     }
 }
 
+/// XORs `buf[start..end]` in place with the AES-256-CTR keystream without allocating.
+pub fn Aes256Ctr.apply_bytes_in_place(
+    mut c: Aes256Ctr,
+    mut buf: std.bytes.Bytes,
+    start: u64,
+    end: u64,
+) requires start <= end && end <= buf.len() {
+    if start == end { return }
+    let dst = buf.slice_mut(start, end)
+    c.apply_in_place(mut dst)
+}
+
+/// Decrypts `data` with `dec` and immediately re-encrypts it with `enc` in place,
+/// advancing both AES-256-CTR keystreams in a single pass with zero heap allocations.
+pub fn reencrypt_in_place(mut dec: Aes256Ctr, mut enc: Aes256Ctr, mut data: [u8]) {
+    let i: u64 = 0
+    let n = data.len()
+    while i < n {
+        if dec.ks_pos >= AES_BLOCK_LEN {
+            refill_block(mut dec)
+        }
+        if enc.ks_pos >= AES_BLOCK_LEN {
+            refill_block(mut enc)
+        }
+        let dec_avail = AES_BLOCK_LEN - dec.ks_pos
+        let enc_avail = AES_BLOCK_LEN - enc.ks_pos
+        let avail = if dec_avail < enc_avail { dec_avail } else { enc_avail }
+        let rem = n - i
+        let step = if avail < rem { avail } else { rem }
+        for j in 0u64..step {
+            data[i + j] ^= dec.ks_block[dec.ks_pos + j] ^ enc.ks_block[enc.ks_pos + j]
+        }
+        dec.ks_pos += step
+        enc.ks_pos += step
+        i += step
+    }
+}
+
 /// Appends the XOR of `src` and the AES-256-CTR keystream into `out`.
 pub fn Aes256Ctr.apply_into(mut c: Aes256Ctr, src: [u8], mut out: std.bytes.Bytes) {
     let n = src.len()
-    if n == 0 { return }
+    if n == 0 {
+        let noop = Aes256Ctr {
+            rk: [0; 60],
+            counter: [0; 16],
+            ks_block: [0; 16],
+            ks_pos: AES_BLOCK_LEN,
+        }
+        let empty = out.slice_mut(0, 0)
+        reencrypt_in_place(mut c, mut noop, mut empty)
+        return
+    }
     let start = out.len()
     out.push_bytes(src)
-    let dst = out.slice_mut(start, start + n)
-    c.apply_in_place(mut dst)
+    c.apply_bytes_in_place(mut out, start, start + n)
 }
 
 /// Returns a newly allocated `Vec<u8>` containing `src XOR keystream`.

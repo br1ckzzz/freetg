@@ -181,3 +181,220 @@ test "framing_roundtrip_property" (seed: u64, mut random: std.Tape) {
         consumed: wire.len(),
     })
 }
+
+priv fn assert_split_into_matches_split(
+    tag: ProtoTag,
+    cipher: [u8],
+    plain: [u8],
+    cuts: [u64],
+) {
+    let s_into = MsgSplitter.new(tag)
+    let s_ref = MsgSplitter.new(tag)
+    let out_bytes = std.bytes.Bytes.with_capacity(cipher.len())
+    let out_ranges: Vec<SplitRange> = Vec.with_capacity(16)
+
+    let pos: u64 = 0
+    for c_idx in 0u64..cuts.len() {
+        let next = cuts[c_idx]
+        out_bytes.clear()
+        out_ranges.clear()
+        s_into.split_into(cipher[pos..next], plain[pos..next], mut out_bytes, mut out_ranges)
+        let ref_parts = s_ref.split(cipher[pos..next], plain[pos..next])
+        assert out_ranges.len() == ref_parts.len()
+        for i in 0u64..ref_parts.len() {
+            let r = out_ranges[i]
+            assert out_bytes.view_range(r.start, r.end).eq(ref_parts[i])
+        }
+        assert s_into.buffered_len() == s_ref.buffered_len()
+        assert s_into.is_disabled() == s_ref.is_disabled()
+        pos = next
+    }
+
+    out_bytes.clear()
+    let flush_into = s_into.flush_into(mut out_bytes)
+    let flush_ref = s_ref.flush()
+    match flush_into {
+        .None => assert flush_ref.is_none(),
+        .Some(r) => {
+            let .Some(ref_tail) = flush_ref else {
+                assert false
+                return
+            }
+            assert out_bytes.view_range(r.start, r.end).eq(ref_tail)
+        }
+    }
+}
+
+test "msg_splitter_split_into_and_flush_into_all_protocols" {
+    let key: [u8; 32] = [0x33; 32]
+    let iv: [u8; 16] = [0x44; 16]
+
+    // 1. Abridged: short packet + long packet (>= 0x7f words) + partial tail
+    let abr_plain = std.bytes.Bytes.new()
+    encode_mtproto_reply_with_padding(make_encrypted_packet(0), .Abridged, [], mut abr_plain)? // 25 B
+    encode_mtproto_reply_with_padding(make_encrypted_packet(31), .Abridged, [], mut abr_plain)? // 524 B
+    encode_mtproto_reply_with_padding(make_encrypted_packet(1), .Abridged, [], mut abr_plain)? // 41 B
+    let abr_enc = Aes256Ctr.new(key, iv)
+    let abr_cipher = abr_enc.apply_vec(abr_plain.view_of())
+    // Partial feed, multi-packet feed, and leave trailing partial for flush_into
+    let abr_total = abr_plain.len() - 10
+    assert_split_into_matches_split(
+        .Abridged,
+        abr_cipher.view_of()[0..abr_total],
+        abr_plain.view_range(0, abr_total),
+        [0, 12, 25, 28, 549, abr_total],
+    )
+
+    // 2. Intermediate: multi-packet single chunk + partial chunks
+    let int_plain = std.bytes.Bytes.new()
+    encode_mtproto_reply_with_padding(make_encrypted_packet(1), .Intermediate, [], mut int_plain)? // 44 B
+    encode_mtproto_reply_with_padding(make_encrypted_packet(2), .Intermediate, [], mut int_plain)? // 60 B
+    encode_mtproto_reply_with_padding(make_encrypted_packet(0), .Intermediate, [], mut int_plain)? // 28 B
+    let int_enc = Aes256Ctr.new(key, iv)
+    let int_cipher = int_enc.apply_vec(int_plain.view_of())
+    assert_split_into_matches_split(
+        .Intermediate,
+        int_cipher.view_of(),
+        int_plain.view_of(),
+        [104, 110, int_plain.len()],
+    )
+
+    // 3. Secure: padded packets across partial boundaries + flush_into on partial tail
+    let sec_plain = std.bytes.Bytes.new()
+    encode_mtproto_reply_with_padding(make_encrypted_packet(1), .Secure, b"abc", mut sec_plain)? // 47 B
+    encode_mtproto_reply_with_padding(make_encrypted_packet(2), .Secure, b"xyz12", mut sec_plain)? // 65 B
+    let sec_enc = Aes256Ctr.new(key, iv)
+    let sec_cipher = sec_enc.apply_vec(sec_plain.view_of())
+    let sec_cut = sec_plain.len() - 7
+    assert_split_into_matches_split(
+        .Secure,
+        sec_cipher.view_of()[0..sec_cut],
+        sec_plain.view_range(0, sec_cut),
+        [3, 50, sec_cut],
+    )
+}
+
+test "msg_splitter_split_into_zero_length_disable_passthrough" {
+    // Abridged zero-length after one valid packet, followed by passthrough chunk
+    let plain = std.bytes.Bytes.new()
+    encode_mtproto_reply_with_padding(make_encrypted_packet(0), .Abridged, [], mut plain)? // 25 B
+    plain.push_bytes([0x00, 0x11, 0x22, 0x33]) // zero-length marker triggers Disable
+    plain.push_bytes([0xaa, 0xbb, 0xcc]) // subsequent chunk passed through verbatim
+
+    let cipher = std.bytes.Bytes.with_capacity(plain.len())
+    for i in 0u64..plain.len() {
+        cipher.push_byte((plain.byte(i) ^ 0x55))
+    }
+
+    let splitter = MsgSplitter.new(.Abridged)
+    let out_bytes = std.bytes.Bytes.with_capacity(64)
+    let out_ranges: Vec<SplitRange> = Vec.with_capacity(8)
+
+    // First chunk contains valid packet + zero-length tail -> emits 2 ranges and disables
+    splitter.split_into(cipher.view_range(0, 29), plain.view_range(0, 29), mut out_bytes, mut out_ranges)
+    assert splitter.is_disabled()
+    assert splitter.buffered_len() == 0
+    assert out_ranges.len() == 2
+    assert out_bytes.view_range(out_ranges[0].start, out_ranges[0].end).eq(cipher.view_range(0, 25))
+    assert out_bytes.view_range(out_ranges[1].start, out_ranges[1].end).eq(cipher.view_range(25, 29))
+
+    // Subsequent chunk while disabled appends directly to out_bytes and pushes 1 range
+    splitter.split_into(cipher.view_range(29, 32), plain.view_range(29, 32), mut out_bytes, mut out_ranges)
+    assert out_ranges.len() == 3
+    assert out_bytes.view_range(out_ranges[2].start, out_ranges[2].end).eq(cipher.view_range(29, 32))
+    assert splitter.flush_into(mut out_bytes).is_none()
+
+    // Intermediate zero-length while buffered (partial valid prefix not yet complete? 4-byte zero header)
+    let s_int = MsgSplitter.new(.Intermediate)
+    let int_out = std.bytes.Bytes.with_capacity(32)
+    let int_ranges: Vec<SplitRange> = Vec.with_capacity(4)
+    let z_plain: [u8; 6] = [0, 0, 0, 0, 9, 8]
+    let z_cipher: [u8; 6] = [1, 2, 3, 4, 5, 6]
+    s_int.split_into(z_cipher[0..2], z_plain[0..2], mut int_out, mut int_ranges)
+    assert int_ranges.len() == 0
+    assert s_int.buffered_len() == 2
+    s_int.split_into(z_cipher[2..6], z_plain[2..6], mut int_out, mut int_ranges)
+    assert s_int.is_disabled()
+    assert s_int.buffered_len() == 0
+    assert int_ranges.len() == 1
+    assert int_out.view_range(int_ranges[0].start, int_ranges[0].end).eq(z_cipher)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_split_steady_state(
+    mut splitter: MsgSplitter,
+    cipher: [u8],
+    plain: [u8],
+    cut1: u64,
+    cut2: u64,
+    mut out_bytes: std.bytes.Bytes,
+    mut out_ranges: Vec<SplitRange>,
+) -> u64 {
+    let total_packets: u64 = 0
+    for _ in 0u64..8u64 {
+        // 1. Partial -> complete multi-packet -> complete remainder (exercises buffered path)
+        out_bytes.clear()
+        out_ranges.clear()
+        splitter.split_into(cipher[0..cut1], plain[0..cut1], mut out_bytes, mut out_ranges)
+        splitter.split_into(cipher[cut1..cut2], plain[cut1..cut2], mut out_bytes, mut out_ranges)
+        splitter.split_into(cipher[cut2..cipher.len()], plain[cut2..plain.len()], mut out_bytes, mut out_ranges)
+        total_packets += out_ranges.len()
+
+        // 2. Aligned multi-packet chunk (exercises empty-buffer fast path)
+        out_bytes.clear()
+        out_ranges.clear()
+        splitter.split_into(cipher, plain, mut out_bytes, mut out_ranges)
+        total_packets += out_ranges.len()
+
+        // 3. Partial chunk + zero-alloc flush_into
+        out_bytes.clear()
+        out_ranges.clear()
+        splitter.split_into(cipher[0..cut1], plain[0..cut1], mut out_bytes, mut out_ranges)
+        if splitter.flush_into(mut out_bytes) is .Some(_) {
+            total_packets += 1
+        }
+    }
+    total_packets
+}
+
+test "msg_splitter_zero_alloc_steady_state" {
+    let key: [u8; 32] = [0x77; 32]
+    let iv: [u8; 16] = [0x88; 16]
+    let enc = Aes256Ctr.new(key, iv)
+
+    // 3 coalesced Secure packets
+    let plain = std.bytes.Bytes.new()
+    encode_mtproto_reply_with_padding(make_encrypted_packet(1), .Secure, b"ab", mut plain)? // 46 B
+    encode_mtproto_reply_with_padding(make_encrypted_packet(2), .Secure, b"cde", mut plain)? // 63 B
+    encode_mtproto_reply_with_padding(make_encrypted_packet(0), .Secure, b"f", mut plain)? // 29 B
+    let cipher = enc.apply_vec(plain.view_of())
+
+    let splitter = MsgSplitter.new(.Secure)
+    let out_bytes = std.bytes.Bytes.with_capacity(512)
+    let out_ranges: Vec<SplitRange> = Vec.with_capacity(16)
+
+    // Pre-warm splitter internal buffers with one partial+complete cycle
+    splitter.split_into(cipher.view_of()[0..15], plain.view_range(0, 15), mut out_bytes, mut out_ranges)
+    splitter.split_into(
+        cipher.view_of()[15..cipher.len()],
+        plain.view_range(15, plain.len()),
+        mut out_bytes,
+        mut out_ranges,
+    )
+    assert out_ranges.len() == 3
+    assert splitter.buffered_len() == 0
+
+    // Steady state must perform 0 heap allocations across all 8 iterations
+    let count = zero_alloc_split_steady_state(
+        mut splitter,
+        cipher.view_of(),
+        plain.view_of(),
+        15,
+        80,
+        mut out_bytes,
+        mut out_ranges,
+    )
+    // Per iteration: 3 (chunked) + 3 (aligned) + 1 (flush_into) = 7 -> 8 * 7 = 56
+    assert count == 56
+    assert splitter.buffered_len() == 0
+}

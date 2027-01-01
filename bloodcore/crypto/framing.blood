@@ -61,6 +61,46 @@ priv fn next_packet_step(proto_tag: ProtoTag, plain: [u8], offset: u64, avail: u
     }
 }
 
+/// Byte range `[start, end)` of one complete packet slice inside a reusable output buffer.
+@derive(Copy, Eq, Show)
+pub struct SplitRange {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn emit_split_packets(
+    proto_tag: ProtoTag,
+    cipher: [u8],
+    plain: [u8],
+    mut out_bytes: std.bytes.Bytes,
+    mut out_ranges: Vec<SplitRange>,
+    mut disabled: bool,
+) -> u64 {
+    let offset: u64 = 0
+    let total = cipher.len()
+    while offset < total {
+        let step = next_packet_step(proto_tag, plain, offset, total - offset)
+        match step {
+            .NeedMore => break,
+            .Disable => {
+                let start = out_bytes.len()
+                out_bytes.push_bytes(cipher[offset..total])
+                out_ranges.push(SplitRange { start, end: out_bytes.len() })
+                offset = total
+                disabled = true
+                break
+            }
+            .Packet { len } => {
+                let start = out_bytes.len()
+                out_bytes.push_bytes(cipher[offset..offset + len])
+                out_ranges.push(SplitRange { start, end: start + len })
+                offset += len
+            }
+        }
+    }
+    offset
+}
+
 /// Splits a re-encrypted upstream MTProto stream into packet-aligned WebSocket frame chunks.
 pub struct MsgSplitter {
     priv proto_tag: ProtoTag
@@ -89,6 +129,81 @@ pub fn MsgSplitter.buffered_len(s: MsgSplitter) -> u64 {
     s.cipher_buf.len()
 }
 
+/// Feeds re-encrypted `chunk` and its matching plaintext `plain`, appending complete packet
+/// ciphertext bytes into caller-owned `out_bytes` and pushing their `[start, end)` ranges into
+/// caller-owned `out_ranges`. Performs zero heap allocations in steady state once buffers have
+/// capacity.
+pub fn MsgSplitter.split_into(
+    mut s: MsgSplitter,
+    chunk: [u8],
+    plain: [u8],
+    mut out_bytes: std.bytes.Bytes,
+    mut out_ranges: Vec<SplitRange>,
+) requires chunk.len() == plain.len() {
+    if chunk.len() == 0 {
+        return
+    }
+    if s.disabled {
+        let start = out_bytes.len()
+        out_bytes.push_bytes(chunk)
+        out_ranges.push(SplitRange { start, end: out_bytes.len() })
+        return
+    }
+
+    if s.cipher_buf.is_empty() {
+        let dis = s.disabled
+        let offset = emit_split_packets(
+            s.proto_tag,
+            chunk,
+            plain,
+            mut out_bytes,
+            mut out_ranges,
+            mut dis,
+        )
+        s.disabled = dis
+        if offset < chunk.len() {
+            s.cipher_buf.push_bytes(chunk[offset..chunk.len()])
+            s.plain_buf.push_bytes(plain[offset..plain.len()])
+        }
+        return
+    }
+
+    s.cipher_buf.push_bytes(chunk)
+    s.plain_buf.push_bytes(plain)
+
+    let dis = s.disabled
+    let offset = emit_split_packets(
+        s.proto_tag,
+        s.cipher_buf.view_of(),
+        s.plain_buf.view_of(),
+        mut out_bytes,
+        mut out_ranges,
+        mut dis,
+    )
+    s.disabled = dis
+
+    if offset > 0 {
+        s.cipher_buf.consume(offset)
+        s.plain_buf.consume(offset)
+    }
+}
+
+/// Flushes any buffered partial bytes on EOF into `out_bytes`, returning their `[start, end)` range.
+pub fn MsgSplitter.flush_into(
+    mut s: MsgSplitter,
+    mut out_bytes: std.bytes.Bytes,
+) -> Option<SplitRange> {
+    if s.cipher_buf.is_empty() {
+        return .None
+    }
+    let start = out_bytes.len()
+    out_bytes.push_bytes(s.cipher_buf.view_of())
+    let end = out_bytes.len()
+    s.cipher_buf.clear()
+    s.plain_buf.clear()
+    .Some(SplitRange { start, end })
+}
+
 /// Feeds re-encrypted `chunk` and its matching plaintext `plain`, returning complete packet chunks.
 pub fn MsgSplitter.split(mut s: MsgSplitter, chunk: [u8], plain: [u8]) -> Vec<Vec<u8>>
     requires chunk.len() == plain.len()
@@ -96,38 +211,13 @@ pub fn MsgSplitter.split(mut s: MsgSplitter, chunk: [u8], plain: [u8]) -> Vec<Ve
     if chunk.len() == 0 {
         return []
     }
-    if s.disabled {
-        let out: Vec<Vec<u8>> = []
-        out.push(chunk.to_vec())
-        return out
-    }
-
-    s.cipher_buf.push_bytes(chunk)
-    s.plain_buf.push_bytes(plain)
-
-    let parts: Vec<Vec<u8>> = []
-    let offset: u64 = 0
-    let buf_len = s.cipher_buf.len()
-    while offset < buf_len {
-        let step = next_packet_step(s.proto_tag, s.plain_buf.view_of(), offset, buf_len - offset)
-        match step {
-            .NeedMore => break,
-            .Disable => {
-                parts.push(s.cipher_buf.view_range(offset, buf_len).to_vec())
-                offset = buf_len
-                s.disabled = true
-                break
-            }
-            .Packet { len } => {
-                parts.push(s.cipher_buf.view_range(offset, offset + len).to_vec())
-                offset += len
-            }
-        }
-    }
-
-    if offset > 0 {
-        s.cipher_buf.consume(offset)
-        s.plain_buf.consume(offset)
+    let out_bytes = std.bytes.Bytes.with_capacity(s.cipher_buf.len() + chunk.len())
+    let out_ranges: Vec<SplitRange> = []
+    s.split_into(chunk, plain, mut out_bytes, mut out_ranges)
+    let parts: Vec<Vec<u8>> = Vec.with_capacity(out_ranges.len())
+    for i in 0u64..out_ranges.len() {
+        let r = out_ranges[i]
+        parts.push(out_bytes.view_range(r.start, r.end).to_vec())
     }
     parts
 }
@@ -137,10 +227,11 @@ pub fn MsgSplitter.flush(mut s: MsgSplitter) -> Option<Vec<u8>> {
     if s.cipher_buf.is_empty() {
         return .None
     }
-    let tail = s.cipher_buf.view_of().to_vec()
-    s.cipher_buf.clear()
-    s.plain_buf.clear()
-    .Some(tail)
+    let out_bytes = std.bytes.Bytes.with_capacity(s.cipher_buf.len())
+    match s.flush_into(mut out_bytes) {
+        .Some(_) => .Some(out_bytes.into_vec()),
+        .None => .None,
+    }
 }
 
 /// A decoded MTProto packet and how many plaintext wire bytes it consumed.

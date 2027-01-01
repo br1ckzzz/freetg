@@ -89,3 +89,129 @@ test "aes256_ctr_roundtrip_property" (seed: u64, mut random: std.Tape) {
     let recovered = dec.apply_vec(ct)
     assert recovered.view_of().eq(pt)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_apply_in_place_16k(mut c: Aes256Ctr, mut buf: std.bytes.Bytes) {
+    let slice = buf.slice_mut(0, buf.len())
+    c.apply_in_place(mut slice)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_apply_bytes_in_place_range(
+    mut c: Aes256Ctr,
+    mut buf: std.bytes.Bytes,
+    start: u64,
+    end: u64,
+) {
+    c.apply_bytes_in_place(mut buf, start, end)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_reencrypt_in_place_16k(
+    mut dec: Aes256Ctr,
+    mut enc: Aes256Ctr,
+    mut buf: std.bytes.Bytes,
+) {
+    let slice = buf.slice_mut(0, buf.len())
+    reencrypt_in_place(mut dec, mut enc, mut slice)
+}
+
+test "aes256_ctr_zero_alloc_16k_and_reencrypt_parity" {
+    let k1: [u8; 32] = [0; 32]
+    let iv1: [u8; 16] = [0; 16]
+    let k2: [u8; 32] = [0; 32]
+    let iv2: [u8; 16] = [0; 16]
+    for i in 0u64..32u64 {
+        k1[i] = (i * 11 + 7).to_u8()
+        k2[i] = (i * 17 + 23).to_u8()
+    }
+    for i in 0u64..16u64 {
+        iv1[i] = (0xa0 + i).to_u8()
+        iv2[i] = (0x30 + i * 3).to_u8()
+    }
+
+    let size: u64 = 16_384
+    let src = std.bytes.Bytes.with_capacity(size)
+    for i in 0u64..size {
+        src.push_byte(((i * 31 + 19) & 0xff).to_u8())
+    }
+
+    // 1. apply_in_place zero-alloc on 16 KiB buffer vs apply_vec parity
+    let buf_apply = std.bytes.Bytes.with_capacity(size)
+    buf_apply.push_bytes(src.view_of())
+    let c_in_place = Aes256Ctr.new(k1, iv1)
+    zero_alloc_apply_in_place_16k(mut c_in_place, mut buf_apply)
+
+    let c_ref = Aes256Ctr.new(k1, iv1)
+    let expected_apply = c_ref.apply_vec(src.view_of())
+    assert buf_apply.view_of().eq(expected_apply)
+
+    // 2. apply_bytes_in_place zero-alloc on subrange + empty range
+    let buf_sub = std.bytes.Bytes.with_capacity(size)
+    buf_sub.push_bytes(src.view_of())
+    let c_sub = Aes256Ctr.new(k1, iv1)
+    zero_alloc_apply_bytes_in_place_range(mut c_sub, mut buf_sub, 100, 100)
+    assert buf_sub.view_of().eq(src.view_of())
+    zero_alloc_apply_bytes_in_place_range(mut c_sub, mut buf_sub, 13, 4099)
+    let c_sub_ref = Aes256Ctr.new(k1, iv1)
+    let expected_sub = c_sub_ref.apply_vec(src.view_range(13, 4099))
+    assert buf_sub.view_range(0, 13).eq(src.view_range(0, 13))
+    assert buf_sub.view_range(13, 4099).eq(expected_sub)
+    assert buf_sub.view_range(4099, size).eq(src.view_range(4099, size))
+
+    // 3. reencrypt_in_place zero-alloc on 16 KiB buffer vs dec.apply_vec + enc.apply_vec parity
+    let buf_reenc = std.bytes.Bytes.with_capacity(size)
+    buf_reenc.push_bytes(src.view_of())
+    let dec_fast = Aes256Ctr.new(k1, iv1)
+    let enc_fast = Aes256Ctr.new(k2, iv2)
+    zero_alloc_reencrypt_in_place_16k(mut dec_fast, mut enc_fast, mut buf_reenc)
+
+    let dec_ref = Aes256Ctr.new(k1, iv1)
+    let enc_ref = Aes256Ctr.new(k2, iv2)
+    let plain_ref = dec_ref.apply_vec(src.view_of())
+    let expected_reenc = enc_ref.apply_vec(plain_ref.view_of())
+    assert buf_reenc.view_of().eq(expected_reenc)
+}
+
+test "aes256_ctr_reencrypt_in_place_misaligned_streaming_parity" {
+    let k1: [u8; 32] = [0x5a; 32]
+    let iv1: [u8; 16] = [0x11; 16]
+    let k2: [u8; 32] = [0xa5; 32]
+    let iv2: [u8; 16] = [0xfe; 16]
+
+    let dec_fast = Aes256Ctr.new(k1, iv1)
+    let enc_fast = Aes256Ctr.new(k2, iv2)
+    let dec_ref = Aes256Ctr.new(k1, iv1)
+    let enc_ref = Aes256Ctr.new(k2, iv2)
+
+    // Advance dec and enc by different unaligned offsets so ks_pos diverges
+    dec_fast.advance(3)
+    dec_ref.advance(3)
+    enc_fast.advance(11)
+    enc_ref.advance(11)
+
+    let data = std.bytes.Bytes.with_capacity(137)
+    for i in 0u64..137u64 {
+        data.push_byte(((i * 9 + 4) & 0xff).to_u8())
+    }
+    let work = std.bytes.Bytes.with_capacity(137)
+    work.push_bytes(data.view_of())
+
+    // Empty slice must be a no-op
+    let empty_s = work.slice_mut(0, 0)
+    reencrypt_in_place(mut dec_fast, mut enc_fast, mut empty_s)
+
+    // Re-encrypt in irregular chunks
+    let s1 = work.slice_mut(0, 5)
+    reencrypt_in_place(mut dec_fast, mut enc_fast, mut s1)
+    let s2 = work.slice_mut(5, 29)
+    reencrypt_in_place(mut dec_fast, mut enc_fast, mut s2)
+    let s3 = work.slice_mut(29, 30)
+    reencrypt_in_place(mut dec_fast, mut enc_fast, mut s3)
+    let s4 = work.slice_mut(30, 137)
+    reencrypt_in_place(mut dec_fast, mut enc_fast, mut s4)
+
+    let mid = dec_ref.apply_vec(data.view_of())
+    let expected = enc_ref.apply_vec(mid.view_of())
+    assert work.view_of().eq(expected)
+}
