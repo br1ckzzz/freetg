@@ -386,7 +386,14 @@ def verify_sidecars(
         expected = SIDECAR_SHA256.get(name)
         if not expected:
             continue
-        actual = _sha256_file(base / name)
+        file_path = base / name
+        actual = _sha256_file(file_path)
+        if actual != expected and sys.platform != "win32" and name.endswith(".lua"):
+            # Git checks out text .lua files with LF on POSIX while SIDECAR_SHA256 pins Windows CRLF bytes.
+            raw = file_path.read_bytes()
+            actual_crlf = hashlib.sha256(raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")).hexdigest()
+            if actual_crlf == expected:
+                actual = actual_crlf
         if actual != expected:
             mismatched.append(name)
     if mismatched:
