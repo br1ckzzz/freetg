@@ -1,7 +1,7 @@
 /// Experimental FreeTG BloodCore CLI entry point (parity with `run_freetg.py`).
 namespace freetg
 
-pub const VERSION: str = "0.4.0"
+pub const VERSION: str = "0.5.0"
 
 @derive(Eq, Show)
 priv enum SelftestError {
@@ -37,6 +37,10 @@ pub struct CliOptions {
     pub print_link_only: bool = false
     pub save_config_only: bool = false
     pub workers: u64 = 128
+    pub control_stdio: bool = false
+    pub log_dir: Option<str> = .None
+    pub log_max_mb: u64 = freetg.config.DEFAULT_LOG_MAX_MB
+    pub log_max_mb_override: bool = false
 }
 
 /// Top-level command parsed from command-line arguments.
@@ -276,6 +280,8 @@ pub fn parse_cli_args(args: Vec<str>) -> CliCommand fails { CliError } {
             let bm = std.text.ascii_lower_str(args[i].trim())
             if bm != "auto"
                 && bm != "port80"
+                && bm != "windivert"
+                && bm != "windivert1"
                 && bm != "tls_frag"
                 && bm != "tls_record_split"
                 && bm != "tls_multi_cut"
@@ -316,6 +322,17 @@ pub fn parse_cli_args(args: Vec<str>) -> CliCommand fails { CliError } {
             if i + 1 >= args.len() { fail .MissingValue { flag: "--workers" } }
             i += 1
             opts.workers = parse_u64_arg("--workers", args[i])?
+        } else if arg == "--control-stdio" {
+            opts.control_stdio = true
+        } else if arg == "--log-dir" {
+            if i + 1 >= args.len() { fail .MissingValue { flag: "--log-dir" } }
+            i += 1
+            opts.log_dir = .Some(args[i].clone())
+        } else if arg == "--log-max-mb" {
+            if i + 1 >= args.len() { fail .MissingValue { flag: "--log-max-mb" } }
+            i += 1
+            opts.log_max_mb = parse_u64_arg("--log-max-mb", args[i])?
+            opts.log_max_mb_override = true
         } else {
             fail .UnknownFlag { flag: arg.clone() }
         }
@@ -361,6 +378,9 @@ pub fn resolve_proxy_config(
                 proxy.frag_strategy = .SniSplit
             }
         }
+        if opts.log_max_mb_override {
+            saved.log_max_mb = opts.log_max_mb
+        }
         return (proxy, saved, cfg_path)
     }
 
@@ -395,6 +415,7 @@ pub fn resolve_proxy_config(
         pool_size: opts.pool_size,
         frag_tls: opts.frag_tls || opts.frag_strategy != .None,
         verbose: opts.verbose,
+        log_max_mb: opts.log_max_mb,
     }
     let proxy = freetg.config.to_proxy_config(app_cfg, opts.stats_interval_secs)?
     if opts.frag_strategy != .None {
@@ -818,10 +839,24 @@ priv fn run_signal_watcher(
     }
 }
 
+priv fn format_ports_csv(ports: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(ports.len() * 6)
+    for i in 0u64..ports.len() {
+        if i > 0 {
+            out.push_byte(44u8)
+        }
+        out.push_u64(ports[i].to_u64())
+    }
+    out.to_str() ?? ""
+}
+
 priv fn run_proxy_server(
     cfg: freetg.config.ProxyConfig,
     workers: u64,
     cache_path: str,
+    control_stdio: bool,
+    log_dir: Option<str>,
+    log_max_mb: u64,
 ) needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
     let secret = try { freetg.crypto.normalize_secret(cfg.secret_hex())? } catch {
         e => fail .Tls { detail: "invalid secret: $e" }
@@ -845,8 +880,42 @@ priv fn run_proxy_server(
         bound_ports.push(bound)
     }
 
-    let banner = freetg.proxy.format_startup_banner(cfg, bound_ports.view_of(), VERSION)
-    let _ = (try std.sys.Stdio.write_out(banner)).is_ok()
+    let stdout_lock = Shared.new_mutex(())
+    defer Shared.release_mutex(move stdout_lock)
+    let init_log: Option<freetg.config.RotatingFileLog> = match log_dir {
+        .Some(dir) => if !dir.trim().is_empty() {
+            .Some(freetg.config.RotatingFileLog.new(
+                freetg.config.log_file_path(dir.trim()),
+                log_max_mb,
+                cfg.secret_hex(),
+            ))
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+    let file_log = Shared.new_mutex(init_log)
+    defer Shared.release_mutex(move file_log)
+
+    let ports_csv = format_ports_csv(bound_ports.view_of())
+    freetg.proxy.write_file_log_line(
+        file_log,
+        "[server] started FreeTG BloodCore $VERSION listen=${cfg.host}:$ports_csv mode=${cfg.mode} pool=${cfg.pool_size}",
+    )
+
+    if control_stdio {
+        freetg.proxy.write_ipc_line(
+            stdout_lock,
+            freetg.config.encode_ipc_ready(freetg.config.IpcReadyEvent {
+                version: VERSION,
+                host: cfg.host.clone(),
+                ports: bound_ports.clone(),
+            }),
+        )
+    } else {
+        let banner = freetg.proxy.format_startup_banner(cfg, bound_ports.view_of(), VERSION)
+        let _ = (try std.sys.Stdio.write_out(banner)).is_ok()
+    }
 
     let stats = Shared.new_mutex(freetg.proxy.ServerStats {})
     defer Shared.release_mutex(move stats)
@@ -864,6 +933,11 @@ priv fn run_proxy_server(
         cache_path: .Some(cache_path.clone()),
         user_agent: "FreeTG-BloodCore/$VERSION",
     }
+    let control_mode = if control_stdio {
+        freetg.proxy.ControlMode.StdioJsonl
+    } else {
+        freetg.proxy.ControlMode.Disabled
+    }
 
     provide { freetg.carousel.StreamDialer.Live } {
         scope {
@@ -879,6 +953,9 @@ priv fn run_proxy_server(
                 cfg.stats_interval_secs,
                 prewarm_mode,
                 refresh_cfg,
+                control_mode,
+                stdout_lock,
+                file_log,
             )
             sig_done.store(true, .Release)
             std.tasks.Task.cancel(move sig_task)
@@ -888,8 +965,21 @@ priv fn run_proxy_server(
     freetg.proxy.persist_pool_cache(pool, cache_path)
 
     let final_srv = Shared.with_mutex(stats) { mut s => s }
-    let final_line = freetg.proxy.format_stats_line(final_srv, pool.stats(), pool.active_idle_count())
-    std.sys.Stdio.eprintln("[server] shutdown complete | $final_line")
+    let final_line = freetg.proxy.format_stats_line_with_health(
+        final_srv,
+        pool.stats(),
+        pool.active_idle_count(),
+        pool.get_pool_health(),
+    )
+    freetg.proxy.write_file_log_line(file_log, "[server] shutdown complete | $final_line")
+    if control_stdio {
+        freetg.proxy.write_ipc_line(
+            stdout_lock,
+            freetg.config.encode_ipc_stats(freetg.proxy.build_ipc_stats_event(final_srv, pool)),
+        )
+    } else {
+        std.sys.Stdio.eprintln("[server] shutdown complete | $final_line")
+    }
 }
 
 priv fn usage_text() -> str {
@@ -910,7 +1000,7 @@ Proxy flags:
   --secret <hex>           32-char hex MTProto secret (or 34-char starting with dd)
   --worker-domain <dom>    Optional Cloudflare Worker domain(s)
   --mode auto|v1|v2        Worker protocol mode (default: auto)
-  --bypass-mode <mode>     auto | port80 | tls_frag | tls_record_split | tls_multi_cut | direct (default: auto)
+  --bypass-mode <mode>     auto | port80 | windivert | windivert1 | tls_frag | tls_record_split | tls_multi_cut | direct (default: auto)
   --pool-size <n>          Pre-warmed sockets per DC (default: 3, 0 disables)
   --frag-tls               Fragment TLS ClientHello around SNI
   --frag-strategy <strat>  TLS anti-DPI strategy: none | sni | record2 | multicut (default: none)
@@ -919,6 +1009,9 @@ Proxy flags:
   --portable               Use ./FreeTG_data for config.json
   --stats-interval <sec>   Periodic stats interval in seconds (default: 30, 0 disables)
   --workers <n>            Max concurrent client session workers (default: 128)
+  --control-stdio          Enable JSONL control/telemetry IPC on stdin/stdout
+  --log-dir <dir>          Write secret-redacting rotating proxy.log inside <dir>
+  --log-max-mb <n>         Maximum proxy.log size in MiB before rotating (default: 5)
   --print-link             Print tg://proxy connect link and exit
   --save-config            Persist resolved config.json (with .bak) and exit
   -v, --verbose            Verbose logging
@@ -1047,7 +1140,14 @@ pub fn main() -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio,
 
             let ok = provide { std.tasks.PoolTasks, tls.Unaudited } {
                 try {
-                    run_proxy_server(proxy_cfg, opts.workers, cache_path)?
+                    run_proxy_server(
+                        proxy_cfg,
+                        opts.workers,
+                        cache_path,
+                        opts.control_stdio,
+                        opts.log_dir,
+                        app_cfg.log_max_mb,
+                    )?
                     true
                 } catch {
                     e => {
@@ -1068,7 +1168,7 @@ test "main_selftest_passes_under_fixed_random" {
 }
 
 test "main_cli_parse_and_resolve_config_parity" {
-    assert VERSION == "0.4.0"
+    assert VERSION == "0.5.0"
     assert parse_cli_args(["--help"])? == .Help
     assert parse_cli_args(["--version"])? == .Version
     assert parse_cli_args(["--selftest"])? == .Selftest
@@ -1158,6 +1258,32 @@ test "main_cli_parse_and_resolve_config_parity" {
     }
     assert w_opts.workers == 256
     assert w_opts.bypass_mode == "tls_multi_cut"
+    assert !w_opts.control_stdio
+    assert w_opts.log_dir == .None
+    assert w_opts.log_max_mb == freetg.config.DEFAULT_LOG_MAX_MB
+
+    let ipc_cmd = parse_cli_args([
+        "--control-stdio",
+        "--log-dir", "/var/log/freetg",
+        "--log-max-mb", "12",
+        "--bypass-mode", "windivert",
+    ])?
+    let .Serve { opts: ipc_opts } = ipc_cmd else {
+        assert false
+        return
+    }
+    assert ipc_opts.control_stdio
+    assert ipc_opts.log_dir == .Some("/var/log/freetg")
+    assert ipc_opts.log_max_mb == 12
+    assert ipc_opts.log_max_mb_override
+    assert ipc_opts.bypass_mode == "windivert"
+
+    let wd1_cmd = parse_cli_args(["--bypass-mode", "windivert1"])?
+    let .Serve { opts: wd1_opts } = wd1_cmd else {
+        assert false
+        return
+    }
+    assert wd1_opts.bypass_mode == "windivert1"
 
     // Error cases
     assert (try parse_cli_args(["--unknown-flag"])).is_err()
@@ -1167,6 +1293,8 @@ test "main_cli_parse_and_resolve_config_parity" {
     assert (try parse_cli_args(["--frag-strategy", "invalid"])).is_err()
     assert (try parse_cli_args(["--probe-deep", "--dc", "0"])).is_err()
     assert (try parse_cli_args(["--probe-deep", "--frag-strategy", "bad"])).is_err()
+    assert (try parse_cli_args(["--log-dir"])).is_err()
+    assert (try parse_cli_args(["--log-max-mb", "not_a_num"])).is_err()
 
     // Full resolve_proxy_config with --use-config + --auto-port under MemFs + SimNet
     provide {
@@ -1186,6 +1314,7 @@ test "main_cli_parse_and_resolve_config_parity" {
                     secret: "11223344556677889900aabbccddeeff",
                     bypass_mode: "port80",
                     pool_size: 2,
+                    log_max_mb: 16,
                 }
                 assert (try freetg.config.save_config_at("/cfg/test/config.json", saved)).is_ok()
 
@@ -1201,11 +1330,28 @@ test "main_cli_parse_and_resolve_config_parity" {
                         if cmd_res is .Ok(.Serve { opts: use_opts }) {
                             let res = try resolve_proxy_config(use_opts)
                             assert res.is_ok()
-                            if res is .Ok((proxy_cfg, _, path)) {
+                            if res is .Ok((proxy_cfg, app_cfg, path)) {
                                 assert path == "/cfg/test/config.json"
                                 assert proxy_cfg.ports.len() == 2 && proxy_cfg.ports[0] == 1088 && proxy_cfg.ports[1] == 8443
                                 assert proxy_cfg.secret.eq_str("11223344556677889900aabbccddeeff")
                                 assert proxy_cfg.prefer_port80_cf
+                                assert app_cfg.log_max_mb == 16
+                            }
+                        } else {
+                            assert false
+                        }
+
+                        // Explicit --log-max-mb overrides saved.log_max_mb in --use-config mode.
+                        let ov_res = try parse_cli_args([
+                            "--use-config",
+                            "--config-dir", "/cfg/test",
+                            "--log-max-mb", "3",
+                        ])
+                        if ov_res is .Ok(.Serve { opts: ov_opts }) {
+                            let res2 = try resolve_proxy_config(ov_opts)
+                            assert res2.is_ok()
+                            if res2 is .Ok((_, app_cfg2, _)) {
+                                assert app_cfg2.log_max_mb == 3
                             }
                         } else {
                             assert false

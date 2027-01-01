@@ -30,11 +30,21 @@ pub enum RefreshConfig {
     },
 }
 
+/// Controls whether `serve_listeners` runs the `--control-stdio` JSONL stdin/stdout IPC loop.
+@derive(Copy, Eq, Show)
+pub enum ControlMode {
+    Disabled,
+    StdioJsonl,
+}
+
+priv const PREWARM_INITIAL_DELAY_MS: i64 = 500
+priv const PREWARM_PACE_MS: i64 = 150
 priv const PREWARM_INTERVAL_MS: i64 = 2_000
 priv const PREWARM_POLL_MS: i64 = 50
 priv const ACCEPT_POLL_TIMEOUT_NS: u64 = 250_000_000
 priv const ACCEPT_FALLBACK_SLEEP_MS: i64 = 5
 priv const MAX_SERVER_WORKERS: u64 = 512
+priv const MAX_IPC_LINE_BYTES: u64 = 65_536
 
 /// Formats byte counts into compact human-readable strings (`B`, `KB`, `MB`, `GB`, `TB`).
 pub fn format_human_bytes(n: u64) -> str {
@@ -124,6 +134,219 @@ pub fn format_stats_line(
         ""
     }
     "stats: active=${srv.connections_active} total=${srv.connections_total} bad=${srv.connections_bad}$dropped_part | reqs_ok=${pool_stats.requests_ok} retried=${pool_stats.requests_retried} failed=${pool_stats.requests_failed} | sockets_open=${pool_stats.sockets_opened} rotated=${pool_stats.sockets_rotated} idle=$idle_count | up=$up down=$down"
+}
+
+priv fn route_kind_to_str(route: freetg.carousel.RouteKind) -> str {
+    match route {
+        .None => "none",
+        .TgDirect => "tg_direct",
+        .CfPool => "cf_pool",
+        .Worker => "worker",
+    }
+}
+
+priv fn network_state_to_str(state: freetg.carousel.NetworkState) -> str {
+    match state {
+        .Ok => "ok",
+        .Offline => "offline",
+        .Degraded => "degraded",
+    }
+}
+
+priv fn frag_strategy_to_str(strat: freetg.transport.TlsFragStrategy) -> str {
+    match strat {
+        .None => "none",
+        .SniSplit => "sni",
+        .RecordSplit2 => "record2",
+        .MultiCutSni => "multicut",
+    }
+}
+
+priv fn frag_strategy_from_str(raw: str) -> freetg.transport.TlsFragStrategy {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "sni" => .SniSplit,
+        "record2" => .RecordSplit2,
+        "multicut" => .MultiCutSni,
+        _ => .None,
+    }
+}
+
+/// Formats one periodic statistics line enriched with live `rtt=` and `route=` telemetry
+/// when `health.last_rtt_ms` or `health.last_route` are present.
+pub fn format_stats_line_with_health(
+    srv: ServerStats,
+    pool_stats: freetg.carousel.CarouselStats,
+    idle_count: u64,
+    health: freetg.carousel.PoolHealth,
+) -> str {
+    let base = format_stats_line(srv, pool_stats, idle_count)
+    let has_rtt = health.last_rtt_ms.is_some()
+    let has_route = health.last_route != .None
+    if !has_rtt && !has_route {
+        return base
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 48)
+    out.push_str(base)
+    out.push_str(" |")
+    if health.last_rtt_ms is .Some(ms) {
+        out.push_str(" rtt=")
+        out.push_u64(ms)
+        out.push_str("ms")
+    }
+    if has_route {
+        out.push_str(" route=")
+        out.push_str(route_kind_to_str(health.last_route))
+    }
+    out.to_str() ?? base
+}
+
+/// Builds a JSONL `--control-stdio` `IpcStatsEvent` snapshot from `srv` and `pool`.
+pub fn build_ipc_stats_event(
+    srv: ServerStats,
+    pool: freetg.carousel.DcCarouselPool,
+) -> freetg.config.IpcStatsEvent needs { std.sys.Clock } {
+    let ps = pool.stats()
+    let health = pool.get_pool_health()
+    let cfg = pool.config()
+    freetg.config.IpcStatsEvent {
+        active_conns: srv.connections_active,
+        total_conns: srv.connections_total,
+        bad_conns: srv.connections_bad,
+        dropped_conns: srv.connections_dropped,
+        reqs_ok: ps.requests_ok,
+        reqs_retried: ps.requests_retried,
+        reqs_failed: ps.requests_failed,
+        sockets_open: ps.sockets_opened,
+        sockets_rotated: ps.sockets_rotated,
+        idle: pool.active_idle_count(),
+        bytes_tx: ps.bytes_tx,
+        bytes_rx: ps.bytes_rx,
+        domains_healthy: health.domains_healthy,
+        domains_total: health.domains_total,
+        has_custom_worker: health.has_custom_worker,
+        workers_healthy: health.workers_healthy,
+        workers_total: health.workers_total,
+        workers_429: health.workers_429,
+        network_state: network_state_to_str(health.network_state),
+        last_rtt_ms: health.last_rtt_ms,
+        last_dc: health.last_dc,
+        last_route: route_kind_to_str(health.last_route),
+        frag_tls: cfg.frag_tls,
+        frag_strategy: frag_strategy_to_str(cfg.frag_strategy),
+        prefer_port80_cf: cfg.prefer_port80_cf,
+    }
+}
+
+/// Writes a single pre-encoded JSONL line to stdout under `stdout_lock` so concurrent
+/// periodic stats, command `ack`, and `probe_result` lines never interleave mid-line.
+pub fn write_ipc_line(
+    stdout_lock: Shared<Mutex<()>>,
+    line: str,
+) needs { std.sys.Stdio } {
+    Shared.with_mutex(stdout_lock) { mut _ =>
+        let _ = (try std.sys.Stdio.write_out_no_sigpipe(line)).is_ok()
+    }
+}
+
+/// Appends one redacted line to the optional `RotatingFileLog` if configured.
+pub fn write_file_log_line(
+    file_log: Shared<Mutex<Option<freetg.config.RotatingFileLog>>>,
+    line: str,
+) needs { std.sys.Fs } {
+    Shared.with_mutex(file_log) { mut opt =>
+        let taken = std.mem.replace(mut opt, Option.None<freetg.config.RotatingFileLog>)
+        if taken is .Some(cur) {
+            let log = cur.clone()
+            log.write_line(line)
+            opt = .Some(log)
+        }
+    }
+}
+
+/// Executes one parsed `--control-stdio` `IpcCommand` against `pool`, `stats`, and `stop_flag`,
+/// emitting its serialized JSONL response(s) to stdout under `stdout_lock`.
+/// Returns `true` when `.Shutdown` was handled so the stdin loop can terminate immediately.
+pub fn dispatch_ipc_command(
+    cmd: freetg.config.IpcCommand,
+    stats: Shared<Mutex<ServerStats>>,
+    pool: freetg.carousel.DcCarouselPool,
+    stop_flag: Shared<std.sync.Atomic<bool>>,
+    stdout_lock: Shared<Mutex<()>>,
+) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+    match cmd {
+        .Shutdown => {
+            write_ipc_line(
+                stdout_lock,
+                freetg.config.encode_ipc_ack(freetg.config.IpcAckEvent {
+                    cmd: "shutdown",
+                    ok: true,
+                    detail: "",
+                }),
+            )
+            stop_flag.with { f => f.store(true, .Release) }
+            true
+        }
+        .Resume => {
+            pool.handle_system_resume()
+            write_ipc_line(
+                stdout_lock,
+                freetg.config.encode_ipc_ack(freetg.config.IpcAckEvent {
+                    cmd: "resume",
+                    ok: true,
+                    detail: "",
+                }),
+            )
+            let srv_snap = Shared.with_mutex(stats) { mut s => s }
+            write_ipc_line(
+                stdout_lock,
+                freetg.config.encode_ipc_stats(build_ipc_stats_event(srv_snap, pool)),
+            )
+            false
+        }
+        .GetStats => {
+            let srv_snap = Shared.with_mutex(stats) { mut s => s }
+            write_ipc_line(
+                stdout_lock,
+                freetg.config.encode_ipc_stats(build_ipc_stats_event(srv_snap, pool)),
+            )
+            false
+        }
+        .SetBypass { frag_tls, frag_strategy, prefer_port80_cf } => {
+            let strat = frag_strategy_from_str(frag_strategy)
+            pool.set_live_bypass(freetg.carousel.LiveBypassSettings {
+                frag_tls,
+                frag_strategy: strat,
+                prefer_port80_cf,
+            })
+            write_ipc_line(
+                stdout_lock,
+                freetg.config.encode_ipc_ack(freetg.config.IpcAckEvent {
+                    cmd: "set_bypass",
+                    ok: true,
+                    detail: "",
+                }),
+            )
+            let srv_snap = Shared.with_mutex(stats) { mut s => s }
+            write_ipc_line(
+                stdout_lock,
+                freetg.config.encode_ipc_stats(build_ipc_stats_event(srv_snap, pool)),
+            )
+            false
+        }
+        .ProbeDeep { id, dc, target_bytes } => {
+            let res = pool.probe_deep_stream(dc, target_bytes)
+            write_ipc_line(
+                stdout_lock,
+                freetg.config.encode_ipc_probe_result(freetg.config.IpcProbeResultEvent {
+                    id: id.clone(),
+                    ok: res.ok,
+                    bytes_sent: res.bytes_sent,
+                    detail: res.detail.clone(),
+                }),
+            )
+            false
+        }
+    }
 }
 
 /// Handles one accepted local Telegram TCP client socket: reads the 64-byte obfs2 handshake,
@@ -248,6 +471,32 @@ priv fn should_stop_prewarm(
     local_stop.load(.Acquire) || (stop_flag.with { f => f.load(.Acquire) })
 }
 
+priv fn sleep_with_stop_slices(
+    total_ms: i64,
+    stop_flag: Shared<std.sync.Atomic<bool>>,
+    local_stop: std.sync.Atomic<bool>,
+) -> bool needs { std.tasks.Tasks } {
+    let elapsed_ms: i64 = 0
+    while elapsed_ms < total_ms {
+        if should_stop_prewarm(stop_flag, local_stop) {
+            return false
+        }
+        let rem = total_ms - elapsed_ms
+        let step = if rem < PREWARM_POLL_MS { rem } else { PREWARM_POLL_MS }
+        let slept = try {
+            std.tasks.sleep(std.time.millis(step))?
+            true
+        } catch {
+            std.tasks.Cancelled {} => false
+        }
+        if !slept {
+            return false
+        }
+        elapsed_ms += step
+    }
+    !should_stop_prewarm(stop_flag, local_stop)
+}
+
 priv fn run_prewarmer(
     pool_ch: std.sync.Channel<freetg.carousel.DcCarouselPool>,
     stop_flag: Shared<std.sync.Atomic<bool>>,
@@ -263,33 +512,121 @@ priv fn run_prewarmer(
         return
     }
 
+    // Smooth startup delay so initial pre-warming never fights cold-start Telegram Desktop dials.
+    if !sleep_with_stop_slices(PREWARM_INITIAL_DELAY_MS, stop_flag, local_stop) {
+        return
+    }
+
     while !should_stop_prewarm(stop_flag, local_stop) {
         let targets = pool.prewarm_targets()
-        for target in targets {
+        for idx in 0u64..targets.len() {
             if should_stop_prewarm(stop_flag, local_stop) {
                 return
             }
+            let target = targets[idx]
             let parked = pool.prewarm_one(target)
             if cfg.verbose {
                 std.sys.Stdio.eprintln("[prewarm] DC${target.dc} media=${target.is_media} parked=$parked idle=${pool.active_idle_count()}")
             }
+            if idx + 1 < targets.len() {
+                if !sleep_with_stop_slices(PREWARM_PACE_MS, stop_flag, local_stop) {
+                    return
+                }
+            }
         }
 
-        let elapsed_ms: i64 = 0
-        while elapsed_ms < PREWARM_INTERVAL_MS {
-            if should_stop_prewarm(stop_flag, local_stop) {
+        if !sleep_with_stop_slices(PREWARM_INTERVAL_MS, stop_flag, local_stop) {
+            return
+        }
+    }
+}
+
+priv fn find_newline_index(buf: std.bytes.Bytes) -> Option<u64> {
+    let view = buf.view_of()
+    for i in 0u64..view.len() {
+        if view[i] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn extract_ipc_line(bytes: [u8]) -> str {
+    let end = bytes.len()
+    while end > 0 && (bytes[end - 1] == 10u8 || bytes[end - 1] == 13u8) {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    std.text.from_utf8_lossy(bytes[0..end])
+}
+
+priv fn run_control_stdin_loop(
+    pool_ch: std.sync.Channel<freetg.carousel.DcCarouselPool>,
+    stats: Shared<Mutex<ServerStats>>,
+    stop_flag: Shared<std.sync.Atomic<bool>>,
+    stdout_lock: Shared<Mutex<()>>,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
+    let .Ok(pool) = (try pool_ch.recv()) else {
+        return
+    }
+    defer freetg.carousel.DcCarouselPool.release(move pool)
+
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    while !(stop_flag.with { f => f.load(.Acquire) }) {
+        while find_newline_index(buf) is .Some(nl) {
+            let line = extract_ipc_line(buf.view_range(0, nl))
+            buf.consume(nl + 1)
+            if freetg.config.parse_ipc_command(line) is .Some(cmd) {
+                if dispatch_ipc_command(cmd, stats, pool, stop_flag, stdout_lock) {
+                    return
+                }
+            }
+        }
+
+        if buf.len() > MAX_IPC_LINE_BYTES {
+            buf.clear()
+        }
+
+        if (stop_flag.with { f => f.load(.Acquire) }) {
+            return
+        }
+
+        match (try std.sys.Stdio.read_in(mut buf)) {
+            .Ok(0) => {
+                if buf.len() > 0 {
+                    let tail = extract_ipc_line(buf.view_of())
+                    buf.clear()
+                    if freetg.config.parse_ipc_command(tail) is .Some(cmd) {
+                        let _ = dispatch_ipc_command(cmd, stats, pool, stop_flag, stdout_lock)
+                    }
+                }
+                stop_flag.with { f => f.store(true, .Release) }
                 return
             }
-            let slept = try {
-                std.tasks.sleep(std.time.millis(PREWARM_POLL_MS))?
-                true
-            } catch {
-                std.tasks.Cancelled {} => false
+            .Ok(_) => continue,
+            .Err(e) => {
+                let retryable = match e.kind {
+                    .WouldBlock => true,
+                    .Other { code } => code == std.os.EINTR,
+                    _ => false,
+                }
+                if retryable {
+                    let slept = try {
+                        std.tasks.sleep(std.time.millis(5))?
+                        true
+                    } catch {
+                        std.tasks.Cancelled {} => false
+                    }
+                    if !slept {
+                        return
+                    }
+                } else {
+                    stop_flag.with { f => f.store(true, .Release) }
+                    return
+                }
             }
-            if !slept {
-                return
-            }
-            elapsed_ms += PREWARM_POLL_MS
         }
     }
 }
@@ -315,7 +652,10 @@ priv fn maybe_emit_stats(
     stats_interval_secs: u64,
     stats: Shared<Mutex<ServerStats>>,
     pool: freetg.carousel.DcCarouselPool,
-) needs { std.sys.Clock, std.sys.Stdio } {
+    control_mode: ControlMode,
+    stdout_lock: Shared<Mutex<()>>,
+    file_log: Shared<Mutex<Option<freetg.config.RotatingFileLog>>>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if stats_interval_secs == 0 {
         return
     }
@@ -323,8 +663,24 @@ priv fn maybe_emit_stats(
     if now_ns >= last_stats_ns + stats_interval_secs * 1_000_000_000 {
         last_stats_ns = now_ns
         let srv_snap = Shared.with_mutex(stats) { mut s => s }
-        let line = format_stats_line(srv_snap, pool.stats(), pool.active_idle_count())
-        std.sys.Stdio.eprintln(line)
+        let line = format_stats_line_with_health(
+            srv_snap,
+            pool.stats(),
+            pool.active_idle_count(),
+            pool.get_pool_health(),
+        )
+        write_file_log_line(file_log, line)
+        match control_mode {
+            .StdioJsonl => {
+                write_ipc_line(
+                    stdout_lock,
+                    freetg.config.encode_ipc_stats(build_ipc_stats_event(srv_snap, pool)),
+                )
+            }
+            .Disabled => {
+                std.sys.Stdio.eprintln(line)
+            }
+        }
     }
 }
 
@@ -401,9 +757,12 @@ priv fn run_accept_loop_polled(
     stop_flag: Shared<std.sync.Atomic<bool>>,
     max_connections: u64,
     stats_interval_secs: u64,
+    control_mode: ControlMode,
+    stdout_lock: Shared<Mutex<()>>,
+    file_log: Shared<Mutex<Option<freetg.config.RotatingFileLog>>>,
     mut accepted: u64,
     mut last_stats_ns: u64,
-) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
     defer {
         let _ = (try std.sys.Poll.close(mut poller)).is_ok()
     }
@@ -414,7 +773,15 @@ priv fn run_accept_loop_polled(
         if max_connections > 0 && accepted >= max_connections {
             return true
         }
-        maybe_emit_stats(mut last_stats_ns, stats_interval_secs, stats, pool)
+        maybe_emit_stats(
+            mut last_stats_ns,
+            stats_interval_secs,
+            stats,
+            pool,
+            control_mode,
+            stdout_lock,
+            file_log,
+        )
 
         let wait_ns = if is_sys {
             compute_poll_timeout_ns(last_stats_ns, stats_interval_secs, std.sys.Clock.now())
@@ -460,7 +827,15 @@ priv fn run_accept_loop_polled(
             }
         }
 
-        maybe_emit_stats(mut last_stats_ns, stats_interval_secs, stats, pool)
+        maybe_emit_stats(
+            mut last_stats_ns,
+            stats_interval_secs,
+            stats,
+            pool,
+            control_mode,
+            stdout_lock,
+            file_log,
+        )
 
         let need_yield = (!is_sys && !got_any) || (is_sys && ready_count > 0 && !got_any)
         if need_yield {
@@ -489,9 +864,12 @@ priv fn run_accept_loop_fallback(
     stop_flag: Shared<std.sync.Atomic<bool>>,
     max_connections: u64,
     stats_interval_secs: u64,
+    control_mode: ControlMode,
+    stdout_lock: Shared<Mutex<()>>,
+    file_log: Shared<Mutex<Option<freetg.config.RotatingFileLog>>>,
     mut accepted: u64,
     mut last_stats_ns: u64,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
     while !(stop_flag.with { f => f.load(.Acquire) }) {
         if max_connections > 0 && accepted >= max_connections {
             break
@@ -515,7 +893,15 @@ priv fn run_accept_loop_fallback(
             }
         }
 
-        maybe_emit_stats(mut last_stats_ns, stats_interval_secs, stats, pool)
+        maybe_emit_stats(
+            mut last_stats_ns,
+            stats_interval_secs,
+            stats,
+            pool,
+            control_mode,
+            stdout_lock,
+            file_log,
+        )
 
         if !got_any {
             let slept = try {
@@ -647,8 +1033,9 @@ priv fn run_post_bind_refresh_fiber(
 /// (or `max_connections` has been accepted when `max_connections > 0`).
 ///
 /// Spawns `worker_count` concurrent session fibers, an optional background idle pre-warmer
-/// fiber (`prewarm_mode`), and an optional background post-bind refresh fiber (`refresh_cfg`)
-/// inside a structured `scope` so every accepted client and socket is cleanly joined and closed
+/// fiber (`prewarm_mode`), an optional background post-bind refresh fiber (`refresh_cfg`),
+/// and an optional `--control-stdio` JSONL stdin command fiber (`control_mode`) inside a
+/// structured `scope` so every accepted client and socket is cleanly joined and closed
 /// on shutdown.
 pub fn serve_listeners(
     move listeners: Vec<std.os.Fd>,
@@ -661,6 +1048,9 @@ pub fn serve_listeners(
     stats_interval_secs: u64,
     prewarm_mode: PrewarmMode,
     refresh_cfg: RefreshConfig,
+    control_mode: ControlMode,
+    stdout_lock: Shared<Mutex<()>>,
+    file_log: Shared<Mutex<Option<freetg.config.RotatingFileLog>>>,
 ) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer } {
     defer Vec.drain_with(move listeners) { move fd => std.sys.Net.close_quiet(move fd) }
     let workers = if worker_count == 0 {
@@ -700,10 +1090,27 @@ pub fn serve_listeners(
         }
     }
 
+    let ipc_pool_ch = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+    defer std.sync.Channel.close_drain(move ipc_pool_ch) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+    let start_ipc = control_mode == .StdioJsonl
+    if start_ipc {
+        let ip_share = freetg.carousel.DcCarouselPool.share(pool)
+        match ipc_pool_ch.try_send(move ip_share) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => freetg.carousel.DcCarouselPool.release(move item),
+        }
+    }
+
     let stats_handle = Shared.share(stats)
     defer Shared.release_mutex(move stats_handle)
+    let ipc_stats_handle = Shared.share(stats)
+    defer Shared.release_mutex(move ipc_stats_handle)
     let prewarm_stop_flag = Shared.share(stop_flag)
     defer Shared.release_atomic(move prewarm_stop_flag)
+    let ipc_stop_flag = Shared.share(stop_flag)
+    defer Shared.release_atomic(move ipc_stop_flag)
+    let ipc_stdout_lock = Shared.share(stdout_lock)
+    defer Shared.release_mutex(move ipc_stdout_lock)
 
     let accepted: u64 = 0
     let last_stats_ns = std.sys.Clock.now()
@@ -724,6 +1131,11 @@ pub fn serve_listeners(
             let rt = fork { run_post_bind_refresh_fiber(refresh_pool_ch, refresh_cache_path, refresh_ua) }
             Vec.push_linear(mut refresh_tasks, move rt)
         }
+        let ipc_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if start_ipc {
+            let it = fork { run_control_stdin_loop(ipc_pool_ch, ipc_stats_handle, ipc_stop_flag, ipc_stdout_lock) }
+            Vec.push_linear(mut ipc_tasks, move it)
+        }
 
         let need_fallback = match move open_listener_poller(listeners) {
             .Some(poller) => !run_accept_loop_polled(
@@ -735,6 +1147,9 @@ pub fn serve_listeners(
                 stop_flag,
                 max_connections,
                 stats_interval_secs,
+                control_mode,
+                stdout_lock,
+                file_log,
                 mut accepted,
                 mut last_stats_ns,
             ),
@@ -749,12 +1164,16 @@ pub fn serve_listeners(
                 stop_flag,
                 max_connections,
                 stats_interval_secs,
+                control_mode,
+                stdout_lock,
+                file_log,
                 mut accepted,
                 mut last_stats_ns,
             )
         }
 
         prewarm_stop.store(true, .Release)
+        Vec.drain_with(move ipc_tasks) { move t => std.tasks.Task.cancel(move t) }
         Vec.drain_with(move refresh_tasks) { move t => std.tasks.Task.cancel(move t) }
         Vec.drain_with(move prewarm_tasks) { move t => std.tasks.Task.cancel(move t) }
         std.sync.Channel.close(jobs_ch)

@@ -251,7 +251,11 @@ test "proxy_e2e_tcp_mtproto_streaming_roundtrip_and_bad_handshake" {
                     if (try l_box.recv()) is .Ok(ls) {
                         if (try pool_box.recv()) is .Ok(p) {
                             defer freetg.carousel.DcCarouselPool.release(move p)
-                            serve_listeners(move ls, secret, p, stats, stop_flag, 4, 2, 0, .Disabled, .Disabled)
+                            let out_lock = Shared.new_mutex(())
+                            defer Shared.release_mutex(move out_lock)
+                            let flog = Shared.new_mutex(Option.None<freetg.config.RotatingFileLog>)
+                            defer Shared.release_mutex(move flog)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 4, 2, 0, .Disabled, .Disabled, .Disabled, out_lock, flog)
                         } else {
                             Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
                         }
@@ -877,7 +881,11 @@ test "proxy_background_prewarmer_populates_idle_pool" {
                     if (try l_box.recv()) is .Ok(ls) {
                         if (try pool_box.recv()) is .Ok(p) {
                             defer freetg.carousel.DcCarouselPool.release(move p)
-                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 0, 0, .Enabled, .Disabled)
+                            let out_lock = Shared.new_mutex(())
+                            defer Shared.release_mutex(move out_lock)
+                            let flog = Shared.new_mutex(Option.None<freetg.config.RotatingFileLog>)
+                            defer Shared.release_mutex(move flog)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 0, 0, .Enabled, .Disabled, .Disabled, out_lock, flog)
                         } else {
                             Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
                         }
@@ -1060,7 +1068,11 @@ test "proxy_poll_accept_loop_multi_listener_and_stop_flag" {
                     if (try l_box.recv()) is .Ok(ls) {
                         if (try pool_box.recv()) is .Ok(p) {
                             defer freetg.carousel.DcCarouselPool.release(move p)
-                            serve_listeners(move ls, secret, p, stats, stop_flag, 4, 0, 0, .Disabled, .Disabled)
+                            let out_lock = Shared.new_mutex(())
+                            defer Shared.release_mutex(move out_lock)
+                            let flog = Shared.new_mutex(Option.None<freetg.config.RotatingFileLog>)
+                            defer Shared.release_mutex(move flog)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 4, 0, 0, .Disabled, .Disabled, .Disabled, out_lock, flog)
                         } else {
                             Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
                         }
@@ -1160,7 +1172,11 @@ test "proxy_poll_open_failure_falls_back_cleanly" {
                     if (try l_box.recv()) is .Ok(ls) {
                         if (try pool_box.recv()) is .Ok(p) {
                             defer freetg.carousel.DcCarouselPool.release(move p)
-                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 0, 0, .Disabled, .Disabled)
+                            let out_lock = Shared.new_mutex(())
+                            defer Shared.release_mutex(move out_lock)
+                            let flog = Shared.new_mutex(Option.None<freetg.config.RotatingFileLog>)
+                            defer Shared.release_mutex(move flog)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 0, 0, .Disabled, .Disabled, .Disabled, out_lock, flog)
                         } else {
                             Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
                         }
@@ -1276,7 +1292,11 @@ test "proxy_connections_dropped_accounting_and_stats_format" {
                     if (try l_box.recv()) is .Ok(ls) {
                         if (try pool_box.recv()) is .Ok(p) {
                             defer freetg.carousel.DcCarouselPool.release(move p)
-                            serve_listeners(move ls, secret, p, stats, stop_flag, 1, 0, 0, .Disabled, .Disabled)
+                            let out_lock = Shared.new_mutex(())
+                            defer Shared.release_mutex(move out_lock)
+                            let flog = Shared.new_mutex(Option.None<freetg.config.RotatingFileLog>)
+                            defer Shared.release_mutex(move flog)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 1, 0, 0, .Disabled, .Disabled, .Disabled, out_lock, flog)
                         } else {
                             Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
                         }
@@ -1403,7 +1423,11 @@ test "proxy_prewarmer_uses_prewarm_targets_skips_full_buckets" {
                     if (try l_box.recv()) is .Ok(ls) {
                         if (try pool_box.recv()) is .Ok(p) {
                             defer freetg.carousel.DcCarouselPool.release(move p)
-                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 0, 0, .Enabled, .Disabled)
+                            let out_lock = Shared.new_mutex(())
+                            defer Shared.release_mutex(move out_lock)
+                            let flog = Shared.new_mutex(Option.None<freetg.config.RotatingFileLog>)
+                            defer Shared.release_mutex(move flog)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 0, 0, .Enabled, .Disabled, .Disabled, out_lock, flog)
                         } else {
                             Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
                         }
@@ -2499,8 +2523,420 @@ test "proxy_cache_hydrate_persist_and_post_bind_refresh_in_simhost" {
         assert worker_pool.get_pool_health().endpoints_total == 15
 
         let refresh_cache = freetg.config.carousel_cache_path("/app/FreeTG/refreshed")
-        run_post_bind_refresh(worker_pool, .Some(refresh_cache.clone()), "FreeTG-BloodCore/0.4.0")
+        run_post_bind_refresh(worker_pool, .Some(refresh_cache.clone()), "FreeTG-BloodCore/0.5.0")
         assert worker_pool.get_pool_health().endpoints_total == 17
         assert (try std.sys.Fs.exists(refresh_cache)).ok() == .Some(true)
+    } }
+}
+
+priv layer CaptureStdio(
+    input_chunks: Shared<Mutex<Vec<str>>>,
+    out_buf: Shared<Mutex<Vec<str>>>,
+    err_buf: Shared<Mutex<Vec<str>>>,
+): std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let next_opt: Option<str> = Shared.with_mutex(input_chunks) { mut q =>
+            if q.is_empty() {
+                .None
+            } else {
+                let first = q[0].clone()
+                let rest: Vec<str> = []
+                for i in 1u64..q.len() {
+                    rest.push(q[i].clone())
+                }
+                q = rest
+                .Some(first)
+            }
+        }
+        match next_opt {
+            .Some(chunk) => {
+                into.push_str(chunk)
+                chunk.len()
+            }
+            .None => 0,
+        }
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let s = std.text.from_utf8_lossy(bytes)
+        Shared.with_mutex(out_buf) { mut out => out.push(s) }
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        let s = std.text.from_utf8_lossy(bytes)
+        Shared.with_mutex(err_buf) { mut err => err.push(s) }
+    }
+    fn eprintln(s: str) {
+        Shared.with_mutex(err_buf) { mut err => err.push(s.clone()) }
+    }
+    fn is_tty(fd: i32) -> bool {
+        let _ = fd
+        false
+    }
+}
+
+test "proxy_format_stats_line_with_health_appends_rtt_and_route" {
+    let srv = ServerStats {
+        connections_active: 1,
+        connections_total: 4,
+        connections_bad: 0,
+        connections_dropped: 0,
+    }
+    let ps = freetg.carousel.CarouselStats {
+        requests_ok: 12,
+        bytes_tx: 1024,
+        bytes_rx: 4096,
+    }
+    let h_none = freetg.carousel.PoolHealth {
+        domains_healthy: 19,
+        domains_total: 19,
+        endpoints_healthy: 15,
+        endpoints_total: 15,
+        has_custom_worker: false,
+        workers_healthy: 0,
+        workers_total: 0,
+        workers_429: 0,
+        network_state: .Ok,
+        last_rtt_ms: .None,
+        last_dc: .None,
+        last_route: .None,
+    }
+    assert format_stats_line_with_health(srv, ps, 2, h_none) == format_stats_line(srv, ps, 2)
+
+    let h_both = freetg.carousel.PoolHealth {
+        domains_healthy: 19,
+        domains_total: 19,
+        endpoints_healthy: 15,
+        endpoints_total: 15,
+        has_custom_worker: false,
+        workers_healthy: 0,
+        workers_total: 0,
+        workers_429: 0,
+        network_state: .Ok,
+        last_rtt_ms: .Some(47),
+        last_dc: .Some(2),
+        last_route: .TgDirect,
+    }
+    let line_both = format_stats_line_with_health(srv, ps, 2, h_both)
+    assert line_both.ends_with(" | rtt=47ms route=tg_direct")
+
+    let h_route_only = freetg.carousel.PoolHealth {
+        domains_healthy: 19,
+        domains_total: 19,
+        endpoints_healthy: 15,
+        endpoints_total: 15,
+        has_custom_worker: true,
+        workers_healthy: 1,
+        workers_total: 1,
+        workers_429: 0,
+        network_state: .Degraded,
+        last_rtt_ms: .None,
+        last_dc: .Some(4),
+        last_route: .Worker,
+    }
+    let line_route = format_stats_line_with_health(srv, ps, 1, h_route_only)
+    assert line_route.ends_with(" | route=worker")
+    assert !line_route.contains("rtt=")
+}
+
+test "proxy_ipc_build_stats_and_dispatch_all_commands" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(701)
+        let roots = Shared.new(tls.TrustStore.new())
+        let pool = freetg.carousel.DcCarouselPool.new(
+            freetg.carousel.CarouselConfig {
+                worker_domain: "my.workers.dev",
+                pool_size: 2,
+                frag_tls: true,
+                frag_strategy: .SniSplit,
+            },
+            move roots,
+        )
+        defer freetg.carousel.DcCarouselPool.close(move pool)
+
+        pool.record_live_rtt(85_000_000, .Some(2))
+        pool.record_traffic(true, 1, 2048, 8192)
+        // Cool down an endpoint so Resume visibly clears it.
+        pool.mark_endpoint_failed(
+            freetg.carousel.Endpoint { ip: freetg.carousel.CF_ANYCAST_IPS[0].clone(), port: 443 },
+            .EndpointDead,
+        )
+        assert pool.get_pool_health().endpoints_healthy == 14
+
+        let stats = Shared.new_mutex(ServerStats {
+            connections_active: 3,
+            connections_total: 9,
+            connections_bad: 1,
+            connections_dropped: 2,
+        })
+        defer Shared.release_mutex(move stats)
+        let stop_flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop_flag)
+        let stdout_lock = Shared.new_mutex(())
+        defer Shared.release_mutex(move stdout_lock)
+
+        let snap_ev = build_ipc_stats_event(Shared.with_mutex(stats) { mut s => s }, pool)
+        assert snap_ev.event == "stats"
+        assert snap_ev.active_conns == 3 && snap_ev.total_conns == 9 && snap_ev.bad_conns == 1 && snap_ev.dropped_conns == 2
+        assert snap_ev.reqs_ok == 1 && snap_ev.reqs_retried == 1 && snap_ev.bytes_tx == 2048 && snap_ev.bytes_rx == 8192
+        assert snap_ev.has_custom_worker && snap_ev.workers_total == 1
+        assert snap_ev.network_state == "ok"
+        assert snap_ev.last_rtt_ms == .Some(85)
+        assert snap_ev.last_dc == .Some(2)
+        assert snap_ev.last_route == "none"
+        assert snap_ev.frag_tls && snap_ev.frag_strategy == "sni" && !snap_ev.prefer_port80_cf
+
+        let in_chunks = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move in_chunks)
+        let out_lines = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move out_lines)
+        let err_lines = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move err_lines)
+
+        let empty_up = std.sync.Channel.new<StagedUpstream>(1)
+        defer std.sync.Channel.close_drain(move empty_up) { move s => staged_close(move s) }
+        let dial_counters = Shared.new_mutex(DialCounters {})
+        defer Shared.release_mutex(move dial_counters)
+
+        provide {
+            CaptureStdio(in_chunks, out_lines, err_lines),
+            ChannelUpstreamDialer(empty_up, 1, dial_counters),
+        } {
+            // 1. Resume -> clears cooldowns, emits ack + stats
+            let stop1 = dispatch_ipc_command(.Resume, stats, pool, stop_flag, stdout_lock)
+            assert !stop1
+            assert pool.get_pool_health().endpoints_healthy == 15
+
+            // 2. GetStats -> emits stats
+            let stop2 = dispatch_ipc_command(.GetStats, stats, pool, stop_flag, stdout_lock)
+            assert !stop2
+
+            // 3. SetBypass -> updates live bypass settings, emits ack + stats
+            let stop3 = dispatch_ipc_command(
+                .SetBypass {
+                    frag_tls: true,
+                    frag_strategy: "record2",
+                    prefer_port80_cf: true,
+                },
+                stats,
+                pool,
+                stop_flag,
+                stdout_lock,
+            )
+            assert !stop3
+            let cfg_after = pool.config()
+            assert cfg_after.frag_tls && cfg_after.frag_strategy == .RecordSplit2 && cfg_after.prefer_port80_cf
+
+            // 4. ProbeDeep -> emits probe_result with correlated id
+            let stop4 = dispatch_ipc_command(
+                .ProbeDeep { id: "p42", dc: 2, target_bytes: 1024 },
+                stats,
+                pool,
+                stop_flag,
+                stdout_lock,
+            )
+            assert !stop4
+
+            // 5. Shutdown -> emits ack, sets stop_flag = true, returns true
+            let stop5 = dispatch_ipc_command(.Shutdown, stats, pool, stop_flag, stdout_lock)
+            assert stop5
+            assert stop_flag.with { f => f.load(.Acquire) }
+        }
+
+        let emitted = Shared.with_mutex(out_lines) { mut v => v.clone() }
+        // Expected order: ack(resume), stats, stats, ack(set_bypass), stats, probe_result(p42), ack(shutdown)
+        assert emitted.len() == 7
+        assert emitted[0].contains("\"event\":\"ack\"") && emitted[0].contains("\"cmd\":\"resume\"") && emitted[0].ends_with("\n")
+        assert emitted[1].contains("\"event\":\"stats\"") && emitted[1].ends_with("\n")
+        assert emitted[2].contains("\"event\":\"stats\"") && emitted[2].contains("\"active_conns\":3")
+        assert emitted[3].contains("\"event\":\"ack\"") && emitted[3].contains("\"cmd\":\"set_bypass\"")
+        assert emitted[4].contains("\"event\":\"stats\"") && emitted[4].contains("\"frag_strategy\":\"record2\"") && emitted[4].contains("\"prefer_port80_cf\":true")
+        assert emitted[5].contains("\"event\":\"probe_result\"") && emitted[5].contains("\"id\":\"p42\"") && emitted[5].contains("\"ok\":false")
+        assert emitted[6].contains("\"event\":\"ack\"") && emitted[6].contains("\"cmd\":\"shutdown\"") && emitted[6].contains("\"ok\":true")
+    } }
+}
+
+test "proxy_serve_listeners_control_stdio_and_rotating_proxy_log_in_simhost" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        std.sys.Dns.Memory,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(702)
+        let raw_secret = "0123456789abcdef0123456789abcdef"
+        let secret = freetg.crypto.normalize_secret(raw_secret)?
+
+        let (listener_fd, _) = bind_listener_with_retry("127.0.0.1", 0)?
+        let listeners = Vec.new_linear<std.os.Fd>()
+        Vec.push_linear(mut listeners, move listener_fd)
+
+        let roots = Shared.new(tls.TrustStore.new())
+        let pool = freetg.carousel.DcCarouselPool.new(
+            freetg.carousel.CarouselConfig { pool_size: 0 },
+            move roots,
+        )
+        defer freetg.carousel.DcCarouselPool.close(move pool)
+        pool.record_live_rtt(33_000_000, .Some(2))
+
+        let stats = Shared.new_mutex(ServerStats {})
+        defer Shared.release_mutex(move stats)
+        let stop_flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop_flag)
+        let stdout_lock = Shared.new_mutex(())
+        defer Shared.release_mutex(move stdout_lock)
+
+        let log_path = freetg.config.log_file_path("/logs/freetg")
+        let file_log = Shared.new_mutex(Option.Some(freetg.config.RotatingFileLog.new(
+            log_path.clone(),
+            1,
+            raw_secret,
+        )))
+        defer Shared.release_mutex(move file_log)
+
+        // Write a startup line containing the secret to prove redaction on disk.
+        write_file_log_line(
+            file_log,
+            "[server] started link=tg://proxy?server=127.0.0.1&port=1080&secret=dd$raw_secret",
+        )
+
+        // Feed split JSONL commands over stdin (first command split across 2 chunks, CRLF, then shutdown).
+        let in_chunks = Shared.new_mutex<Vec<str>>([
+            "{\"cmd\":\"set_",
+            "bypass\",\"frag_tls\":true,\"frag_strategy\":\"multicut\",\"prefer_port80_cf\":false}\r\n{\"cmd\":\"stats\"}\n",
+        ])
+        defer Shared.release_mutex(move in_chunks)
+        let out_lines = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move out_lines)
+        let err_lines = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move err_lines)
+
+        let up_ch = std.sync.Channel.new<StagedUpstream>(1)
+        defer std.sync.Channel.close_drain(move up_ch) { move s => staged_close(move s) }
+        let dial_counters = Shared.new_mutex(DialCounters {})
+        defer Shared.release_mutex(move dial_counters)
+
+        let l_box = std.sync.Channel.new<Vec<std.os.Fd>>(1)
+        defer std.sync.Channel.close_drain(move l_box) { move v =>
+            Vec.drain_with(move v) { move f => std.sys.Net.close_quiet(move f) }
+        }
+        match l_box.try_send(move listeners) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => Vec.drain_with(move item) { move f => std.sys.Net.close_quiet(move f) },
+        }
+        let p_box = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+        defer std.sync.Channel.close_drain(move p_box) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+        send_pool_chan(p_box, freetg.carousel.DcCarouselPool.share(pool))
+
+        // Phase 1: Test periodic stats writing to RotatingFileLog under SimHost (control_mode=.Disabled, stats_interval=1s).
+        let (l_log, _) = bind_listener_with_retry("127.0.0.1", 0)?
+        let log_listeners = Vec.new_linear<std.os.Fd>()
+        Vec.push_linear(mut log_listeners, move l_log)
+        let l_log_box = std.sync.Channel.new<Vec<std.os.Fd>>(1)
+        defer std.sync.Channel.close_drain(move l_log_box) { move v =>
+            Vec.drain_with(move v) { move f => std.sys.Net.close_quiet(move f) }
+        }
+        match l_log_box.try_send(move log_listeners) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => Vec.drain_with(move item) { move f => std.sys.Net.close_quiet(move f) },
+        }
+        let p_log_box = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+        defer std.sync.Channel.close_drain(move p_log_box) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+        send_pool_chan(p_log_box, freetg.carousel.DcCarouselPool.share(pool))
+
+        let stop_log = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop_log)
+
+        provide {
+            CaptureStdio(in_chunks, out_lines, err_lines),
+            ChannelUpstreamDialer(up_ch, 1, dial_counters),
+        } {
+            // Run periodic stats loop for >1s simulated clock to emit periodic stats to proxy.log.
+            scope {
+                let t_log_srv = fork {
+                    if (try l_log_box.recv()) is .Ok(ls) {
+                        if (try p_log_box.recv()) is .Ok(p) {
+                            defer freetg.carousel.DcCarouselPool.release(move p)
+                            serve_listeners(
+                                move ls,
+                                secret,
+                                p,
+                                stats,
+                                stop_log,
+                                1,
+                                0,
+                                1,
+                                .Disabled,
+                                .Disabled,
+                                .Disabled,
+                                stdout_lock,
+                                file_log,
+                            )
+                        } else {
+                            Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
+                        }
+                    }
+                }
+                let _ = try std.tasks.sleep(std.time.millis(1_150))
+                stop_log.with { f => f.store(true, .Release) }
+                std.tasks.Task.join_ok(move t_log_srv)
+            }
+
+            // Phase 2: Run serve_listeners in StdioJsonl mode; stdin delivers set_bypass + stats + EOF -> clean exit!
+            scope {
+                let t_ipc_srv = fork {
+                    if (try l_box.recv()) is .Ok(ls) {
+                        if (try p_box.recv()) is .Ok(p) {
+                            defer freetg.carousel.DcCarouselPool.release(move p)
+                            serve_listeners(
+                                move ls,
+                                secret,
+                                p,
+                                stats,
+                                stop_flag,
+                                1,
+                                0,
+                                0,
+                                .Disabled,
+                                .Disabled,
+                                .StdioJsonl,
+                                stdout_lock,
+                                file_log,
+                            )
+                        } else {
+                            Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
+                        }
+                    }
+                }
+                std.tasks.Task.join_ok(move t_ipc_srv)
+            }
+        }
+
+        // Verify StdioJsonl updated bypass strategy, emitted ack + stats + stats, and exited cleanly on EOF.
+        assert stop_flag.with { f => f.load(.Acquire) }
+        assert pool.config().frag_tls && pool.config().frag_strategy == .MultiCutSni
+        let emitted = Shared.with_mutex(out_lines) { mut v => v.clone() }
+        assert emitted.len() == 3
+        assert emitted[0].contains("\"event\":\"ack\"") && emitted[0].contains("\"cmd\":\"set_bypass\"")
+        assert emitted[1].contains("\"event\":\"stats\"") && emitted[1].contains("\"frag_strategy\":\"multicut\"")
+        assert emitted[2].contains("\"event\":\"stats\"") && emitted[2].contains("\"last_rtt_ms\":33")
+
+        // Verify proxy.log exists under SimHost, contains redacted secret and periodic rtt stats!
+        let log_text = std.sys.Fs.read_text(log_path)?
+        assert !log_text.contains(raw_secret)
+        assert log_text.contains("secret=<REDACTED>")
+        assert log_text.contains("stats: active=")
+        assert log_text.contains("rtt=33ms")
     } }
 }
