@@ -1,0 +1,786 @@
+/// Carousel configuration, Cloudflare/Telegram pools, Flowseal domain decoder,
+/// 3-state failure classifier, and isolated cooldown / EWMA RTT state.
+namespace freetg.carousel
+
+/// Default pre-warmed WebSocket count per active DC bucket.
+pub const DEFAULT_POOL_SIZE_PER_DC: u64 = 3
+
+/// Max age for idle pre-warmed WebSockets (45 s).
+pub const MAX_IDLE_STREAM_AGE_NS: u64 = 45_000_000_000
+
+/// Connect timeouts in milliseconds (matching `freetg/carousel.py`).
+pub const CONNECT_TIMEOUT_MS: u64 = 3_000
+pub const DIRECT_WS_CONNECT_TIMEOUT_MS: u64 = 1_500
+pub const CF_PUBLIC_ATTEMPT_TIMEOUT_MS: u64 = 1_800
+
+/// Stagger delay before launching Arm 2 in 2-Arm Happy Eyeballs (350 ms).
+pub const HAPPY_EYEBALLS_STAGGER_MS: i64 = 350
+
+/// Cooldown durations in nanoseconds.
+pub const DIRECT_WS_COOLDOWN_NS: u64 = 600_000_000_000
+pub const ENDPOINT_COOLDOWN_NS: u64 = 30_000_000_000
+pub const CF_DOMAIN_COOLDOWN_NS: u64 = 180_000_000_000
+
+/// Mid-stream byte threshold below which a Direct TG WS drop triggers 10-minute cooldown (24 KiB).
+pub const DIRECT_WS_FREEZE_THRESHOLD: u64 = 24_576
+
+/// Built-in pool of 15 Cloudflare Anycast IPs (exact parity with `freetg/carousel.py`).
+pub const CF_ANYCAST_IPS: [str; 15] = [
+    "141.101.120.15",
+    "162.159.140.229",
+    "162.159.136.234",
+    "104.27.192.10",
+    "104.26.10.228",
+    "104.24.10.20",
+    "104.18.26.120",
+    "104.17.148.22",
+    "104.17.112.188",
+    "141.101.90.96",
+    "162.159.152.4",
+    "162.159.135.42",
+    "188.114.96.3",
+    "188.114.97.3",
+    "172.67.206.124",
+]
+
+/// Built-in fallback list of 19 public Cloudflare proxy domains (excluding `pclead.co.uk`).
+pub const CF_FALLBACK_DOMAINS: [str; 19] = [
+    "lovetrue.co.uk",
+    "offshor.co.uk",
+    "cakeisalie.co.uk",
+    "noskomnadzor.co.uk",
+    "sorokdva.co.uk",
+    "pyatdesyatdva.co.uk",
+    "kartoshka.co.uk",
+    "sorokodin.co.uk",
+    "pyatdesyatodin.co.uk",
+    "notelega.co.uk",
+    "ebally.co.uk",
+    "nebally.co.uk",
+    "havegreatday.co.uk",
+    "pomogite.co.uk",
+    "fixtelega.co.uk",
+    "sadnews.co.uk",
+    "onedaychamp.co.uk",
+    "stopblocking.co.uk",
+    "nothingthere.co.uk",
+]
+
+/// Returns `true` if a public CF domain is blocklisted.
+pub fn is_blocked_public_domain(domain: str) -> bool {
+    std.text.eq_ignore_ascii_case(domain.trim(), "pclead.co.uk")
+}
+
+/// Resolves default Telegram DC IPv4 target for `dc` (production or test DC).
+pub fn resolve_dc_ip(dc: u16, is_test_dc: bool) -> str {
+    if is_test_dc {
+        match dc {
+            1 => "149.154.175.10",
+            2 => "149.154.167.40",
+            3 => "149.154.175.117",
+            _ => "149.154.167.51",
+        }
+    } else {
+        match dc {
+            1 => "149.154.175.50",
+            2 => "149.154.167.51",
+            3 => "149.154.175.100",
+            4 => "149.154.167.91",
+            5 => "149.154.171.5",
+            203 => "91.105.192.100",
+            _ => "149.154.167.51",
+        }
+    }
+}
+
+/// Returns the Direct Telegram WebSocket gateway IP for supported DCs (`DC2` and `DC4`).
+pub fn tg_direct_ws_ip(dc: u16) -> Option<str> {
+    if dc == 2 || dc == 4 {
+        .Some("149.154.167.220")
+    } else {
+        .None
+    }
+}
+
+/// Returns the Direct Telegram WebSocket SNI/Host (`kws{dc}.web.telegram.org` or `kws{dc}-1.web.telegram.org` for media).
+pub fn tg_direct_ws_host(dc: u16, is_media: bool) -> str {
+    if is_media {
+        "kws$dc-1.web.telegram.org"
+    } else {
+        "kws$dc.web.telegram.org"
+    }
+}
+
+/// Returns `true` if `dc` is routed through the public CF proxy pool.
+pub fn is_cf_public_dc(dc: u16, is_test_dc: bool) -> bool {
+    !is_test_dc && (dc == 1 || dc == 2 || dc == 3 || dc == 4 || dc == 5 || dc == 203)
+}
+
+/// Decodes one line from Flowseal's `cfproxy-domains.txt` (Caesar-shifted `.com` -> `.co.uk`,
+/// or a plain hostname), returning `.None` for comments, malformed entries, or blocked domains.
+pub fn decode_cfproxy_entry(entry: str) -> Option<str> {
+    let s = std.text.ascii_lower_str(entry.trim())
+    if s.is_empty() || s.starts_with("#") || !s.contains(".") {
+        return .None
+    }
+    let decoded = if s.ends_with(".com") && s.len() > 4 {
+        let prefix_len = s.len() - 4
+        let alpha_count: u64 = 0
+        for i in 0u64..prefix_len {
+            let b = s.byte(i)
+            if b >= 'a' && b <= 'z' {
+                alpha_count += 1
+            }
+        }
+        if alpha_count > 0 {
+            let shift: u8 = (alpha_count % 26).to_u8()
+            let out = std.bytes.Bytes.with_capacity(prefix_len + 6)
+            for i in 0u64..prefix_len {
+                let b = s.byte(i)
+                if b >= 'a' && b <= 'z' {
+                    let pos = b - 'a'
+                    let shifted = (pos + 26 - shift) % 26
+                    out.push_byte('a' + shifted)
+                } else {
+                    out.push_byte(b)
+                }
+            }
+            out.push_str(".co.uk")
+            out.to_str() ?? ""
+        } else {
+            s
+        }
+    } else {
+        s
+    }
+    if decoded.is_empty() || is_blocked_public_domain(decoded) {
+        return .None
+    }
+    .Some(decoded)
+}
+
+/// Parses one or more comma/semicolon/whitespace-separated custom Cloudflare Worker domains,
+/// stripping schemes (`http://`/`https://`), paths, trailing dots, and case-insensitive duplicates.
+pub fn parse_worker_domains(raw: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let len = raw.len()
+    let i: u64 = 0
+    while i < len {
+        // Skip separators
+        while i < len {
+            let b = raw.byte(i)
+            if b == ',' || b == ';' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                i += 1
+            } else {
+                break
+            }
+        }
+        let start = i
+        while i < len {
+            let b = raw.byte(i)
+            if b == ',' || b == ';' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                break
+            }
+            i += 1
+        }
+        if i <= start {
+            continue
+        }
+        let tok = raw[start..i].clone()
+        let low_tok = std.text.ascii_lower_str(tok)
+        let after_scheme = if low_tok.starts_with("https://") {
+            tok[8..tok.len()].clone()
+        } else if low_tok.starts_with("http://") {
+            tok[7..tok.len()].clone()
+        } else {
+            tok
+        }
+        let slash = std.bytes.find_byte(after_scheme, 0, after_scheme.len(), '/')
+        let host_part = after_scheme[0..slash].trim()
+        let end = host_part.len()
+        while end > 0 && host_part.byte(end - 1) == '.' {
+            end -= 1
+        }
+        let dom = host_part[0..end].clone()
+        if dom.is_empty() || !dom.contains(".") {
+            continue
+        }
+        let key = std.text.ascii_lower_str(dom)
+        if !seen.contains(key) {
+            seen.insert(move key)
+            result.push(dom)
+        }
+    }
+    result
+}
+
+/// Normalizes a user-provided Worker domain list into canonical `", "` separated form.
+pub fn sanitize_worker_domain(raw: str) -> str {
+    std.text.join(parse_worker_domains(raw), ", ")
+}
+
+priv fn is_all_ascii_digits(s: view str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Strips a `kws<dc>` or `kws<dc>-1` subdomain prefix to isolate the base public CF domain.
+pub fn strip_kws_subdomain(host: str) -> str {
+    let h = std.text.ascii_lower_str(host.trim())
+    let dot = std.bytes.find_byte(h, 0, h.len(), '.')
+    if dot == h.len() {
+        return h
+    }
+    let prefix: view str = h[0..dot]
+    if prefix.starts_with("kws") && prefix.len() > 3 {
+        let after_kws: view str = prefix[3..prefix.len()]
+        let digits: view str = if after_kws.ends_with("-1") && after_kws.len() > 2 {
+            after_kws[0..after_kws.len() - 2]
+        } else {
+            after_kws
+        }
+        if is_all_ascii_digits(digits) {
+            return h[dot + 1..h.len()].clone()
+        }
+    }
+    h
+}
+
+/// Three-state failure classifier matching `freetg/carousel.py:classify_connect_failure` and `_is_cf_domain_error`.
+@derive(Copy, Eq, Show)
+pub enum ConnectFailureClass {
+    LocalOffline,
+    DomainOrSni,
+    EndpointDead,
+}
+
+priv fn is_local_offline_errno(code: i32) -> bool {
+    code == 10050       // WSAENETDOWN
+        || code == 10051 // WSAENETUNREACH
+        || code == 10065 // WSAEHOSTUNREACH
+        || code == 11001 // WSAHOST_NOT_FOUND
+        || code == 11002 // WSATRY_AGAIN
+        || code == 101   // ENETUNREACH (Linux)
+        || code == 113   // EHOSTUNREACH (Linux)
+        || code == 50    // ENETDOWN (macOS)
+        || code == 51    // ENETUNREACH (macOS)
+        || code == 65    // EHOSTUNREACH (macOS)
+        || code == -2    // EAI_NONAME
+        || code == -3    // EAI_AGAIN
+}
+
+priv fn is_sni_reset_errno(code: i32) -> bool {
+    code == 64          // ERROR_NETNAME_DELETED (Windows)
+        || code == 10054 // WSAECONNRESET
+        || code == 10053 // WSAECONNABORTED
+        || code == 104   // ECONNRESET (Linux)
+        || code == 54    // ECONNRESET (macOS)
+}
+
+/// Classifies a `TransportError` into `LocalOffline`, `DomainOrSni`, or `EndpointDead`.
+pub fn classify_transport_error(err: freetg.transport.TransportError) -> ConnectFailureClass {
+    match err {
+        .Io { kind, .. } => {
+            match kind {
+                .Other { code } => {
+                    if is_local_offline_errno(code) {
+                        .LocalOffline
+                    } else if is_sni_reset_errno(code) {
+                        .DomainOrSni
+                    } else {
+                        .EndpointDead
+                    }
+                }
+                _ => .EndpointDead,
+            }
+        }
+        .RateLimited
+        | .HttpRejected { .. }
+        | .Tls { .. }
+        | .WsAcceptMismatch
+        | .HttpHeaderTooLarge
+        | .HttpMalformed { .. } => .DomainOrSni,
+        _ => .EndpointDead,
+    }
+}
+
+/// Returns `true` if `err` represents a connection or I/O timeout.
+pub fn is_timeout_error(err: freetg.transport.TransportError) -> bool {
+    err is .Io { kind: .TimedOut, .. }
+}
+
+/// Three-state pool network health indicator (`Ok`, `Offline`, `Degraded`).
+@derive(Copy, Eq, Show)
+pub enum NetworkState {
+    Ok,
+    Offline,
+    Degraded,
+}
+
+/// Last successful upstream transport tier.
+@derive(Copy, Eq, Show)
+pub enum RouteKind {
+    None,
+    TgDirect,
+    CfPool,
+    Worker,
+}
+
+/// Remote `(ip, port)` pair used as key in endpoint cooldown and RTT maps.
+@derive(Eq, Hash, Show)
+pub struct Endpoint {
+    pub ip: str
+    pub port: u16
+}
+
+/// Cumulative runtime counters for the carousel pool.
+@derive(Copy, Eq, Show)
+pub struct CarouselStats {
+    pub sockets_opened: u64 = 0
+    pub sockets_rotated: u64 = 0
+    pub sockets_failed: u64 = 0
+    pub requests_ok: u64 = 0
+    pub requests_retried: u64 = 0
+    pub requests_failed: u64 = 0
+    pub bytes_tx: u64 = 0
+    pub bytes_rx: u64 = 0
+}
+
+/// Target Telegram datacenter bucket `(dc, is_test_dc, is_media)` for carousel routing and idle pooling.
+@derive(Copy, Eq, Hash, Show)
+pub struct DcTarget {
+    pub dc: u16
+    pub is_test_dc: bool = false
+    pub is_media: bool = false
+}
+
+/// Outcome of a TLS connection attempt for streak tracking without blind Port 80 auto-promotion.
+@derive(Copy, Eq, Show)
+pub enum TlsAttemptResult {
+    Ok,
+    TimedOut,
+    OtherError,
+}
+
+/// Live telemetry snapshot for status reporting and UI integration.
+@derive(Eq, Show)
+pub struct PoolHealth {
+    pub domains_healthy: u64
+    pub domains_total: u64
+    pub endpoints_healthy: u64
+    pub endpoints_total: u64
+    pub has_custom_worker: bool
+    pub workers_healthy: u64
+    pub workers_total: u64
+    pub workers_429: u64
+    pub network_state: NetworkState
+    pub last_rtt_ms: Option<u64>
+    pub last_dc: Option<u16>
+    pub last_route: RouteKind
+}
+
+/// Configuration for `DcCarouselPool`.
+@derive(Eq, Show)
+pub struct CarouselConfig {
+    pub worker_domain: str = ""
+    pub pool_size: u64 = DEFAULT_POOL_SIZE_PER_DC
+    pub frag_tls: bool = false
+    pub prefer_port80_cf: bool = false
+    pub allow_port80_fallback: bool = true
+    pub auto_tls_frag: bool = false
+}
+
+/// Mutable routing, cooldown, EWMA RTT, and statistics state inside `DcCarouselPool`.
+pub struct CarouselState {
+    pub config: CarouselConfig
+    pub worker_domains: Vec<str>
+    pub public_domains: Vec<str>
+    pub endpoints: Vec<Endpoint>
+    pub endpoint_cooldown: Map<Endpoint, u64>
+    pub endpoint_rtt_ns: Map<Endpoint, u64>
+    pub cf_domain_cooldown: Map<str, u64>
+    pub direct_ws_cooldown: Map<u16, u64>
+    pub worker_cooldown: Map<str, u64>
+    pub worker_no_port80: Set<str>
+    pub tls_timeout_streak: u64
+    pub rr_cursor: u64
+    pub cf_domain_cursor: u64
+    pub cf_ip_cursor: u64
+    pub network_state: NetworkState
+    pub last_rtt_ms: Option<u64>
+    pub last_dc: Option<u16>
+    pub last_route: RouteKind
+    pub stats: CarouselStats
+}
+
+/// Constructs an initialized `CarouselState` from `cfg`.
+pub fn CarouselState.new(move cfg: CarouselConfig) -> CarouselState {
+    let workers = parse_worker_domains(cfg.worker_domain)
+    let domains: Vec<str> = []
+    for d in CF_FALLBACK_DOMAINS {
+        if !is_blocked_public_domain(d) {
+            domains.push(d.clone())
+        }
+    }
+    let eps: Vec<Endpoint> = []
+    for ip in CF_ANYCAST_IPS {
+        eps.push(Endpoint { ip: ip.clone(), port: 443 })
+    }
+    CarouselState {
+        config: cfg,
+        worker_domains: workers,
+        public_domains: domains,
+        endpoints: eps,
+        endpoint_cooldown: Map.new(),
+        endpoint_rtt_ns: Map.new(),
+        cf_domain_cooldown: Map.new(),
+        direct_ws_cooldown: Map.new(),
+        worker_cooldown: Map.new(),
+        worker_no_port80: Set.new(),
+        tls_timeout_streak: 0,
+        rr_cursor: 0,
+        cf_domain_cursor: 0,
+        cf_ip_cursor: 0,
+        network_state: .Ok,
+        last_rtt_ms: .None,
+        last_dc: .None,
+        last_route: .None,
+        stats: CarouselStats {},
+    }
+}
+
+/// Returns `true` if one or more custom Cloudflare Worker domains are configured.
+pub fn CarouselState.has_custom_worker(st: CarouselState) -> bool {
+    !st.worker_domains.is_empty()
+}
+
+/// Replaces/merges fetched public CF domains ahead of built-in fallbacks (deduped & filtered).
+pub fn CarouselState.merge_public_domains(mut st: CarouselState, raw_lines: str) {
+    let merged: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for line in raw_lines.lines() {
+        if decode_cfproxy_entry(line) is .Some(dom) {
+            if !seen.contains(dom) {
+                seen.insert(dom.clone())
+                merged.push(dom)
+            }
+        }
+    }
+    for fb in CF_FALLBACK_DOMAINS {
+        if !is_blocked_public_domain(fb) && !seen.contains(fb) {
+            seen.insert(fb.clone())
+            merged.push(fb.clone())
+        }
+    }
+    if !merged.is_empty() {
+        st.public_domains = merged
+    }
+}
+
+/// Records a TLS attempt result without ever blindly auto-promoting to CF Port 80 (v0.7.2 rule).
+pub fn CarouselState.record_tls_result(mut st: CarouselState, outcome: TlsAttemptResult) {
+    match outcome {
+        .Ok => st.tls_timeout_streak = 0,
+        .TimedOut => st.tls_timeout_streak += 1,
+        .OtherError => {}
+    }
+}
+
+/// Records a successful endpoint dial and updates its EWMA RTT (`0.6 * prev + 0.4 * rtt`).
+pub fn CarouselState.mark_endpoint_ok(
+    mut st: CarouselState,
+    ep: Endpoint,
+    rtt_ns: u64,
+    dc: Option<u16>,
+) {
+    let _ = st.endpoint_cooldown.remove(ep)
+    st.network_state = .Ok
+    let next_rtt = match st.endpoint_rtt_ns.get_view(ep) {
+        .Some(prev) => (prev * 6 + rtt_ns * 4) / 10,
+        .None => rtt_ns,
+    }
+    st.endpoint_rtt_ns.insert(ep.clone(), next_rtt)
+    let ms = (rtt_ns + 500_000) / 1_000_000
+    st.last_rtt_ms = .Some(if ms > 0 { ms } else { 1 })
+    if dc is .Some(d) {
+        st.last_dc = .Some(d)
+    }
+}
+
+/// Updates live RTT telemetry from an active WebSocket `PING/PONG` exchange.
+pub fn CarouselState.record_live_rtt(mut st: CarouselState, rtt_ns: u64, dc: Option<u16>) {
+    st.network_state = .Ok
+    let ms = (rtt_ns + 500_000) / 1_000_000
+    st.last_rtt_ms = .Some(if ms > 0 { ms } else { 1 })
+    if dc is .Some(d) {
+        st.last_dc = .Some(d)
+    }
+}
+
+/// Marks an endpoint failed, preserving pool cooldowns if `failure_class` is `LocalOffline`.
+pub fn CarouselState.mark_endpoint_failed(
+    mut st: CarouselState,
+    ep: Endpoint,
+    failure_class: ConnectFailureClass,
+    now_ns: u64,
+) {
+    if failure_class == .LocalOffline {
+        st.network_state = .Offline
+        return
+    }
+    st.endpoint_cooldown.insert(ep.clone(), now_ns + ENDPOINT_COOLDOWN_NS)
+    let _ = st.endpoint_rtt_ns.remove(ep)
+}
+
+/// Puts a public CF domain (stripping `kws<dc>` subdomain) on 180s cooldown.
+pub fn CarouselState.mark_domain_failed(mut st: CarouselState, host: str, now_ns: u64) {
+    let base = strip_kws_subdomain(host)
+    if base.is_empty() || !base.contains(".") {
+        return
+    }
+    st.cf_domain_cooldown.insert(base, now_ns + CF_DOMAIN_COOLDOWN_NS)
+}
+
+/// Puts Telegram Direct WS for `dc` on 600s cooldown without penalizing Cloudflare IPs.
+pub fn CarouselState.mark_direct_ws_failed(mut st: CarouselState, dc: u16, now_ns: u64) {
+    st.direct_ws_cooldown.insert(dc, now_ns + DIRECT_WS_COOLDOWN_NS)
+}
+
+/// Returns `true` if Telegram Direct WS can be attempted for `(dc, is_test_dc)` at `now_ns`.
+pub fn CarouselState.can_try_direct_ws(
+    st: CarouselState,
+    dc: u16,
+    is_test_dc: bool,
+    now_ns: u64,
+) -> bool {
+    if is_test_dc || st.has_custom_worker() || st.config.prefer_port80_cf {
+        return false
+    }
+    if tg_direct_ws_ip(dc).is_none() {
+        return false
+    }
+    match st.direct_ws_cooldown.get_view(dc) {
+        .Some(until_ns) => now_ns >= until_ns,
+        .None => true,
+    }
+}
+
+/// Puts a custom Worker domain on HTTP 429 cooldown until the next `00:00 UTC` boundary (>= 60 s).
+pub fn CarouselState.mark_worker_rate_limited(
+    mut st: CarouselState,
+    domain: str,
+    now_ns: u64,
+    wall_secs: i64,
+) {
+    let key = std.text.ascii_lower_str(domain.trim())
+    if key.is_empty() {
+        return
+    }
+    if st.worker_cooldown.get_view(key) is .Some(until) && until > now_ns {
+        return
+    }
+    let rem_in_day: i64 = if wall_secs >= 0 {
+        wall_secs % 86_400
+    } else {
+        0
+    }
+    let secs_until_midnight: u64 = (86_400 - rem_in_day).to_u64()
+    let wait_secs: u64 = if secs_until_midnight > 60 { secs_until_midnight } else { 60 }
+    st.worker_cooldown.insert(key, now_ns + wait_secs * 1_000_000_000)
+}
+
+/// Returns all configured custom Worker domains not currently in HTTP 429 cooldown.
+pub fn CarouselState.available_worker_domains(st: CarouselState, now_ns: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in st.worker_domains {
+        let key = std.text.ascii_lower_str(d)
+        let ready = match st.worker_cooldown.get_view(key) {
+            .Some(until_ns) => now_ns >= until_ns,
+            .None => true,
+        }
+        if ready {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// Resets transient endpoint, public-domain, and Direct WS cooldowns (e.g. after OS wake-up).
+pub fn CarouselState.clear_all_cooldowns(mut st: CarouselState) {
+    st.endpoint_cooldown = Map.new()
+    st.cf_domain_cooldown = Map.new()
+    st.direct_ws_cooldown = Map.new()
+    st.network_state = .Ok
+}
+
+/// Picks the next healthy public CF domain not in `tried`.
+pub fn CarouselState.pick_public_domain(
+    mut st: CarouselState,
+    tried: Set<str>,
+    now_ns: u64,
+) -> str {
+    let healthy: Vec<str> = []
+    for d in st.public_domains {
+        if tried.contains(d) {
+            continue
+        }
+        let ok = match st.cf_domain_cooldown.get_view(d) {
+            .Some(until_ns) => now_ns >= until_ns,
+            .None => true,
+        }
+        if ok {
+            healthy.push(d.clone())
+        }
+    }
+    if !healthy.is_empty() {
+        let dom = healthy[st.cf_domain_cursor % healthy.len()].clone()
+        st.cf_domain_cursor += 1
+        return dom
+    }
+
+    let untried: Vec<str> = []
+    for d in st.public_domains {
+        if !tried.contains(d) {
+            untried.push(d.clone())
+        }
+    }
+    if !untried.is_empty() {
+        let dom = untried[st.cf_domain_cursor % untried.len()].clone()
+        st.cf_domain_cursor += 1
+        return dom
+    }
+
+    let dom = st.public_domains[st.cf_domain_cursor % st.public_domains.len()].clone()
+    st.cf_domain_cursor += 1
+    dom
+}
+
+/// Picks the next healthy CF Anycast IP for `cf_port`, optionally avoiding `exclude_ip`
+/// (used by 2-Arm Staggered Happy Eyeballs so Arm 1 and Arm 2 race distinct IPs).
+pub fn CarouselState.pick_cf_ip(
+    mut st: CarouselState,
+    cf_port: u16,
+    exclude_ip: Option<str>,
+    now_ns: u64,
+) -> str {
+    let healthy: Vec<str> = []
+    for ip in CF_ANYCAST_IPS {
+        let ep = Endpoint { ip: ip.clone(), port: cf_port }
+        let ok = match st.endpoint_cooldown.get_view(ep) {
+            .Some(until_ns) => now_ns >= until_ns,
+            .None => true,
+        }
+        if ok {
+            healthy.push(ip.clone())
+        }
+    }
+
+    let pool_len = if !healthy.is_empty() { healthy.len() } else { CF_ANYCAST_IPS.len() }
+    for _ in 0u64..pool_len {
+        let idx = st.cf_ip_cursor % pool_len
+        st.cf_ip_cursor += 1
+        let ip = if !healthy.is_empty() { healthy[idx].clone() } else { CF_ANYCAST_IPS[idx].clone() }
+        let excluded = match exclude_ip {
+            .Some(ex) => ip == ex,
+            .None => false,
+        }
+        if !excluded || pool_len == 1 {
+            return ip
+        }
+    }
+    if !healthy.is_empty() {
+        healthy[0].clone()
+    } else {
+        CF_ANYCAST_IPS[0].clone()
+    }
+}
+
+/// Picks a healthy endpoint from `st.endpoints`, excluding any endpoint in `exclude`.
+pub fn CarouselState.pick_endpoint(
+    mut st: CarouselState,
+    exclude: Set<Endpoint>,
+    now_ns: u64,
+) -> Endpoint {
+    let candidates: Vec<Endpoint> = []
+    for ep in st.endpoints {
+        if exclude.contains(ep) {
+            continue
+        }
+        let ok = match st.endpoint_cooldown.get_view(ep) {
+            .Some(until_ns) => now_ns >= until_ns,
+            .None => true,
+        }
+        if ok {
+            candidates.push(ep.clone())
+        }
+    }
+    if !candidates.is_empty() {
+        let ep = candidates[st.rr_cursor % candidates.len()].clone()
+        st.rr_cursor += 1
+        return ep
+    }
+    let ep = st.endpoints[st.rr_cursor % st.endpoints.len()].clone()
+    st.rr_cursor += 1
+    ep
+}
+
+/// Computes a live `PoolHealth` telemetry summary.
+pub fn CarouselState.get_pool_health(st: CarouselState, now_ns: u64) -> PoolHealth {
+    let domains_total = st.public_domains.len()
+    let domains_healthy: u64 = 0
+    for d in st.public_domains {
+        let ok = match st.cf_domain_cooldown.get_view(d) {
+            .Some(until_ns) => now_ns >= until_ns,
+            .None => true,
+        }
+        if ok {
+            domains_healthy += 1
+        }
+    }
+
+    let eps_total = st.endpoints.len()
+    let eps_healthy: u64 = 0
+    for ep in st.endpoints {
+        let ok = match st.endpoint_cooldown.get_view(ep) {
+            .Some(until_ns) => now_ns >= until_ns,
+            .None => true,
+        }
+        if ok {
+            eps_healthy += 1
+        }
+    }
+
+    let workers_total = st.worker_domains.len()
+    let workers_healthy = st.available_worker_domains(now_ns).len()
+    let workers_429 = workers_total - workers_healthy
+
+    let net_state = if st.network_state == .Ok && domains_healthy == 0 && eps_healthy == 0 {
+        NetworkState.Degraded
+    } else {
+        st.network_state
+    }
+
+    PoolHealth {
+        domains_healthy,
+        domains_total,
+        endpoints_healthy: eps_healthy,
+        endpoints_total: eps_total,
+        has_custom_worker: st.has_custom_worker(),
+        workers_healthy,
+        workers_total,
+        workers_429,
+        network_state: net_state,
+        last_rtt_ms: st.last_rtt_ms,
+        last_dc: st.last_dc,
+        last_route: st.last_route,
+    }
+}

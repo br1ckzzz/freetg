@@ -24,7 +24,13 @@
   - RFC 6455 WebSocket-кодек и клиент (`WsStream`: `send_binary`, `send_binary_batch`, сборка продолжений, авто-`PING/PONG` с замером RTT, классификация HTTP `429`/не-`101`);
   - детерминированные in-memory VM-тесты на `std.sim.SimNet`, `SimClock` и `tls.Unaudited` (включая проверку расщепления `ClientHello` на 2 TCP-сегмента).
   - *Примечание по AWS-LC:* весь `transport/` завязан только на сервис `tls.Tls`. Для production-сборки `.exe` (когда установлен LLVM и доступен `anoma.ly` для загрузки предсобранного `awslc-5.19.0-1-windows-x64.zip`) достаточно добавить `blood pkg add tls.awslc --caps Fs,Random --allow-ffi` и переключить `provide` в `main.blood` с `tls.Unaudited` на `tls.awslc.Sys, tls.awslc.Live`.
-- [ ] **Этап 3 — Карусель (`DcCarouselPool`, Direct WS, CF Anycast 15 IPs, Happy Eyeballs, 3-state failover)**
+- [x] **Этап 3 — Карусель (`freetg.carousel`):**
+  - `DcCarouselPool` с пулом из 15 Cloudflare Anycast IP и 19 встроенных публичных доменов (`pclead.co.uk` в блоклисте) + декодер Flowseal Caesar (`decode_cfproxy_entry`);
+  - 3-состояний классификатор отказов (`LocalOffline` сохраняет cooldown-ы / `DomainOrSni` штрафует домен на 180s / `EndpointDead` штрафует IP на 30s);
+  - изоляция Direct TG WS (`DC2`/`DC4` -> `149.154.167.220:443`, `kws{dc}[-1].web.telegram.org`, 600s cooldown, порог заморозки `< 24 KiB`);
+  - **2-Arm Staggered Happy Eyeballs (`350 ms`)** с ранним запуском Arm 2 при быстром отказе, отменой проигравшего и нулевыми утечками линейных сокетов;
+  - мульти-Worker HTTP 429 cooldown до `00:00 UTC` + линейный idle-пул (`Vec.new_linear`, TTL 45s) и отсутствие слепого авто-отката на CF Port 80 при таймауте Port 443;
+  - 12 детерминированных VM-тестов (`Tasks.Deterministic` + `SimClock` + `ScriptedDialer`) и CLI-команда `--probe-dc`.
 - [ ] **Этап 4 — TCP-сервер, `ClientSession`, CLI (`run_freetg.py` parity) и `config.json`**
 
 ## Команды разработки

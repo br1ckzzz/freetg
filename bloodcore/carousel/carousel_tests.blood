@@ -1,0 +1,658 @@
+/// Deterministic VM tests for `freetg.carousel` (state, decoders, failure isolation,
+/// Direct TG WS, Worker 429 rotation, 2-Arm Staggered Happy Eyeballs, and linear idle pool).
+namespace freetg.carousel
+
+priv enum MockAction {
+    Succeed { delay_ms: i64 }
+    Fail { delay_ms: i64, err: freetg.transport.TransportError }
+}
+
+priv struct RecordedDial {
+    req: DialRequest
+    started_ns: u64
+    cancelled: bool
+}
+
+priv struct MockDialState {
+    script: Vec<MockAction>
+    cursor: u64
+    dials: Vec<RecordedDial>
+    cancelled_count: u64
+}
+
+priv fn MockDialState.from_script(move script: Vec<MockAction>) -> MockDialState {
+    MockDialState {
+        script,
+        cursor: 0,
+        dials: [],
+        cancelled_count: 0,
+    }
+}
+
+priv layer ScriptedDialer(
+    st: Shared<Mutex<MockDialState>>,
+): StreamDialer needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    fn dial(
+        req: DialRequest,
+        roots: Shared<tls.TrustStore>,
+    ) -> StreamingSocket fails { freetg.transport.TransportError } {
+        let _ = roots
+        let started_ns = std.sys.Clock.now()
+        let (dial_idx, action) = Shared.with_mutex(st) { mut m =>
+            let idx = m.cursor
+            m.cursor += 1
+            let act = if idx < m.script.len() {
+                m.script[idx].clone()
+            } else {
+                MockAction.Fail { delay_ms: 0, err: .Closed }
+            }
+            let d_idx = m.dials.len()
+            m.dials.push(RecordedDial {
+                req: req.clone(),
+                started_ns,
+                cancelled: false,
+            })
+            (d_idx, act)
+        }
+
+        let delay_ms = match action {
+            .Succeed { delay_ms } => delay_ms,
+            .Fail { delay_ms, .. } => delay_ms,
+        }
+        if delay_ms > 0 {
+            let completed = try {
+                std.tasks.sleep(std.time.millis(delay_ms))?
+                true
+            } catch {
+                std.tasks.Cancelled => false
+            }
+            if !completed {
+                Shared.with_mutex(st) { mut m =>
+                    m.cancelled_count += 1
+                    m.dials[dial_idx].cancelled = true
+                }
+                fail .Io { kind: .Other { code: std.os.ECANCELED }, path: "cancelled" }
+            }
+        }
+
+        match action {
+            .Fail { err, .. } => fail err,
+            .Succeed { .. } => {
+                let (c_fd, s_fd) = try { std.sim.SimNet.pair()? } catch {
+                    e => fail .Io { kind: e.kind, path: e.path.clone() }
+                }
+                std.sys.Net.close_quiet(move s_fd)
+                let stream = freetg.transport.TransportStream.from_plain_fd(move c_fd)
+                let ws = freetg.transport.WsStream.from_upgraded_stream(move stream, std.bytes.Bytes.new())
+                StreamingSocket.from_ws(move ws, req)
+            }
+        }
+    }
+}
+
+priv fn make_test_pool(move cfg: CarouselConfig) -> DcCarouselPool {
+    let roots = Shared.new(tls.TrustStore.new())
+    DcCarouselPool.new(move cfg, move roots)
+}
+
+priv fn make_dummy_socket(
+    dc: u16,
+    cf_ip: str,
+    host: str,
+    is_direct_tg: bool,
+) -> StreamingSocket needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let (c_fd, s_fd) = std.sim.SimNet.pair()?
+    std.sys.Net.close_quiet(move s_fd)
+    let stream = freetg.transport.TransportStream.from_plain_fd(move c_fd)
+    let ws = freetg.transport.WsStream.from_upgraded_stream(move stream, std.bytes.Bytes.new())
+    StreamingSocket.from_ws(
+        move ws,
+        DialRequest {
+            dc,
+            dst_ip: resolve_dc_ip(dc, false),
+            cf_ip: cf_ip.clone(),
+            cf_port: 443,
+            sni_host: host.clone(),
+            http_host: host.clone(),
+            path: "/apiws",
+            is_cf_direct: true,
+            is_direct_tg,
+            use_tls: true,
+            frag_tls: false,
+            timeout_ms: CONNECT_TIMEOUT_MS,
+        },
+    )
+}
+
+test "carousel_constants_decoders_and_parsers" {
+    assert CF_ANYCAST_IPS.len() == 15
+    assert CF_FALLBACK_DOMAINS.len() == 19
+    for d in CF_FALLBACK_DOMAINS {
+        assert !is_blocked_public_domain(d)
+    }
+    assert is_blocked_public_domain("pclead.co.uk")
+    assert is_blocked_public_domain("  PCLEAD.CO.UK  ")
+    assert !is_blocked_public_domain("lovetrue.co.uk")
+
+    // Flowseal Caesar decoder: "lovetrue" (len 8) shifted +8 -> "twdmbzcm.com"
+    assert decode_cfproxy_entry("twdmbzcm.com") == .Some("lovetrue.co.uk")
+    // "pclead" (len 6) shifted +6 -> "virkgj.com" -> decoded "pclead.co.uk" -> blocked -> None
+    assert decode_cfproxy_entry("virkgj.com").is_none()
+    assert decode_cfproxy_entry("pclead.co.uk").is_none()
+    assert decode_cfproxy_entry("# comment line").is_none()
+    assert decode_cfproxy_entry("   ").is_none()
+    assert decode_cfproxy_entry("plain.example.org") == .Some("plain.example.org")
+
+    // Worker domain parsing & sanitization
+    let parsed = parse_worker_domains(
+        "https://one.workers.dev/apiws, http://TWO.workers.dev/ ; one.workers.dev.  badtoken",
+    )
+    assert parsed.len() == 2
+    assert parsed[0] == "one.workers.dev"
+    assert parsed[1] == "TWO.workers.dev"
+    assert sanitize_worker_domain("https://my.workers.dev/path/") == "my.workers.dev"
+
+    // strip_kws_subdomain
+    assert strip_kws_subdomain("kws2.lovetrue.co.uk") == "lovetrue.co.uk"
+    assert strip_kws_subdomain("kws4-1.web.telegram.org") == "web.telegram.org"
+    assert strip_kws_subdomain("KWS203.Notelega.CO.UK") == "notelega.co.uk"
+    assert strip_kws_subdomain("my.workers.dev") == "my.workers.dev"
+
+    // DC IP & Direct TG WS resolution
+    assert resolve_dc_ip(2, false) == "149.154.167.51"
+    assert resolve_dc_ip(2, true) == "149.154.167.40"
+    assert resolve_dc_ip(203, false) == "91.105.192.100"
+    assert tg_direct_ws_ip(2) == .Some("149.154.167.220")
+    assert tg_direct_ws_ip(4) == .Some("149.154.167.220")
+    assert tg_direct_ws_ip(1).is_none()
+    assert tg_direct_ws_host(2, false) == "kws2.web.telegram.org"
+    assert tg_direct_ws_host(2, true) == "kws2-1.web.telegram.org"
+    assert is_cf_public_dc(2, false)
+    assert !is_cf_public_dc(2, true)
+}
+
+test "carousel_classifier_cooldowns_and_no_auto_port80" {
+    assert classify_transport_error(.Io { kind: .Other { code: 10051 }, path: "" }) == .LocalOffline
+    assert classify_transport_error(.Io { kind: .Other { code: 11001 }, path: "" }) == .LocalOffline
+    assert classify_transport_error(.Io { kind: .Other { code: 101 }, path: "" }) == .LocalOffline
+    assert classify_transport_error(.Io { kind: .Other { code: -2 }, path: "" }) == .LocalOffline
+
+    assert classify_transport_error(.Io { kind: .Other { code: 10054 }, path: "" }) == .DomainOrSni
+    assert classify_transport_error(.Io { kind: .Other { code: 64 }, path: "" }) == .DomainOrSni
+    assert classify_transport_error(.Io { kind: .Other { code: 104 }, path: "" }) == .DomainOrSni
+    assert classify_transport_error(.Tls { detail: "rst" }) == .DomainOrSni
+    assert classify_transport_error(.RateLimited) == .DomainOrSni
+    assert classify_transport_error(.HttpRejected { status: 403 }) == .DomainOrSni
+    assert classify_transport_error(.WsAcceptMismatch) == .DomainOrSni
+
+    assert classify_transport_error(.Io { kind: .TimedOut, path: "" }) == .EndpointDead
+    assert classify_transport_error(.Io { kind: .BrokenPipe, path: "" }) == .EndpointDead
+    assert classify_transport_error(.Io { kind: .Other { code: 10061 }, path: "" }) == .EndpointDead
+    assert classify_transport_error(.UnexpectedEof) == .EndpointDead
+
+    let st = CarouselState.new(CarouselConfig { worker_domain: "one.workers.dev, two.workers.dev" })
+    // LocalOffline preserves cooldowns
+    let ep = Endpoint { ip: "141.101.120.15", port: 443 }
+    st.mark_endpoint_failed(ep, .LocalOffline, 1_000)
+    assert st.network_state == .Offline
+    assert st.endpoint_cooldown.len() == 0
+
+    // Worker HTTP 429 UTC midnight cooldown
+    st.mark_worker_rate_limited("one.workers.dev", 1_000_000_000, 86_300)
+    assert st.worker_cooldown.get_view("one.workers.dev") == .Some(101_000_000_000)
+    let avail = st.available_worker_domains(50_000_000_000)
+    assert avail.len() == 1 && avail[0] == "two.workers.dev"
+    let avail_after = st.available_worker_domains(102_000_000_000)
+    assert avail_after.len() == 2
+
+    // Floor >= 60 s near midnight
+    st.mark_worker_rate_limited("two.workers.dev", 2_000_000_000, 86_390)
+    assert st.worker_cooldown.get_view("two.workers.dev") == .Some(62_000_000_000)
+
+    // record_tls_result must NEVER auto-flip prefer_port80_cf
+    for _ in 0u64..10u64 {
+        st.record_tls_result(.TimedOut)
+    }
+    assert !st.config.prefer_port80_cf
+    assert st.tls_timeout_streak == 10
+    st.record_tls_result(.Ok)
+    assert st.tls_timeout_streak == 0
+
+    // merge_public_domains prepends decoded entries and filters pclead.co.uk
+    st.merge_public_domains("# header\nvirkgj.com\nfresh.example.org\ntwdmbzcm.com\n")
+    assert st.public_domains[0] == "fresh.example.org"
+    assert st.public_domains[1] == "lovetrue.co.uk"
+    for d in st.public_domains {
+        assert !is_blocked_public_domain(d)
+    }
+}
+
+test "carousel_direct_tg_ws_and_cf_fallback" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Succeed { delay_ms: 15 },                                      // 1: DC2 control direct
+            .Succeed { delay_ms: 18 },                                      // 2: DC2 media direct
+            .Fail { delay_ms: 20, err: .Io { kind: .TimedOut, path: "" } }, // 3: DC2 direct fails -> 600s cooldown
+            .Succeed { delay_ms: 25 },                                      // 4: CF Pool fallback succeeds
+            .Succeed { delay_ms: 22 },                                      // 5: While cooled down, skips Direct WS
+            .Succeed { delay_ms: 12 },                                      // 6: After clear_all_cooldowns, Direct WS restored
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool)
+
+        provide { ScriptedDialer(mock_st) } {
+            let s_ctrl = pool.connect_stream_socket(DcTarget { dc: 2 })?
+            assert s_ctrl.is_direct_tg
+            assert s_ctrl.cf_ip == "149.154.167.220"
+            assert s_ctrl.host == "kws2.web.telegram.org"
+            assert pool.get_pool_health().last_route == .TgDirect
+            StreamingSocket.close(move s_ctrl)
+
+            let s_media = pool.connect_stream_socket(DcTarget { dc: 2, is_media: true })?
+            assert s_media.is_direct_tg
+            assert s_media.host == "kws2-1.web.telegram.org"
+            StreamingSocket.close(move s_media)
+
+            // Direct WS fails -> falls back to CF Pool and puts DC2 Direct WS on 600s cooldown
+            let s_fb = pool.connect_stream_socket(DcTarget { dc: 2 })?
+            assert !s_fb.is_direct_tg
+            assert pool.get_pool_health().last_route == .CfPool
+            assert pool.get_pool_health().endpoints_healthy == 15
+            StreamingSocket.close(move s_fb)
+
+            // Next connect while cooled down must skip Direct WS completely
+            let s_fb2 = pool.connect_stream_socket(DcTarget { dc: 2, is_media: true })?
+            assert !s_fb2.is_direct_tg
+            StreamingSocket.close(move s_fb2)
+
+            // clear_all_cooldowns restores Direct WS
+            pool.clear_all_cooldowns()
+            let s_restored = pool.connect_stream_socket(DcTarget { dc: 2 })?
+            assert s_restored.is_direct_tg
+            assert s_restored.host == "kws2.web.telegram.org"
+            StreamingSocket.close(move s_restored)
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 6
+            assert m.dials[0].req.is_direct_tg && m.dials[0].req.sni_host == "kws2.web.telegram.org"
+            assert m.dials[1].req.is_direct_tg && m.dials[1].req.sni_host == "kws2-1.web.telegram.org"
+            assert m.dials[2].req.is_direct_tg
+            assert !m.dials[3].req.is_direct_tg
+            assert !m.dials[4].req.is_direct_tg
+            assert m.dials[5].req.is_direct_tg
+        }
+    } }
+}
+
+test "carousel_domain_vs_ip_isolation" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Fail { delay_ms: 5, err: .Io { kind: .Other { code: 10054 }, path: "sni" } }, // DomainOrSni
+            .Fail { delay_ms: 5, err: .Tls { detail: "handshake blocked" } },              // DomainOrSni
+            .Fail { delay_ms: 5, err: .Io { kind: .TimedOut, path: "ip" } },               // EndpointDead
+            .Succeed { delay_ms: 10 },                                                     // Winner
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool)
+
+        provide { ScriptedDialer(mock_st) } {
+            let sock = pool.connect_stream_socket(DcTarget { dc: 1 })?
+            let health = pool.get_pool_health()
+            assert health.last_route == .CfPool
+            assert health.domains_total == 19
+            assert health.domains_healthy == 17
+            assert health.endpoints_total == 15
+            assert health.endpoints_healthy == 14
+            assert !sock.is_direct_tg
+            StreamingSocket.close(move sock)
+        }
+    } }
+}
+
+test "carousel_happy_eyeballs_fast_arm1_skips_arm2" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Succeed { delay_ms: 50 },
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool)
+
+        let t0 = std.sys.Clock.now()
+        provide { ScriptedDialer(mock_st) } {
+            let sock = pool.connect_stream_socket(DcTarget { dc: 1 })?
+            let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+            assert elapsed_ms == 50
+            StreamingSocket.close(move sock)
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 1
+            assert m.cancelled_count == 0
+        }
+    } }
+}
+
+test "carousel_happy_eyeballs_stagger_arm2_wins_and_cancels_arm1" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Succeed { delay_ms: 900 }, // Arm 1 stalls
+            .Succeed { delay_ms: 100 }, // Arm 2 launches at 350 ms, wins at 450 ms
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool)
+
+        let t0 = std.sys.Clock.now()
+        let winner_ip = ""
+        let winner_host = ""
+        provide { ScriptedDialer(mock_st) } {
+            let sock = pool.connect_stream_socket(DcTarget { dc: 1 })?
+            let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+            assert elapsed_ms == 450
+            winner_ip = sock.cf_ip.clone()
+            winner_host = sock.host.clone()
+            StreamingSocket.close(move sock)
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 2
+            assert m.dials[0].started_ns == t0
+            assert m.dials[1].started_ns == t0 + 350_000_000
+            assert m.dials[0].req.cf_ip != m.dials[1].req.cf_ip
+            assert m.dials[0].req.http_host != m.dials[1].req.http_host
+            assert m.dials[0].cancelled
+            assert !m.dials[1].cancelled
+            assert m.cancelled_count == 1
+            assert winner_ip == m.dials[1].req.cf_ip
+            assert winner_host == m.dials[1].req.http_host
+        }
+    } }
+}
+
+test "carousel_happy_eyeballs_fast_fail_launches_arm2_immediately" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Fail { delay_ms: 10, err: .Tls { detail: "sni block" } },
+            .Succeed { delay_ms: 20 },
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool)
+
+        let t0 = std.sys.Clock.now()
+        provide { ScriptedDialer(mock_st) } {
+            let sock = pool.connect_stream_socket(DcTarget { dc: 1 })?
+            let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+            assert elapsed_ms == 30
+            let health = pool.get_pool_health()
+            assert health.domains_healthy == 18
+            assert health.endpoints_healthy == 15
+            StreamingSocket.close(move sock)
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 2
+            assert m.dials[1].started_ns == t0 + 10_000_000
+            assert m.dials[0].req.cf_ip != m.dials[1].req.cf_ip
+        }
+    } }
+}
+
+test "carousel_happy_eyeballs_arm2_fails_arm1_still_wins" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Succeed { delay_ms: 500 },
+            .Fail { delay_ms: 50, err: .HttpRejected { status: 403 } },
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool)
+
+        let t0 = std.sys.Clock.now()
+        let winner_ip = ""
+        provide { ScriptedDialer(mock_st) } {
+            let sock = pool.connect_stream_socket(DcTarget { dc: 1 })?
+            let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+            assert elapsed_ms == 500
+            winner_ip = sock.cf_ip.clone()
+            StreamingSocket.close(move sock)
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 2
+            assert winner_ip == m.dials[0].req.cf_ip
+            assert m.cancelled_count == 0
+        }
+    } }
+}
+
+test "carousel_local_offline_aborts_without_burning_pool" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Fail { delay_ms: 5, err: .Io { kind: .Other { code: 10051 }, path: "offline" } },
+            .Succeed { delay_ms: 5 },
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 0 })
+        defer DcCarouselPool.close(move pool)
+
+        provide { ScriptedDialer(mock_st) } {
+            let res = try pool.connect_stream_socket(DcTarget { dc: 1 })
+            match move res {
+                .Ok(s) => { StreamingSocket.close(move s); assert false }
+                .Err(e) => assert classify_transport_error(e) == .LocalOffline
+            }
+            let h = pool.get_pool_health()
+            assert h.network_state == .Offline
+            assert h.domains_healthy == 19
+            assert h.endpoints_healthy == 15
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 1
+        }
+    } }
+}
+
+test "carousel_no_blind_port80_fallback_on_443_timeout" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Fail { delay_ms: 10, err: .Io { kind: .TimedOut, path: "t1" } },
+            .Fail { delay_ms: 10, err: .Io { kind: .TimedOut, path: "t2" } },
+            .Fail { delay_ms: 10, err: .Io { kind: .TimedOut, path: "t3" } },
+            .Fail { delay_ms: 10, err: .Io { kind: .TimedOut, path: "t4" } },
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 0, prefer_port80_cf: false })
+        defer DcCarouselPool.close(move pool)
+
+        provide { ScriptedDialer(mock_st) } {
+            let res = try pool.connect_stream_socket(DcTarget { dc: 1 })
+            match move res {
+                .Ok(s) => { StreamingSocket.close(move s); assert false }
+                .Err(e) => assert is_timeout_error(e)
+            }
+            assert !pool.config().prefer_port80_cf
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 4
+            for d in m.dials {
+                assert d.req.use_tls
+                assert d.req.cf_port == 443
+            }
+        }
+    } }
+}
+
+test "carousel_custom_worker_429_rotates_and_port80_fallback" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Fail { delay_ms: 10, err: .RateLimited },                      // one.workers.dev -> 429 cooldown
+            .Fail { delay_ms: 10, err: .Io { kind: .TimedOut, path: "" } }, // two.workers.dev:443 -> timeout
+            .Succeed { delay_ms: 10 },                                      // two.workers.dev:80 -> succeeds!
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig {
+            worker_domain: "one.workers.dev, two.workers.dev",
+            pool_size: 0,
+            allow_port80_fallback: true,
+        })
+        defer DcCarouselPool.close(move pool)
+
+        provide { ScriptedDialer(mock_st) } {
+            let sock = pool.connect_stream_socket(DcTarget { dc: 2 })?
+            assert sock.host == "two.workers.dev"
+            assert sock.cf_port == 80
+            assert !sock.is_cf_direct
+            assert !sock.is_direct_tg
+            let h = pool.get_pool_health()
+            assert h.has_custom_worker
+            assert h.workers_total == 2
+            assert h.workers_healthy == 1
+            assert h.workers_429 == 1
+            assert h.last_route == .Worker
+            StreamingSocket.close(move sock)
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 3
+            assert m.dials[0].req.http_host == "one.workers.dev" && m.dials[0].req.use_tls
+            assert m.dials[1].req.http_host == "two.workers.dev" && m.dials[1].req.use_tls
+            assert m.dials[2].req.http_host == "two.workers.dev" && !m.dials[2].req.use_tls && m.dials[2].req.cf_port == 80
+            assert m.dials[2].req.path == "/apiws?dst=149.154.167.51&dc=2"
+        }
+    } }
+}
+
+test "carousel_idle_pool_reuse_separation_expiry_and_flush" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        let mock_st = Shared.new_mutex(MockDialState.from_script([
+            .Succeed { delay_ms: 10 }, // Fresh dial after 46s expiry
+        ]))
+        defer Shared.release_mutex(move mock_st)
+
+        let pool = make_test_pool(CarouselConfig { pool_size: 2 })
+        let shared_pool = DcCarouselPool.share(pool)
+        defer DcCarouselPool.close(move pool)
+        defer DcCarouselPool.release(move shared_pool)
+
+        let s_ctrl = make_dummy_socket(2, "149.154.167.220", "kws2.web.telegram.org", true)?
+        assert shared_pool.return_idle_socket(move s_ctrl, DcTarget { dc: 2 })
+        let s_med = make_dummy_socket(2, "149.154.167.220", "kws2-1.web.telegram.org", true)?
+        assert shared_pool.return_idle_socket(move s_med, DcTarget { dc: 2, is_media: true })
+        assert pool.active_idle_count() == 2
+
+        provide { ScriptedDialer(mock_st) } {
+            // Reuses media and control sockets from separate buckets without dialing
+            let got_med = pool.acquire_stream_socket(DcTarget { dc: 2, is_media: true })?
+            assert got_med.host == "kws2-1.web.telegram.org"
+            StreamingSocket.close(move got_med)
+
+            let got_ctrl = pool.acquire_stream_socket(DcTarget { dc: 2 })?
+            assert got_ctrl.host == "kws2.web.telegram.org"
+            assert pool.active_idle_count() == 0
+
+            // Return control socket, advance virtual clock past MAX_IDLE_STREAM_AGE_NS (45 s)
+            assert pool.return_idle_socket(move got_ctrl, DcTarget { dc: 2 })
+            assert pool.active_idle_count() == 1
+
+            std.tasks.sleep(std.time.seconds(46))?
+            let fresh = pool.acquire_stream_socket(DcTarget { dc: 2 })?
+            assert pool.stats().sockets_rotated >= 1
+            assert pool.return_idle_socket(move fresh, DcTarget { dc: 2 })
+            assert pool.active_idle_count() == 1
+
+            // Flush closes and clears all parked idle sockets
+            pool.flush_stream_idle()
+            assert pool.active_idle_count() == 0
+        }
+
+        Shared.with_mutex(mock_st) { mut m =>
+            assert m.dials.len() == 1
+        }
+    } }
+}

@@ -1,0 +1,1147 @@
+/// DcCarouselPool: multi-tier Telegram/Cloudflare WebSocket pool with
+/// Direct TG WS priority, 2-Arm Staggered Happy Eyeballs (350 ms),
+/// multi-Worker HTTP 429 UTC rotation, and linear idle socket pooling.
+namespace freetg.carousel
+
+/// Linear full-duplex WebSocket tunnel with FreeTG routing metadata.
+pub linear struct StreamingSocket {
+    priv ws: freetg.transport.WsStream
+    pub dc: u16
+    pub dst_ip: str
+    pub cf_ip: str
+    pub cf_port: u16
+    pub host: str
+    pub is_cf_direct: bool
+    pub is_direct_tg: bool
+}
+
+/// Wraps an open `WsStream` together with FreeTG routing metadata from `req`.
+pub fn StreamingSocket.from_ws(
+    move ws: freetg.transport.WsStream,
+    req: DialRequest,
+) -> StreamingSocket {
+    StreamingSocket {
+        ws,
+        dc: req.dc,
+        dst_ip: req.dst_ip.clone(),
+        cf_ip: req.cf_ip.clone(),
+        cf_port: req.cf_port,
+        host: req.http_host.clone(),
+        is_cf_direct: req.is_cf_direct,
+        is_direct_tg: req.is_direct_tg,
+    }
+}
+
+/// Returns the remote `(cf_ip, cf_port)` endpoint of this socket.
+pub fn StreamingSocket.endpoint(sock: StreamingSocket) -> Endpoint {
+    Endpoint { ip: sock.cf_ip.clone(), port: sock.cf_port }
+}
+
+/// Sends one binary WebSocket frame.
+pub fn StreamingSocket.send_ws(
+    mut sock: StreamingSocket,
+    data: [u8],
+) needs { std.sys.Net, std.sys.Random, tls.Tls } fails { freetg.transport.TransportError } {
+    sock.ws.send_binary(data)?
+}
+
+/// Sends multiple binary WebSocket frames in a single write call.
+pub fn StreamingSocket.send_ws_batch(
+    mut sock: StreamingSocket,
+    parts: Vec<Vec<u8>>,
+) needs { std.sys.Net, std.sys.Random, tls.Tls } fails { freetg.transport.TransportError } {
+    sock.ws.send_binary_batch(parts)?
+}
+
+/// Sends a keepalive `WS PING` frame for RTT measurement.
+pub fn StreamingSocket.send_ping(
+    mut sock: StreamingSocket,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { freetg.transport.TransportError } {
+    sock.ws.send_ping()?
+}
+
+/// Receives the next complete WebSocket message (`.None` on clean EOF / WS CLOSE).
+pub fn StreamingSocket.recv_ws(
+    mut sock: StreamingSocket,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
+    sock.ws.recv_message()?
+}
+
+/// Takes and clears the latest `WS PING/PONG` RTT sample in nanoseconds.
+pub fn StreamingSocket.take_last_rtt_ns(mut sock: StreamingSocket) -> Option<u64> {
+    sock.ws.take_last_rtt_ns()
+}
+
+/// Total wire bytes written on this socket.
+pub fn StreamingSocket.bytes_tx(sock: StreamingSocket) -> u64 {
+    sock.ws.bytes_tx()
+}
+
+/// Total wire bytes received on this socket.
+pub fn StreamingSocket.bytes_rx(sock: StreamingSocket) -> u64 {
+    sock.ws.bytes_rx()
+}
+
+/// Monotonic creation timestamp in nanoseconds.
+pub fn StreamingSocket.created_ns(sock: StreamingSocket) -> u64 {
+    sock.ws.created_ns()
+}
+
+/// Returns `true` if this socket has been closed.
+pub fn StreamingSocket.is_closed(sock: StreamingSocket) -> bool {
+    sock.ws.is_closed()
+}
+
+/// Returns `true` if this socket uses TLS 1.3.
+pub fn StreamingSocket.is_tls(sock: StreamingSocket) -> bool {
+    sock.ws.is_tls()
+}
+
+/// Returns `true` if an idle pre-warmed socket is open and younger than `max_idle_ns`.
+pub fn StreamingSocket.is_idle_healthy(sock: StreamingSocket, now_ns: u64, max_idle_ns: u64) -> bool {
+    sock.ws.is_idle_healthy(now_ns, max_idle_ns)
+}
+
+/// Closes the WebSocket and underlying TCP/TLS stream cleanly.
+pub fn StreamingSocket.close(move sock: StreamingSocket) needs { std.sys.Net, tls.Tls } {
+    let StreamingSocket {
+        ws,
+        dc: _,
+        dst_ip,
+        cf_ip,
+        cf_port: _,
+        host,
+        is_cf_direct: _,
+        is_direct_tg: _,
+    } = sock
+    let _ = dst_ip
+    let _ = cf_ip
+    let _ = host
+    freetg.transport.WsStream.close(move ws)
+}
+
+/// Full dial specification passed to `StreamDialer.dial`.
+@derive(Eq, Show)
+pub struct DialRequest {
+    pub dc: u16
+    pub dst_ip: str
+    pub cf_ip: str
+    pub cf_port: u16
+    pub sni_host: str
+    pub http_host: str
+    pub path: str
+    pub is_cf_direct: bool
+    pub is_direct_tg: bool
+    pub use_tls: bool
+    pub frag_tls: bool
+    pub timeout_ms: u64
+}
+
+/// Shareable upstream WebSocket dialer effect (swapped out in deterministic VM tests).
+pub shareable service StreamDialer {
+    fn dial(
+        req: DialRequest,
+        roots: Shared<tls.TrustStore>,
+    ) -> StreamingSocket fails { freetg.transport.TransportError }
+}
+
+/// Live network implementation of `StreamDialer` over `freetg.transport.WsStream`.
+pub layer StreamDialer.Live: StreamDialer needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } {
+    fn dial(
+        req: DialRequest,
+        roots: Shared<tls.TrustStore>,
+    ) -> StreamingSocket fails { freetg.transport.TransportError } {
+        let ws_cfg = freetg.transport.WsConnectConfig {
+            ip: req.cf_ip.clone(),
+            port: req.cf_port,
+            sni_host: req.sni_host.clone(),
+            http_host: req.http_host.clone(),
+            path: req.path.clone(),
+            is_cf_direct: req.is_cf_direct,
+            use_tls: req.use_tls,
+            frag_tls: req.frag_tls,
+            timeout_ms: req.timeout_ms,
+        }
+        let ws = freetg.transport.WsStream.connect(ws_cfg, roots)?
+        StreamingSocket.from_ws(move ws, req)
+    }
+}
+
+priv linear struct IdleEntry {
+    target: DcTarget
+    sock: StreamingSocket
+}
+
+priv linear struct IdlePool {
+    entries: Vec<IdleEntry>
+    closed: bool
+}
+
+priv fn idle_entry_close(move entry: IdleEntry) needs { std.sys.Net, tls.Tls } {
+    let IdleEntry { target: _, sock } = entry
+    StreamingSocket.close(move sock)
+}
+
+priv fn idle_pool_close(move ipool: IdlePool) needs { std.sys.Net, tls.Tls } {
+    let IdlePool { entries, closed: _ } = ipool
+    Vec.drain_with(move entries) { move e => idle_entry_close(move e) }
+}
+
+/// Shareable, linear multi-tier carousel pool managing Direct TG WS,
+/// Public CF Pool (2-Arm Staggered Happy Eyeballs), Custom Workers, and idle sockets.
+pub linear struct DcCarouselPool {
+    priv state: Shared<Mutex<CarouselState>>
+    priv idle: Shared<Mutex<IdlePool>>
+    priv roots: Shared<tls.TrustStore>
+}
+
+/// Creates a new `DcCarouselPool` from `cfg` and TLS trust store `roots`.
+pub fn DcCarouselPool.new(
+    move cfg: CarouselConfig,
+    move roots: Shared<tls.TrustStore>,
+) -> DcCarouselPool {
+    let st = CarouselState.new(move cfg)
+    let ipool = IdlePool {
+        entries: Vec.new_linear<IdleEntry>(),
+        closed: false,
+    }
+    DcCarouselPool {
+        state: Shared.new_mutex(move st),
+        idle: Shared.new_mutex(move ipool),
+        roots,
+    }
+}
+
+/// Clones a shared handle to the same `DcCarouselPool` (for concurrent client sessions).
+pub fn DcCarouselPool.share(pool: DcCarouselPool) -> DcCarouselPool {
+    DcCarouselPool {
+        state: Shared.share(pool.state),
+        idle: Shared.share(pool.idle),
+        roots: Shared.share(pool.roots),
+    }
+}
+
+/// Releases one handle to `DcCarouselPool` without marking the pool closed for other handles.
+pub fn DcCarouselPool.release(move pool: DcCarouselPool) needs { std.sys.Net, tls.Tls } {
+    let DcCarouselPool { state, idle, roots } = pool
+    Shared.release_mutex_with(move idle) { move ipool => idle_pool_close(move ipool) }
+    Shared.release_mutex(move state)
+    Shared.release(move roots)
+}
+
+/// Marks the pool closed, closes all idle sockets immediately, and releases this handle.
+pub fn DcCarouselPool.close(move pool: DcCarouselPool) needs { std.sys.Net, tls.Tls } {
+    let drained = Shared.with_mutex(pool.idle) { mut ipool =>
+        ipool.closed = true
+        std.mem.replace(mut ipool.entries, Vec.new_linear<IdleEntry>())
+    }
+    Vec.drain_with(move drained) { move e => idle_entry_close(move e) }
+    DcCarouselPool.release(move pool)
+}
+
+/// Replaces/merges fetched Flowseal public CF domains ahead of built-in fallbacks.
+pub fn DcCarouselPool.merge_public_domains(pool: DcCarouselPool, raw_lines: str) {
+    Shared.with_mutex(pool.state) { mut st =>
+        st.merge_public_domains(raw_lines)
+    }
+}
+
+/// Puts Direct Telegram WS for `dc` on 600s cooldown without penalizing CF IPs.
+pub fn DcCarouselPool.mark_direct_ws_failed(pool: DcCarouselPool, dc: u16) needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    Shared.with_mutex(pool.state) { mut st =>
+        st.mark_direct_ws_failed(dc, now_ns)
+    }
+}
+
+/// Puts a public CF domain (stripping `kws<dc>[-1].`) on 180s cooldown.
+pub fn DcCarouselPool.mark_domain_failed(pool: DcCarouselPool, host: str) needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    Shared.with_mutex(pool.state) { mut st =>
+        st.mark_domain_failed(host, now_ns)
+    }
+}
+
+/// Marks an endpoint failed according to `failure_class` (preserving cooldowns on `LocalOffline`).
+pub fn DcCarouselPool.mark_endpoint_failed(
+    pool: DcCarouselPool,
+    ep: Endpoint,
+    failure_class: ConnectFailureClass,
+) needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    Shared.with_mutex(pool.state) { mut st =>
+        st.mark_endpoint_failed(ep, failure_class, now_ns)
+    }
+}
+
+/// Updates live RTT telemetry from a WebSocket `PING/PONG` exchange.
+pub fn DcCarouselPool.record_live_rtt(pool: DcCarouselPool, rtt_ns: u64, dc: Option<u16>) {
+    Shared.with_mutex(pool.state) { mut st =>
+        st.record_live_rtt(rtt_ns, dc)
+    }
+}
+
+/// Records traffic counters from a completed or retried MTProto request / session.
+pub fn DcCarouselPool.record_traffic(
+    pool: DcCarouselPool,
+    ok: bool,
+    retried: u64,
+    tx_bytes: u64,
+    rx_bytes: u64,
+) {
+    Shared.with_mutex(pool.state) { mut st =>
+        if ok {
+            st.stats.requests_ok += 1
+        } else {
+            st.stats.requests_failed += 1
+        }
+        st.stats.requests_retried += retried
+        st.stats.bytes_tx += tx_bytes
+        st.stats.bytes_rx += rx_bytes
+    }
+}
+
+/// Clears transient endpoint, public-domain, and Direct WS cooldowns (e.g. after OS resume).
+pub fn DcCarouselPool.clear_all_cooldowns(pool: DcCarouselPool) {
+    Shared.with_mutex(pool.state) { mut st =>
+        st.clear_all_cooldowns()
+    }
+}
+
+/// Returns a snapshot of live pool health and network telemetry.
+pub fn DcCarouselPool.get_pool_health(pool: DcCarouselPool) -> PoolHealth needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    Shared.with_mutex(pool.state) { mut st =>
+        st.get_pool_health(now_ns)
+    }
+}
+
+/// Returns a snapshot of cumulative `CarouselStats`.
+pub fn DcCarouselPool.stats(pool: DcCarouselPool) -> CarouselStats {
+    Shared.with_mutex(pool.state) { mut st =>
+        st.stats
+    }
+}
+
+/// Returns a copy of the pool's `CarouselConfig`.
+pub fn DcCarouselPool.config(pool: DcCarouselPool) -> CarouselConfig {
+    Shared.with_mutex(pool.state) { mut st =>
+        st.config.clone()
+    }
+}
+
+/// Returns the number of currently parked idle streaming sockets.
+pub fn DcCarouselPool.active_idle_count(pool: DcCarouselPool) -> u64 {
+    Shared.with_mutex(pool.idle) { mut ipool =>
+        Vec.len_linear(ipool.entries)
+    }
+}
+
+/// Closes and clears all parked idle streaming sockets.
+pub fn DcCarouselPool.flush_stream_idle(pool: DcCarouselPool) needs { std.sys.Net, tls.Tls } {
+    let drained = Shared.with_mutex(pool.idle) { mut ipool =>
+        std.mem.replace(mut ipool.entries, Vec.new_linear<IdleEntry>())
+    }
+    Vec.drain_with(move drained) { move e => idle_entry_close(move e) }
+}
+
+/// Returns a healthy pre-warmed socket to the idle pool (or closes it if full/stale/closed).
+pub fn DcCarouselPool.return_idle_socket(
+    pool: DcCarouselPool,
+    move sock: StreamingSocket,
+    target: DcTarget,
+) -> bool needs { std.sys.Clock, std.sys.Net, tls.Tls } {
+    let pool_size = Shared.with_mutex(pool.state) { mut st => st.config.pool_size }
+    let now_ns = std.sys.Clock.now()
+    if pool_size == 0 || !sock.is_idle_healthy(now_ns, MAX_IDLE_STREAM_AGE_NS) {
+        StreamingSocket.close(move sock)
+        Shared.with_mutex(pool.state) { mut st => st.stats.sockets_rotated += 1 }
+        return false
+    }
+
+    let key = DcTarget { dc: sock.dc, is_test_dc: target.is_test_dc, is_media: target.is_media }
+    let rejected: Option<StreamingSocket> = Shared.with_mutex(pool.idle) { mut ipool =>
+        if ipool.closed {
+            .Some(sock)
+        } else {
+            let count: u64 = 0
+            let view_entries = Vec.view_linear(ipool.entries)
+            for i in 0u64..view_entries.len() {
+                if view_entries[i].target == key {
+                    count += 1
+                }
+            }
+            if count < pool_size {
+                Vec.push_linear(mut ipool.entries, IdleEntry { target: key, sock })
+                .None
+            } else {
+                .Some(sock)
+            }
+        }
+    }
+
+    match move rejected {
+        .None => true,
+        .Some(extra) => {
+            StreamingSocket.close(move extra)
+            Shared.with_mutex(pool.state) { mut st => st.stats.sockets_rotated += 1 }
+            false
+        }
+    }
+}
+
+priv linear struct PopIdleOutcome {
+    found: Vec<StreamingSocket>
+    expired: Vec<StreamingSocket>
+}
+
+priv fn pop_idle_socket(
+    pool: DcCarouselPool,
+    target: DcTarget,
+) -> Option<StreamingSocket> needs { std.sys.Clock, std.sys.Net, tls.Tls } {
+    let now_ns = std.sys.Clock.now()
+    let outcome = Shared.with_mutex(pool.idle) { mut ipool =>
+        let old = std.mem.replace(mut ipool.entries, Vec.new_linear<IdleEntry>())
+        let found = Vec.new_linear<StreamingSocket>()
+        let expired = Vec.new_linear<StreamingSocket>()
+
+        Vec.drain_with(move old) { move entry =>
+            if entry.target == target && Vec.is_empty_linear(found) {
+                let IdleEntry { target: _, sock } = entry
+                if sock.is_idle_healthy(now_ns, MAX_IDLE_STREAM_AGE_NS) {
+                    Vec.push_linear(mut found, move sock)
+                } else {
+                    Vec.push_linear(mut expired, move sock)
+                }
+            } else {
+                Vec.push_linear(mut ipool.entries, move entry)
+            }
+        }
+        PopIdleOutcome { found, expired }
+    }
+
+    let PopIdleOutcome { found, expired } = outcome
+    let rotated = Vec.len_linear(expired)
+    Vec.drain_with(move expired) { move s => StreamingSocket.close(move s) }
+    if rotated > 0 {
+        Shared.with_mutex(pool.state) { mut st => st.stats.sockets_rotated += rotated }
+    }
+    let popped: Option<StreamingSocket> = try Vec.pop_linear(mut found)
+    Vec.drain_with(move found) { move s => StreamingSocket.close(move s) }
+    popped
+}
+
+priv linear enum ArmEvent {
+    Won {
+        arm: u8
+        sock: StreamingSocket
+        cf_ip: str
+        domain: str
+        rtt_ns: u64
+    }
+    Failed {
+        arm: u8
+        cf_ip: str
+        domain: str
+        err: freetg.transport.TransportError
+    }
+    StaggerFired
+}
+
+priv fn arm_event_close(move ev: ArmEvent) needs { std.sys.Net, tls.Tls } {
+    match move ev {
+        .Won { arm: _, sock, cf_ip, domain, rtt_ns: _ } => {
+            let _ = cf_ip
+            let _ = domain
+            StreamingSocket.close(move sock)
+        }
+        .Failed { arm: _, cf_ip, domain, err } => {
+            let _ = cf_ip
+            let _ = domain
+            let _ = err
+        }
+        .StaggerFired => {}
+    }
+}
+
+priv fn send_arm_event(
+    ch: std.sync.Channel<ArmEvent>,
+    move ev: ArmEvent,
+) needs { std.sys.Net, tls.Tls } {
+    match ch.try_send(move ev) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => arm_event_close(move item),
+        .Err(.Closed { item }) => arm_event_close(move item),
+    }
+}
+
+priv fn run_stagger_timer(ch: std.sync.Channel<ArmEvent>) needs { std.sys.Net, std.tasks.Tasks, tls.Tls } {
+    let fired = try {
+        std.tasks.sleep(std.time.millis(HAPPY_EYEBALLS_STAGGER_MS))?
+        true
+    } catch {
+        std.tasks.Cancelled => false
+    }
+    if fired {
+        send_arm_event(ch, .StaggerFired)
+    }
+}
+
+priv struct ArmSpec {
+    req: DialRequest
+    domain: str
+}
+
+priv fn run_public_arm(
+    arm: u8,
+    req: DialRequest,
+    domain: str,
+    roots: Shared<tls.TrustStore>,
+    ch: std.sync.Channel<ArmEvent>,
+    done: std.sync.Atomic<bool>,
+) needs { std.sys.Clock, std.sys.Net, tls.Tls, StreamDialer } {
+    let t0 = std.sys.Clock.now()
+    let cf_ip = req.cf_ip.clone()
+    let dom = domain.clone()
+    let res = try StreamDialer.dial(req, roots)
+    match move res {
+        .Ok(sock) => {
+            if done.load(.Acquire) {
+                StreamingSocket.close(move sock)
+                return
+            }
+            let now_ns = std.sys.Clock.now()
+            let rtt_ns = if now_ns > t0 { now_ns - t0 } else { 1_000_000 }
+            send_arm_event(ch, .Won { arm, sock, cf_ip, domain: dom, rtt_ns })
+        }
+        .Err(err) => {
+            if !done.load(.Acquire) {
+                send_arm_event(ch, .Failed { arm, cf_ip, domain: dom, err })
+            }
+        }
+    }
+}
+
+priv fn run_public_arm_from_channel(
+    arm: u8,
+    spec_ch: std.sync.Channel<ArmSpec>,
+    roots: Shared<tls.TrustStore>,
+    ch: std.sync.Channel<ArmEvent>,
+    done: std.sync.Atomic<bool>,
+) needs { std.sys.Clock, std.sys.Net, tls.Tls, StreamDialer } {
+    if (try spec_ch.recv()) is .Ok(spec) {
+        run_public_arm(arm, spec.req, spec.domain, roots, ch, done)
+    }
+}
+
+priv fn make_public_dial_req(
+    dc: u16,
+    dst_ip: str,
+    cf_ip: str,
+    cf_port: u16,
+    base_domain: str,
+    use_tls: bool,
+    frag_tls: bool,
+) -> DialRequest {
+    let cf_host = "kws$dc.$base_domain"
+    DialRequest {
+        dc,
+        dst_ip: dst_ip.clone(),
+        cf_ip: cf_ip.clone(),
+        cf_port,
+        sni_host: cf_host.clone(),
+        http_host: cf_host,
+        path: "/apiws",
+        is_cf_direct: true,
+        is_direct_tg: false,
+        use_tls,
+        frag_tls: if use_tls { frag_tls } else { false },
+        timeout_ms: CF_PUBLIC_ATTEMPT_TIMEOUT_MS,
+    }
+}
+
+priv fn pick_public_target(
+    pool: DcCarouselPool,
+    cf_port: u16,
+    exclude_ip: Option<str>,
+    mut tried_domains: Set<str>,
+    now_ns: u64,
+) -> (str, str) {
+    let (ip, dom) = Shared.with_mutex(pool.state) { mut st =>
+        let ip = st.pick_cf_ip(cf_port, exclude_ip, now_ns)
+        let dom = st.pick_public_domain(tried_domains, now_ns)
+        (ip, dom)
+    }
+    tried_domains.insert(dom.clone())
+    (ip, dom)
+}
+
+priv fn record_public_arm_failure(
+    pool: DcCarouselPool,
+    cf_ip: str,
+    cf_port: u16,
+    base_domain: str,
+    err: freetg.transport.TransportError,
+) -> bool needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let cls = classify_transport_error(err)
+    Shared.with_mutex(pool.state) { mut st =>
+        st.stats.sockets_failed += 1
+        match cls {
+            .LocalOffline => {
+                st.mark_endpoint_failed(Endpoint { ip: cf_ip.clone(), port: cf_port }, .LocalOffline, now_ns)
+                true
+            }
+            .DomainOrSni => {
+                st.cf_domain_cooldown.insert(base_domain.clone(), now_ns + CF_DOMAIN_COOLDOWN_NS)
+                false
+            }
+            .EndpointDead => {
+                st.mark_endpoint_failed(Endpoint { ip: cf_ip.clone(), port: cf_port }, .EndpointDead, now_ns)
+                false
+            }
+        }
+    }
+}
+
+priv fn record_public_arm_success(
+    pool: DcCarouselPool,
+    dc: u16,
+    cf_ip: str,
+    cf_port: u16,
+    base_domain: str,
+    rtt_ns: u64,
+) {
+    Shared.with_mutex(pool.state) { mut st =>
+        let _ = st.cf_domain_cooldown.remove(base_domain)
+        st.mark_endpoint_ok(Endpoint { ip: cf_ip.clone(), port: cf_port }, rtt_ns, .Some(dc))
+        st.last_route = .CfPool
+        st.stats.sockets_opened += 1
+    }
+}
+
+priv linear enum RoundResult {
+    Won {
+        sock: StreamingSocket
+        cf_ip: str
+        domain: str
+        rtt_ns: u64
+    }
+    Failed {
+        last_err: Option<freetg.transport.TransportError>
+        local_offline: bool
+    }
+}
+
+priv linear enum PhaseOutcome {
+    Won {
+        sock: StreamingSocket
+        cf_ip: str
+        domain: str
+        rtt_ns: u64
+    }
+    Arm1FailedEarly {
+        cf_ip: str
+        domain: str
+        err: freetg.transport.TransportError
+    }
+    DoneFailed {
+        last_err: Option<freetg.transport.TransportError>
+        local_offline: bool
+    }
+}
+
+priv fn run_happy_eyeballs_round(
+    pool: DcCarouselPool,
+    dc: u16,
+    dst_ip: str,
+    cf_port: u16,
+    use_tls: bool,
+    frag_tls: bool,
+    mut tried_domains: Set<str>,
+) -> RoundResult needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, tls.Tls, StreamDialer } {
+    let ch = std.sync.Channel.new<ArmEvent>(4)
+    defer std.sync.Channel.close_drain(move ch) { move ev => arm_event_close(move ev) }
+    let arm2_ch = std.sync.Channel.new<ArmSpec>(1)
+    defer std.sync.Channel.release(move arm2_ch)
+    let roots = Shared.share(pool.roots)
+    defer Shared.release(move roots)
+    let done = std.sync.Atomic.new(false)
+
+    let (ip1, dom1) = pick_public_target(pool, cf_port, .None, mut tried_domains, std.sys.Clock.now())
+    let req1 = make_public_dial_req(dc, dst_ip, ip1, cf_port, dom1, use_tls, frag_tls)
+
+    let phase: PhaseOutcome = scope {
+        let arm1 = fork { run_public_arm(1, req1, dom1, roots, ch, done) }
+        let timer = fork { run_stagger_timer(ch) }
+
+        let first_res = try ch.recv()
+        match move first_res {
+            .Err(_) => {
+                done.store(true, .Release)
+                std.tasks.Task.cancel(move timer)
+                std.tasks.Task.cancel(move arm1)
+                PhaseOutcome.DoneFailed { last_err: .Some(.Closed), local_offline: false }
+            }
+            .Ok(.Won { arm: _, sock, cf_ip, domain, rtt_ns }) => {
+                done.store(true, .Release)
+                std.tasks.Task.cancel(move timer)
+                std.tasks.Task.join_ok(move arm1)
+                PhaseOutcome.Won { sock, cf_ip, domain, rtt_ns }
+            }
+            .Ok(.Failed { arm: _, cf_ip, domain, err }) => {
+                // Cancel stagger timer and exit this scope cleanly before running Arm 2 uncancelled.
+                done.store(true, .Release)
+                std.tasks.Task.cancel(move timer)
+                std.tasks.Task.join_ok(move arm1)
+                PhaseOutcome.Arm1FailedEarly { cf_ip, domain, err }
+            }
+            .Ok(.StaggerFired) => {
+                std.tasks.Task.join_ok(move timer)
+                let (ip2, dom2) = pick_public_target(
+                    pool,
+                    cf_port,
+                    .Some(ip1.clone()),
+                    mut tried_domains,
+                    std.sys.Clock.now(),
+                )
+                let req2 = make_public_dial_req(dc, dst_ip, ip2, cf_port, dom2, use_tls, frag_tls)
+                let _ = arm2_ch.try_send(ArmSpec { req: req2, domain: dom2 })
+                let arm2 = fork { run_public_arm_from_channel(2, arm2_ch, roots, ch, done) }
+
+                let ev1 = try ch.recv()
+                match move ev1 {
+                    .Err(_) | .Ok(.StaggerFired) => {
+                        done.store(true, .Release)
+                        std.tasks.Task.cancel(move arm1)
+                        std.tasks.Task.cancel(move arm2)
+                        PhaseOutcome.DoneFailed { last_err: .Some(.Closed), local_offline: false }
+                    }
+                    .Ok(.Won { arm, sock, cf_ip, domain, rtt_ns }) => {
+                        done.store(true, .Release)
+                        if arm == 1 {
+                            std.tasks.Task.cancel(move arm2)
+                            std.tasks.Task.join_ok(move arm1)
+                        } else {
+                            std.tasks.Task.cancel(move arm1)
+                            std.tasks.Task.join_ok(move arm2)
+                        }
+                        PhaseOutcome.Won { sock, cf_ip, domain, rtt_ns }
+                    }
+                    .Ok(.Failed { arm, cf_ip, domain, err: err1 }) => {
+                        let off1 = record_public_arm_failure(pool, cf_ip, cf_port, domain, err1)
+                        if off1 {
+                            done.store(true, .Release)
+                            if arm == 1 {
+                                std.tasks.Task.cancel(move arm2)
+                                std.tasks.Task.join_ok(move arm1)
+                            } else {
+                                std.tasks.Task.cancel(move arm1)
+                                std.tasks.Task.join_ok(move arm2)
+                            }
+                            PhaseOutcome.DoneFailed { last_err: .Some(err1), local_offline: true }
+                        } else {
+                            let ev2 = try ch.recv()
+                            done.store(true, .Release)
+                            std.tasks.Task.join_ok(move arm1)
+                            std.tasks.Task.join_ok(move arm2)
+                            match move ev2 {
+                                .Ok(.Won { arm: _, sock, cf_ip: w_ip, domain: w_dom, rtt_ns }) => {
+                                    PhaseOutcome.Won { sock, cf_ip: w_ip, domain: w_dom, rtt_ns }
+                                }
+                                .Ok(.Failed { arm: _, cf_ip: f_ip, domain: f_dom, err: err2 }) => {
+                                    let off2 = record_public_arm_failure(pool, f_ip, cf_port, f_dom, err2)
+                                    PhaseOutcome.DoneFailed { last_err: .Some(err2), local_offline: off2 }
+                                }
+                                .Ok(.StaggerFired) | .Err(_) => {
+                                    PhaseOutcome.DoneFailed { last_err: .Some(err1), local_offline: false }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match move phase {
+        .Won { sock, cf_ip, domain, rtt_ns } => RoundResult.Won { sock, cf_ip, domain, rtt_ns },
+        .DoneFailed { last_err, local_offline } => RoundResult.Failed { last_err, local_offline },
+        .Arm1FailedEarly { cf_ip, domain, err } => {
+            let off1 = record_public_arm_failure(pool, cf_ip, cf_port, domain, err)
+            if off1 {
+                return RoundResult.Failed { last_err: .Some(err), local_offline: true }
+            }
+            // Launch Arm 2 immediately outside the cancelled timer scope without waiting 350 ms.
+            let (ip2, dom2) = pick_public_target(
+                pool,
+                cf_port,
+                .Some(ip1.clone()),
+                mut tried_domains,
+                std.sys.Clock.now(),
+            )
+            let req2 = make_public_dial_req(dc, dst_ip, ip2, cf_port, dom2, use_tls, frag_tls)
+            let t0 = std.sys.Clock.now()
+            let res2 = try StreamDialer.dial(req2, roots)
+            match move res2 {
+                .Ok(sock) => {
+                    let now_ns = std.sys.Clock.now()
+                    let rtt_ns = if now_ns > t0 { now_ns - t0 } else { 1_000_000 }
+                    RoundResult.Won { sock, cf_ip: ip2, domain: dom2, rtt_ns }
+                }
+                .Err(err2) => {
+                    let off2 = record_public_arm_failure(pool, ip2, cf_port, dom2, err2)
+                    RoundResult.Failed { last_err: .Some(err2), local_offline: off2 }
+                }
+            }
+        }
+    }
+}
+
+/// Tier 1: Connects directly to Telegram's WebSocket gateway (`149.154.167.220:443`).
+pub fn DcCarouselPool.connect_tg_direct_socket(
+    pool: DcCarouselPool,
+    dc: u16,
+    dst_ip: str,
+    is_media: bool,
+) -> StreamingSocket needs { std.sys.Clock, StreamDialer } fails { freetg.transport.TransportError } {
+    let .Some(tg_ip) = tg_direct_ws_ip(dc) else {
+        fail .Closed
+    }
+    let host = tg_direct_ws_host(dc, is_media)
+    let frag_tls = Shared.with_mutex(pool.state) { mut st => st.config.frag_tls }
+    let req = DialRequest {
+        dc,
+        dst_ip: dst_ip.clone(),
+        cf_ip: tg_ip.clone(),
+        cf_port: 443,
+        sni_host: host.clone(),
+        http_host: host,
+        path: "/apiws",
+        is_cf_direct: true,
+        is_direct_tg: true,
+        use_tls: true,
+        frag_tls,
+        timeout_ms: DIRECT_WS_CONNECT_TIMEOUT_MS,
+    }
+    let t0 = std.sys.Clock.now()
+    let res = try StreamDialer.dial(req, pool.roots)
+    match move res {
+        .Ok(sock) => {
+            let now_ns = std.sys.Clock.now()
+            let rtt_ns = if now_ns > t0 { now_ns - t0 } else { 1_000_000 }
+            let ms = (rtt_ns + 500_000) / 1_000_000
+            Shared.with_mutex(pool.state) { mut st =>
+                let _ = st.direct_ws_cooldown.remove(dc)
+                st.last_rtt_ms = .Some(if ms > 0 { ms } else { 1 })
+                st.last_dc = .Some(dc)
+                st.last_route = .TgDirect
+                st.network_state = .Ok
+                st.stats.sockets_opened += 1
+            }
+            sock
+        }
+        .Err(err) => {
+            let now_ns = std.sys.Clock.now()
+            let cls = classify_transport_error(err)
+            Shared.with_mutex(pool.state) { mut st =>
+                st.stats.sockets_failed += 1
+                if cls == .LocalOffline {
+                    st.network_state = .Offline
+                } else {
+                    st.mark_direct_ws_failed(dc, now_ns)
+                }
+            }
+            fail err
+        }
+    }
+}
+
+/// Tier 2: Connects over public Cloudflare proxy domains using 2-Arm Staggered Happy Eyeballs (350 ms).
+pub fn DcCarouselPool.connect_cf_public_socket(
+    pool: DcCarouselPool,
+    dc: u16,
+    dst_ip: str,
+    use_tls: bool,
+) -> StreamingSocket needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, tls.Tls, StreamDialer } fails { freetg.transport.TransportError } {
+    let cf_port: u16 = if use_tls { 443 } else { 80 }
+    let frag_tls = Shared.with_mutex(pool.state) { mut st => st.config.frag_tls }
+    let tried_domains: Set<str> = Set.new()
+    let last_err: Option<freetg.transport.TransportError> = .None
+
+    for _ in 0u64..2u64 {
+        let round = run_happy_eyeballs_round(
+            pool,
+            dc,
+            dst_ip,
+            cf_port,
+            use_tls,
+            frag_tls,
+            mut tried_domains,
+        )
+        match move round {
+            .Won { sock, cf_ip, domain, rtt_ns } => {
+                record_public_arm_success(pool, dc, cf_ip, cf_port, domain, rtt_ns)
+                return sock
+            }
+            .Failed { last_err: round_err, local_offline } => {
+                if round_err.is_some() {
+                    last_err = round_err
+                }
+                if local_offline {
+                    break
+                }
+            }
+        }
+    }
+
+    match last_err {
+        .Some(e) => fail e,
+        .None => fail .Closed,
+    }
+}
+
+priv struct WorkerAttemptPlan {
+    w_dom: str
+    ep: Endpoint
+    try_port80_first: bool
+    allow_port80_for_worker: bool
+    frag_tls: bool
+}
+
+priv fn connect_custom_worker_socket(
+    pool: DcCarouselPool,
+    dc: u16,
+    dst_ip: str,
+) -> StreamingSocket needs { std.sys.Clock, StreamDialer } fails { freetg.transport.TransportError } {
+    let total_workers = Shared.with_mutex(pool.state) { mut st => st.worker_domains.len() }
+    let max_attempts = if total_workers * 2 > 4 { total_workers * 2 } else { 4 }
+    let tried_eps: Set<Endpoint> = Set.new()
+    let last_err: Option<freetg.transport.TransportError> = .None
+
+    for attempt in 0u64..max_attempts {
+        let now_ns = std.sys.Clock.now()
+        let plan_opt: Option<WorkerAttemptPlan> = Shared.with_mutex(pool.state) { mut st =>
+            let avail = st.available_worker_domains(now_ns)
+            if avail.is_empty() {
+                .None
+            } else {
+                let w_dom = avail[attempt % avail.len()].clone()
+                let ep = st.pick_endpoint(tried_eps, now_ns)
+                let w_key = std.text.ascii_lower_str(w_dom)
+                let allow_p80 = st.config.allow_port80_fallback && !st.worker_no_port80.contains(w_key)
+                let p80_first = st.config.prefer_port80_cf && allow_p80
+                .Some(WorkerAttemptPlan {
+                    w_dom,
+                    ep,
+                    try_port80_first: p80_first,
+                    allow_port80_for_worker: allow_p80,
+                    frag_tls: st.config.frag_tls,
+                })
+            }
+        }
+        let .Some(plan) = plan_opt else {
+            break
+        }
+        tried_eps.insert(plan.ep.clone())
+
+        let steps: Vec<(bool, u16)> = if plan.try_port80_first {
+            [(false, 80u16), (true, plan.ep.port)]
+        } else if plan.allow_port80_for_worker {
+            [(true, plan.ep.port), (false, 80u16)]
+        } else {
+            [(true, plan.ep.port)]
+        }
+
+        let tls_timed_out = false
+        for step in steps {
+            let (use_tls, cf_port) = step
+            if !use_tls && !tls_timed_out && !plan.try_port80_first {
+                continue
+            }
+            let req = DialRequest {
+                dc,
+                dst_ip: dst_ip.clone(),
+                cf_ip: plan.ep.ip.clone(),
+                cf_port,
+                sni_host: plan.w_dom.clone(),
+                http_host: plan.w_dom.clone(),
+                path: "/apiws?dst=$dst_ip&dc=$dc",
+                is_cf_direct: false,
+                is_direct_tg: false,
+                use_tls,
+                frag_tls: if use_tls { plan.frag_tls } else { false },
+                timeout_ms: CONNECT_TIMEOUT_MS,
+            }
+            let t0 = std.sys.Clock.now()
+            let res = try StreamDialer.dial(req, pool.roots)
+            match move res {
+                .Ok(sock) => {
+                    let now_ok = std.sys.Clock.now()
+                    let rtt_ns = if now_ok > t0 { now_ok - t0 } else { 1_000_000 }
+                    Shared.with_mutex(pool.state) { mut st =>
+                        st.mark_endpoint_ok(Endpoint { ip: plan.ep.ip.clone(), port: cf_port }, rtt_ns, .Some(dc))
+                        st.last_route = .Worker
+                        if use_tls {
+                            st.record_tls_result(.Ok)
+                        } else if tls_timed_out {
+                            st.record_tls_result(.TimedOut)
+                        }
+                        st.stats.sockets_opened += 1
+                    }
+                    return sock
+                }
+                .Err(.RateLimited) => {
+                    let now_rl = std.sys.Clock.now()
+                    let wall_secs = std.time.wall_ns() / 1_000_000_000
+                    Shared.with_mutex(pool.state) { mut st =>
+                        st.stats.sockets_failed += 1
+                        st.mark_worker_rate_limited(plan.w_dom, now_rl, wall_secs)
+                    }
+                    last_err = .Some(.RateLimited)
+                    break
+                }
+                .Err(.HttpRejected { status }) => {
+                    let now_rej = std.sys.Clock.now()
+                    Shared.with_mutex(pool.state) { mut st =>
+                        st.stats.sockets_failed += 1
+                        if !use_tls && (status == 301 || status == 302 || status == 307 || status == 308 || status == 403) {
+                            let _ = st.worker_no_port80.insert(std.text.ascii_lower_str(plan.w_dom))
+                        } else {
+                            st.mark_endpoint_failed(Endpoint { ip: plan.ep.ip.clone(), port: cf_port }, .EndpointDead, now_rej)
+                        }
+                    }
+                    last_err = .Some(.HttpRejected { status })
+                }
+                .Err(err) => {
+                    let now_fail = std.sys.Clock.now()
+                    let cls = classify_transport_error(err)
+                    let timed_out = is_timeout_error(err)
+                    Shared.with_mutex(pool.state) { mut st =>
+                        st.stats.sockets_failed += 1
+                        st.mark_endpoint_failed(Endpoint { ip: plan.ep.ip.clone(), port: cf_port }, cls, now_fail)
+                    }
+                    if use_tls && timed_out {
+                        tls_timed_out = true
+                    }
+                    if cls == .LocalOffline {
+                        fail err
+                    }
+                    last_err = .Some(err)
+                }
+            }
+        }
+    }
+
+    match last_err {
+        .Some(e) => fail e,
+        .None => fail .RateLimited,
+    }
+}
+
+/// Dials a fresh upstream streaming WebSocket following the exact FreeTG cascade:
+/// Direct TG WS (DC2/DC4) -> explicit CF Port 80 -> Custom Worker -> Public CF Pool 443.
+/// Never blindly falls back to CF Port 80 on a Port 443 timeout.
+pub fn DcCarouselPool.connect_stream_socket(
+    pool: DcCarouselPool,
+    target: DcTarget,
+) -> StreamingSocket needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, tls.Tls, StreamDialer } fails { freetg.transport.TransportError } {
+    let dc = target.dc
+    let is_test_dc = target.is_test_dc
+    let is_media = target.is_media
+    let dst_ip = resolve_dc_ip(dc, is_test_dc)
+    let can_cf_public = is_cf_public_dc(dc, is_test_dc)
+    let now_ns = std.sys.Clock.now()
+    let (try_direct, prefer_p80, has_worker) = Shared.with_mutex(pool.state) { mut st =>
+        (
+            st.can_try_direct_ws(dc, is_test_dc, now_ns),
+            st.config.prefer_port80_cf,
+            st.has_custom_worker(),
+        )
+    }
+
+    let last_err: Option<freetg.transport.TransportError> = .None
+
+    if try_direct {
+        let res = try pool.connect_tg_direct_socket(dc, dst_ip, is_media)
+        match move res {
+            .Ok(sock) => return sock,
+            .Err(err) => {
+                if classify_transport_error(err) == .LocalOffline {
+                    fail err
+                }
+                last_err = .Some(err)
+            }
+        }
+    }
+
+    if prefer_p80 && can_cf_public && !has_worker {
+        let res = try pool.connect_cf_public_socket(dc, dst_ip, false)
+        match move res {
+            .Ok(sock) => return sock,
+            .Err(err) => {
+                if classify_transport_error(err) == .LocalOffline {
+                    fail err
+                }
+                last_err = .Some(err)
+            }
+        }
+    }
+
+    if has_worker {
+        let res = try connect_custom_worker_socket(pool, dc, dst_ip)
+        match move res {
+            .Ok(sock) => return sock,
+            .Err(err) => {
+                if classify_transport_error(err) == .LocalOffline {
+                    fail err
+                }
+                last_err = .Some(err)
+            }
+        }
+    }
+
+    if can_cf_public {
+        if prefer_p80 && has_worker {
+            let res = try pool.connect_cf_public_socket(dc, dst_ip, false)
+            match move res {
+                .Ok(sock) => return sock,
+                .Err(err) => {
+                    if classify_transport_error(err) == .LocalOffline {
+                        fail err
+                    }
+                    last_err = .Some(err)
+                }
+            }
+        }
+        let res = try pool.connect_cf_public_socket(dc, dst_ip, true)
+        match move res {
+            .Ok(sock) => {
+                Shared.with_mutex(pool.state) { mut st => st.record_tls_result(.Ok) }
+                return sock
+            }
+            .Err(err) => {
+                if is_timeout_error(err) {
+                    Shared.with_mutex(pool.state) { mut st => st.record_tls_result(.TimedOut) }
+                }
+                last_err = .Some(err)
+            }
+        }
+    }
+
+    match last_err {
+        .Some(e) => fail e,
+        .None => fail .Closed,
+    }
+}
+
+/// Acquires a healthy idle streaming socket for `target` or dials a fresh one.
+pub fn DcCarouselPool.acquire_stream_socket(
+    pool: DcCarouselPool,
+    target: DcTarget,
+) -> StreamingSocket needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, tls.Tls, StreamDialer } fails { freetg.transport.TransportError } {
+    if pop_idle_socket(pool, target) is .Some(sock) {
+        return sock
+    }
+    pool.connect_stream_socket(target)?
+}

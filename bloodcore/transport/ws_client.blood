@@ -43,6 +43,25 @@ priv fn random_mask() -> [u8; 4] needs { std.sys.Random } fails { TransportError
     [raw[0], raw[1], raw[2], raw[3]]
 }
 
+/// Wraps an already-upgraded `TransportStream` and any prefetched read bytes as a `WsStream`.
+pub fn WsStream.from_upgraded_stream(
+    move stream: TransportStream,
+    move rx_buf: std.bytes.Bytes,
+) -> WsStream needs { std.sys.Clock } {
+    WsStream {
+        stream,
+        rx_buf,
+        tx_buf: std.bytes.Bytes.with_capacity(4096),
+        frag_buf: std.bytes.Bytes.new(),
+        bytes_tx: 0,
+        bytes_rx: 0,
+        created_ns: std.sys.Clock.now(),
+        ping_sent_ns: .None,
+        last_rtt_ns: .None,
+        closed: false,
+    }
+}
+
 /// Upgrades an already-connected `TransportStream` to RFC 6455 WebSocket.
 pub fn WsStream.upgrade_over_stream(
     move stream: TransportStream,
@@ -92,18 +111,7 @@ pub fn WsStream.upgrade_over_stream(
         }
     }
 
-    WsStream {
-        stream,
-        rx_buf,
-        tx_buf: std.bytes.Bytes.with_capacity(4096),
-        frag_buf: std.bytes.Bytes.new(),
-        bytes_tx: 0,
-        bytes_rx: 0,
-        created_ns: std.sys.Clock.now(),
-        ping_sent_ns: .None,
-        last_rtt_ns: .None,
-        closed: false,
-    }
+    WsStream.from_upgraded_stream(move stream, move rx_buf)
 }
 
 /// Dials TCP (plus optional TLS 1.3 + SNI ClientHello fragmentation) and performs WS Upgrade.

@@ -134,9 +134,132 @@ priv fn run_transport_selftest() fails { SelftestError } {
     }
 }
 
+priv fn run_carousel_selftest() fails { SelftestError } {
+    if freetg.carousel.CF_ANYCAST_IPS.len() != 15 || freetg.carousel.CF_FALLBACK_DOMAINS.len() != 19 {
+        fail .CheckFailed { detail: "carousel_pool_sizes" }
+    }
+    if !freetg.carousel.is_blocked_public_domain("pclead.co.uk") {
+        fail .CheckFailed { detail: "carousel_blocked_domain" }
+    }
+    if freetg.carousel.decode_cfproxy_entry("twdmbzcm.com") != .Some("lovetrue.co.uk") {
+        fail .CheckFailed { detail: "carousel_caesar_decode" }
+    }
+    if freetg.carousel.sanitize_worker_domain("https://my.workers.dev/apiws") != "my.workers.dev" {
+        fail .CheckFailed { detail: "carousel_sanitize_worker" }
+    }
+    if freetg.carousel.strip_kws_subdomain("kws2-1.lovetrue.co.uk") != "lovetrue.co.uk" {
+        fail .CheckFailed { detail: "carousel_strip_kws" }
+    }
+    if freetg.carousel.resolve_dc_ip(2, false) != "149.154.167.51"
+        || freetg.carousel.tg_direct_ws_ip(2) != .Some("149.154.167.220")
+        || freetg.carousel.tg_direct_ws_host(2, true) != "kws2-1.web.telegram.org"
+        || !freetg.carousel.is_cf_public_dc(2, false)
+    {
+        fail .CheckFailed { detail: "carousel_dc_resolution" }
+    }
+    if freetg.carousel.classify_transport_error(.Io { kind: .Other { code: 10051 }, path: "" }) != .LocalOffline
+        || !freetg.carousel.is_timeout_error(.Io { kind: .TimedOut, path: "" })
+    {
+        fail .CheckFailed { detail: "carousel_classifier" }
+    }
+
+    let st = freetg.carousel.CarouselState.new(freetg.carousel.CarouselConfig {
+        worker_domain: "my.workers.dev",
+    })
+    st.merge_public_domains("twdmbzcm.com\n")
+    st.record_tls_result(.Ok)
+    st.record_tls_result(.TimedOut)
+    st.record_tls_result(.OtherError)
+    st.record_live_rtt(12_000_000, .Some(2))
+    let ep = st.pick_endpoint(Set.new(), 0)
+    st.mark_endpoint_ok(ep, 10_000_000, .Some(2))
+    st.mark_endpoint_failed(ep, .EndpointDead, 100)
+    st.mark_domain_failed("kws2.lovetrue.co.uk", 100)
+    st.mark_direct_ws_failed(2, 100)
+    st.mark_worker_rate_limited("my.workers.dev", 100, 86_300)
+    let _ = st.can_try_direct_ws(2, false, 100)
+    let _ = st.available_worker_domains(100)
+    let _ = st.pick_public_domain(Set.new(), 100)
+    let _ = st.pick_cf_ip(443, .None, 100)
+    let _ = st.get_pool_health(100)
+    st.clear_all_cooldowns()
+    if freetg.carousel.DIRECT_WS_FREEZE_THRESHOLD != 24_576
+        || freetg.carousel.DEFAULT_POOL_SIZE_PER_DC != 3
+        || freetg.carousel.MAX_IDLE_STREAM_AGE_NS != 45_000_000_000
+        || freetg.carousel.CONNECT_TIMEOUT_MS != 3_000
+        || freetg.carousel.DIRECT_WS_CONNECT_TIMEOUT_MS != 1_500
+        || freetg.carousel.CF_PUBLIC_ATTEMPT_TIMEOUT_MS != 1_800
+        || freetg.carousel.HAPPY_EYEBALLS_STAGGER_MS != 350
+        || freetg.carousel.DIRECT_WS_COOLDOWN_NS != 600_000_000_000
+        || freetg.carousel.ENDPOINT_COOLDOWN_NS != 30_000_000_000
+        || freetg.carousel.CF_DOMAIN_COOLDOWN_NS != 180_000_000_000
+    {
+        fail .CheckFailed { detail: "carousel_constants" }
+    }
+}
+
 priv fn run_selftest() needs { std.sys.Random } fails { SelftestError } {
     run_crypto_selftest()?
     run_transport_selftest()?
+    run_carousel_selftest()?
+}
+
+priv fn probe_carousel_dc(
+    dc: u16,
+    is_media: bool,
+    worker_domain: str,
+    prefer_port80_cf: bool,
+    frag_tls: bool,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } fails { freetg.transport.TransportError } {
+    let store = try { tls.TrustStore.system()? } catch {
+        e => fail .Tls { detail: "system_roots: $e" }
+    }
+    let roots = Shared.new(move store)
+    let pool = freetg.carousel.DcCarouselPool.new(
+        freetg.carousel.CarouselConfig {
+            worker_domain: worker_domain.clone(),
+            pool_size: 1,
+            frag_tls,
+            prefer_port80_cf,
+        },
+        move roots,
+    )
+    let pool_handle = freetg.carousel.DcCarouselPool.share(pool)
+    defer freetg.carousel.DcCarouselPool.close(move pool)
+    defer freetg.carousel.DcCarouselPool.release(move pool_handle)
+
+    pool.merge_public_domains("")
+    let _ = pool.config()
+    let target = freetg.carousel.DcTarget { dc, is_test_dc: false, is_media }
+    let summary = provide { freetg.carousel.StreamDialer.Live } {
+        let sock = pool.acquire_stream_socket(target)?
+        errdefer freetg.carousel.StreamingSocket.close(move sock)
+        let ep = sock.endpoint()
+        let line = "PROBE_DC_OK dc=$dc host=${sock.host} endpoint=${ep.ip}:${ep.port} direct=${sock.is_direct_tg} tls=${sock.is_tls()}"
+        let _ = sock.is_closed()
+        let _ = sock.created_ns()
+        let _ = sock.is_idle_healthy(std.sys.Clock.now(), freetg.carousel.MAX_IDLE_STREAM_AGE_NS)
+        sock.send_ping()?
+        sock.send_ws(b"")?
+        sock.send_ws_batch([])?
+        if sock.take_last_rtt_ns() is .Some(rtt) {
+            pool.record_live_rtt(rtt, .Some(dc))
+        }
+        let tx = sock.bytes_tx()
+        let rx = sock.bytes_rx()
+        pool.record_traffic(true, 0, tx, rx)
+        let _ = pool.return_idle_socket(move sock, target)
+        let _ = pool.active_idle_count()
+        pool.flush_stream_idle()
+        line
+    }
+    let _ = pool.get_pool_health()
+    let _ = pool.stats()
+    pool.mark_direct_ws_failed(dc)
+    pool.mark_domain_failed("kws2.lovetrue.co.uk")
+    pool.mark_endpoint_failed(freetg.carousel.Endpoint { ip: "141.101.120.15", port: 443 }, .EndpointDead)
+    pool.clear_all_cooldowns()
+    summary
 }
 
 priv fn probe_ws_endpoint(
@@ -230,10 +353,47 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.
             }
             return 1
         }
+        if cmd == "--probe-dc" && args.len() >= 2 {
+            let dc = (std.num.parse_u64(args[1]) ?? 2).to_u16()
+            let is_media = false
+            let worker_domain = ""
+            let prefer_port80_cf = false
+            let frag_tls = false
+            let i: u64 = 2
+            while i < args.len() {
+                let flag = args[i]
+                if flag == "--media" {
+                    is_media = true
+                } else if flag == "--port80" {
+                    prefer_port80_cf = true
+                } else if flag == "--frag-tls" {
+                    frag_tls = true
+                } else if flag == "--worker" && i + 1 < args.len() {
+                    i += 1
+                    worker_domain = args[i].clone()
+                }
+                i += 1
+            }
+            let out: Option<str> = provide { std.tasks.PoolTasks, tls.Unaudited } {
+                try {
+                    .Some(probe_carousel_dc(dc, is_media, worker_domain, prefer_port80_cf, frag_tls)?)
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("PROBE_DC_FAILED: $e")
+                        .None
+                    }
+                }
+            }
+            if out is .Some(line) {
+                std.sys.Stdio.write_out("$line\n")?
+                return 0
+            }
+            return 1
+        }
     }
 
     std.sys.Stdio.write_out(
-        "FreeTG BloodCore $VERSION (experimental Stage 2: crypto + WS/TLS 1.3 + SNI frag)\nUsage: freetg-bloodcore [--version | --selftest | --probe-ws <ip> <port> <host> [--frag-tls]]\n",
+        "FreeTG BloodCore $VERSION (experimental Stage 3: crypto + WS/TLS 1.3 + DcCarouselPool)\nUsage: freetg-bloodcore [--version | --selftest | --probe-ws <ip> <port> <host> [--frag-tls] | --probe-dc <dc> [--media] [--worker <dom>] [--port80] [--frag-tls]]\n",
     )?
     0
 }
