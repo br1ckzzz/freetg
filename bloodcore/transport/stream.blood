@@ -150,11 +150,10 @@ priv fn send_fd_all(
     if data.len() == 0 {
         return
     }
-    let tx = std.bytes.Bytes.with_capacity(data.len())
-    tx.push_bytes(data)
+    let empty: [u8] = []
     let off: u64 = 0
-    while off < tx.len() {
-        let res = try std.sys.Net.send_from(fd, tx, off)
+    while off < data.len() {
+        let res = try std.sys.Net.send_vectored2(fd, data[off..data.len()], empty)
         match res {
             .Ok(n) => {
                 if n == 0 {
@@ -183,12 +182,11 @@ priv fn send_fd_all_deadline(
     if data.len() == 0 {
         return
     }
-    let tx = std.bytes.Bytes.with_capacity(data.len())
-    tx.push_bytes(data)
+    let empty: [u8] = []
     let off: u64 = 0
-    while off < tx.len() {
+    while off < data.len() {
         check_deadline(deadline_ns)?
-        let res = try std.sys.Net.send_from(fd, tx, off)
+        let res = try std.sys.Net.send_vectored2(fd, data[off..data.len()], empty)
         match res {
             .Ok(n) => {
                 if n == 0 {
@@ -484,6 +482,18 @@ pub fn TransportStream.connect_tls_deadline(
         .Some(_) => TransportStream.wrap_tls_deadline(move fd, sni_host, roots, frag_tls, deadline_ns)?,
         .None => TransportStream.wrap_tls(move fd, sni_host, roots, frag_tls)?,
     }
+}
+
+/// Borrows the underlying OS socket descriptor for `std.sys.Poll` registration.
+pub fn TransportStream.borrow_fd(s: view TransportStream) -> std.os.BorrowedFd from { s } {
+    std.os.Fd.borrow(s.fd)
+}
+
+/// Returns `true` if decrypted plaintext or unopened TLS ciphertext is buffered in memory.
+///
+/// Reactors using `std.sys.Poll` must drain buffered RX before sleeping on OS poll readiness.
+pub fn TransportStream.has_buffered_rx(s: TransportStream) -> bool {
+    !s.rx_plain.is_empty() || !s.rx_cipher.is_empty()
 }
 
 /// Returns `true` if this stream is protected by TLS 1.3.

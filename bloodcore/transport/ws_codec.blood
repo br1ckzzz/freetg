@@ -183,6 +183,22 @@ pub fn encode_ws_server_frame(
     out.push_bytes(payload)
 }
 
+/// Decoded RFC 6455 frame header metadata returned by `decode_ws_frame_into`.
+@derive(Copy, Eq, Show)
+pub struct WsFrameMeta {
+    pub fin: bool
+    pub opcode: u8
+    pub payload_len: u64
+    pub consumed: u64
+}
+
+/// Incremental result of decoding one RFC 6455 frame directly into a caller-supplied buffer.
+@derive(Copy, Eq, Show)
+pub enum WsFrameDecodeInto {
+    Incomplete,
+    Frame(WsFrameMeta),
+}
+
 /// One decoded RFC 6455 frame and how many wire bytes it consumed.
 @derive(Eq, Show)
 pub struct WsDecodedFrame {
@@ -214,8 +230,15 @@ priv fn read_u64_be(buf: [u8], at: u64) -> u64 {
         | buf[at + 7].to_u64()
 }
 
-/// Decodes one RFC 6455 frame from `buf`, rejecting frames exceeding `max_frame` immediately.
-pub fn decode_ws_frame(buf: [u8], max_frame: u64) -> WsFrameDecode fails { TransportError } {
+/// Decodes one RFC 6455 frame from `buf`, appending and unmasking its payload directly into `out`.
+///
+/// Rejects frames exceeding `max_frame` immediately on header inspection before modifying `out`.
+/// Performs zero heap allocations once `out` has sufficient spare capacity.
+pub fn decode_ws_frame_into(
+    buf: [u8],
+    max_frame: u64,
+    mut out: std.bytes.Bytes,
+) -> WsFrameDecodeInto fails { TransportError } {
     if buf.len() < 2 {
         return .Incomplete
     }
@@ -257,29 +280,42 @@ pub fn decode_ws_frame(buf: [u8], max_frame: u64) -> WsFrameDecode fails { Trans
         return .Incomplete
     }
 
-    let payload_start = hdr_len + mask_len
-    let payload = if masked {
-        let mask: [u8; 4] = [
-            buf[hdr_len],
-            buf[hdr_len + 1],
-            buf[hdr_len + 2],
-            buf[hdr_len + 3],
-        ]
-        let out = std.bytes.Bytes.with_capacity(payload_len)
+    if payload_len > 0 {
+        let payload_start = hdr_len + mask_len
+        let dst_start = out.len()
         out.push_bytes(buf[payload_start..total_len])
-        let dst = out.slice_mut(0, payload_len)
-        for i in 0u64..payload_len {
-            dst[i] ^= mask[i & 3]
+        if masked {
+            let mask: [u8; 4] = [
+                buf[hdr_len],
+                buf[hdr_len + 1],
+                buf[hdr_len + 2],
+                buf[hdr_len + 3],
+            ]
+            let dst = out.slice_mut(dst_start, dst_start + payload_len)
+            for i in 0u64..payload_len {
+                dst[i] ^= mask[i & 3]
+            }
         }
-        out.into_vec()
-    } else {
-        buf[payload_start..total_len].to_vec()
     }
 
-    .Frame(WsDecodedFrame {
+    .Frame(WsFrameMeta {
         fin,
         opcode,
-        payload,
+        payload_len,
         consumed: total_len,
     })
+}
+
+/// Decodes one RFC 6455 frame from `buf`, rejecting frames exceeding `max_frame` immediately.
+pub fn decode_ws_frame(buf: [u8], max_frame: u64) -> WsFrameDecode fails { TransportError } {
+    let out = std.bytes.Bytes.new()
+    match decode_ws_frame_into(buf, max_frame, mut out)? {
+        .Incomplete => .Incomplete,
+        .Frame(meta) => .Frame(WsDecodedFrame {
+            fin: meta.fin,
+            opcode: meta.opcode,
+            payload: out.into_vec(),
+            consumed: meta.consumed,
+        }),
+    }
 }

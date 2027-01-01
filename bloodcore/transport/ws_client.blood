@@ -12,6 +12,14 @@ pub enum WsPoll {
     Closed,
 }
 
+/// Non-blocking zero-alloc WebSocket receive poll outcome from `WsStream.try_recv_message_into`.
+@derive(Copy, Eq, Show)
+pub enum WsPollInto {
+    Message { len: u64 },
+    Pending,
+    Closed,
+}
+
 /// Connection options for dialing an upstream WebSocket endpoint (TG Direct WS, CF Pool, or Worker).
 @derive(Eq, Show)
 pub struct WsConnectConfig {
@@ -268,9 +276,11 @@ priv fn send_control_reply(
 pub fn WsStream.recv_message(
     mut ws: WsStream,
 ) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    let out = std.bytes.Bytes.new()
     while !ws.closed {
-        let frame = loop {
-            match decode_ws_frame(ws.rx_buf.view_of(), MAX_WS_FRAME)? {
+        out.clear()
+        let meta = loop {
+            match decode_ws_frame_into(ws.rx_buf.view_of(), MAX_WS_FRAME, mut out)? {
                 .Incomplete => {
                     let got = ws.stream.read_into(mut ws.rx_buf, 16_384)?
                     if got == 0 {
@@ -278,27 +288,27 @@ pub fn WsStream.recv_message(
                         return .None
                     }
                 }
-                .Frame(f) => {
-                    ws.rx_buf.consume(f.consumed)
-                    ws.bytes_rx += f.consumed
-                    break f
+                .Frame(m) => {
+                    ws.rx_buf.consume(m.consumed)
+                    ws.bytes_rx += m.consumed
+                    break m
                 }
             }
         }
 
-        if frame.opcode == WS_OP_CLOSE {
+        if meta.opcode == WS_OP_CLOSE {
             ws.closed = true
-            let close_len = if frame.payload.len() >= 2 { 2 } else { 0 }
-            let _ = send_control_reply(mut ws, WS_OP_CLOSE, frame.payload.view_of()[0..close_len])
+            let close_len = if meta.payload_len >= 2 { 2 } else { 0 }
+            let _ = send_control_reply(mut ws, WS_OP_CLOSE, out.view_range(0, close_len))
             return .None
         }
 
-        if frame.opcode == WS_OP_PING {
-            let _ = send_control_reply(mut ws, WS_OP_PONG, frame.payload.view_of())
+        if meta.opcode == WS_OP_PING {
+            let _ = send_control_reply(mut ws, WS_OP_PONG, out.view_range(0, meta.payload_len))
             continue
         }
 
-        if frame.opcode == WS_OP_PONG {
+        if meta.opcode == WS_OP_PONG {
             if ws.ping_sent_ns is .Some(sent_ns) {
                 let now_ns = std.sys.Clock.now()
                 let delta = if now_ns > sent_ns { now_ns - sent_ns } else { 0 }
@@ -309,15 +319,15 @@ pub fn WsStream.recv_message(
             continue
         }
 
-        if frame.opcode == WS_OP_CONT || frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY {
-            if frame.fin && ws.frag_buf.is_empty() {
-                return .Some(frame.payload)
+        if meta.opcode == WS_OP_CONT || meta.opcode == WS_OP_TEXT || meta.opcode == WS_OP_BINARY {
+            if meta.fin && ws.frag_buf.is_empty() {
+                return .Some(out.into_vec())
             }
-            if ws.frag_buf.len() + frame.payload.len() > MAX_WS_FRAME {
-                fail .WsFrameTooLarge { len: ws.frag_buf.len() + frame.payload.len() }
+            if ws.frag_buf.len() + meta.payload_len > MAX_WS_FRAME {
+                fail .WsFrameTooLarge { len: ws.frag_buf.len() + meta.payload_len }
             }
-            ws.frag_buf.push_bytes(frame.payload.view_of())
-            if !frame.fin {
+            ws.frag_buf.push_bytes(out.view_range(0, meta.payload_len))
+            if !meta.fin {
                 continue
             }
             let msg = ws.frag_buf.view_of().to_vec()
@@ -328,6 +338,18 @@ pub fn WsStream.recv_message(
     .None
 }
 
+/// Borrows the underlying OS socket descriptor for `std.sys.Poll` registration.
+pub fn WsStream.borrow_fd(ws: view WsStream) -> std.os.BorrowedFd from { ws } {
+    ws.stream.borrow_fd()
+}
+
+/// Returns `true` if WebSocket frame bytes or underlying TLS plaintext/ciphertext are buffered.
+///
+/// Reactors using `std.sys.Poll` must drain buffered RX before sleeping on OS poll readiness.
+pub fn WsStream.has_buffered_rx(ws: WsStream) -> bool {
+    !ws.rx_buf.is_empty() || ws.stream.has_buffered_rx()
+}
+
 /// Switches the underlying transport socket between non-blocking and blocking mode.
 pub fn WsStream.set_nonblocking(
     ws: WsStream,
@@ -336,18 +358,28 @@ pub fn WsStream.set_nonblocking(
     ws.stream.set_nonblocking(on)?
 }
 
-/// Non-blocking WebSocket receive poll. Automatically answers `PING`, tracks `PONG` RTT,
-/// reassembles continuation frames, and returns `.Pending` on `WouldBlock`.
-pub fn WsStream.try_recv_message(
+/// Non-blocking WebSocket receive poll that writes the complete decoded message (including
+/// continuation reassembly) directly into `out`.
+///
+/// Automatically answers `PING`, tracks `PONG` RTT, and returns `.Pending` on `WouldBlock`.
+/// On `.Pending`, `.Closed`, or error, any scratch bytes decoded into `out` are truncated back
+/// to `out`'s entry length. Performs zero per-frame `Vec` allocations in the steady-state
+/// single-frame path once `out` has sufficient capacity.
+pub fn WsStream.try_recv_message_into(
     mut ws: WsStream,
-) -> WsPoll needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    mut out: std.bytes.Bytes,
+) -> WsPollInto needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
     if ws.closed {
         let _ = ws.probe_idle_alive(0, 0)
+        let _ = ws.has_buffered_rx()
+        let _ = ws.borrow_fd()
         return .Closed
     }
+    let base = out.len()
     while !ws.closed {
-        let frame = loop {
-            match decode_ws_frame(ws.rx_buf.view_of(), MAX_WS_FRAME)? {
+        out.truncate(base)
+        let meta = loop {
+            match decode_ws_frame_into(ws.rx_buf.view_of(), MAX_WS_FRAME, mut out)? {
                 .Incomplete => {
                     match ws.stream.try_read_into(mut ws.rx_buf, 16_384)? {
                         .Eof => {
@@ -358,27 +390,29 @@ pub fn WsStream.try_recv_message(
                         .Bytes { .. } => {}
                     }
                 }
-                .Frame(f) => {
-                    ws.rx_buf.consume(f.consumed)
-                    ws.bytes_rx += f.consumed
-                    break f
+                .Frame(m) => {
+                    ws.rx_buf.consume(m.consumed)
+                    ws.bytes_rx += m.consumed
+                    break m
                 }
             }
         }
 
-        if frame.opcode == WS_OP_CLOSE {
+        if meta.opcode == WS_OP_CLOSE {
             ws.closed = true
-            let close_len = if frame.payload.len() >= 2 { 2 } else { 0 }
-            let _ = send_control_reply(mut ws, WS_OP_CLOSE, frame.payload.view_of()[0..close_len])
+            let close_len = if meta.payload_len >= 2 { 2 } else { 0 }
+            let _ = send_control_reply(mut ws, WS_OP_CLOSE, out.view_range(base, base + close_len))
+            out.truncate(base)
             return .Closed
         }
 
-        if frame.opcode == WS_OP_PING {
-            let _ = send_control_reply(mut ws, WS_OP_PONG, frame.payload.view_of())
+        if meta.opcode == WS_OP_PING {
+            let _ = send_control_reply(mut ws, WS_OP_PONG, out.view_range(base, base + meta.payload_len))
+            out.truncate(base)
             continue
         }
 
-        if frame.opcode == WS_OP_PONG {
+        if meta.opcode == WS_OP_PONG {
             if ws.ping_sent_ns is .Some(sent_ns) {
                 let now_ns = std.sys.Clock.now()
                 let delta = if now_ns > sent_ns { now_ns - sent_ns } else { 0 }
@@ -386,26 +420,46 @@ pub fn WsStream.try_recv_message(
                 ws.last_rtt_ns = .Some(rtt)
                 ws.ping_sent_ns = .None
             }
+            out.truncate(base)
             continue
         }
 
-        if frame.opcode == WS_OP_CONT || frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY {
-            if frame.fin && ws.frag_buf.is_empty() {
-                return .Message { data: frame.payload }
+        if meta.opcode == WS_OP_CONT || meta.opcode == WS_OP_TEXT || meta.opcode == WS_OP_BINARY {
+            if meta.fin && ws.frag_buf.is_empty() {
+                return .Message { len: meta.payload_len }
             }
-            if ws.frag_buf.len() + frame.payload.len() > MAX_WS_FRAME {
-                fail .WsFrameTooLarge { len: ws.frag_buf.len() + frame.payload.len() }
+            if ws.frag_buf.len() + meta.payload_len > MAX_WS_FRAME {
+                out.truncate(base)
+                fail .WsFrameTooLarge { len: ws.frag_buf.len() + meta.payload_len }
             }
-            ws.frag_buf.push_bytes(frame.payload.view_of())
-            if !frame.fin {
+            ws.frag_buf.push_bytes(out.view_range(base, base + meta.payload_len))
+            out.truncate(base)
+            if !meta.fin {
                 continue
             }
-            let msg = ws.frag_buf.view_of().to_vec()
+            let total_len = ws.frag_buf.len()
+            out.push_bytes(ws.frag_buf.view_of())
             ws.frag_buf.clear()
-            return .Message { data: msg }
+            return .Message { len: total_len }
         }
+
+        out.truncate(base)
     }
+    out.truncate(base)
     .Closed
+}
+
+/// Non-blocking WebSocket receive poll. Automatically answers `PING`, tracks `PONG` RTT,
+/// reassembles continuation frames, and returns `.Pending` on `WouldBlock`.
+pub fn WsStream.try_recv_message(
+    mut ws: WsStream,
+) -> WsPoll needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    let out = std.bytes.Bytes.new()
+    match ws.try_recv_message_into(mut out)? {
+        .Message { .. } => .Message { data: out.into_vec() },
+        .Pending => .Pending,
+        .Closed => .Closed,
+    }
 }
 
 /// Takes and clears the most recently measured `WS PING/PONG` RTT in nanoseconds.
