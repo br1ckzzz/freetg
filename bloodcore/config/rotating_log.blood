@@ -1,0 +1,250 @@
+/// Rotating, secret-redacting file logger (`proxy.log` -> `proxy.log.1`) for FreeTG BloodCore.
+/// Never leaks MTProto secrets and swallows disk I/O failures so logging can never crash the proxy.
+namespace freetg.config
+
+/// Default log filename inside the FreeTG configuration directory.
+pub const LOG_FILENAME: str = "proxy.log"
+
+/// Default maximum log size in MiB before rotating to `proxy.log.1`.
+pub const DEFAULT_LOG_MAX_MB: u64 = 5
+
+priv const BYTES_PER_MIB: u64 = 1_048_576
+priv const MAX_LOG_MB_CAP: u64 = std.u64.MAX / BYTES_PER_MIB
+
+/// Configuration for `RotatingFileLog`.
+@derive(Eq)
+pub struct RotatingLogConfig {
+    pub path: str
+    pub max_bytes: u64
+    pub secret_hex: str
+}
+
+impl Show for RotatingLogConfig {
+    fn show(cfg: RotatingLogConfig, mut out: str) {
+        out.push("RotatingLogConfig { path: \"")
+        out.push(cfg.path)
+        out.push("\", max_bytes: ")
+        std.text.push_u64(mut out, cfg.max_bytes)
+        out.push(", secret_hex: <REDACTED> }")
+    }
+}
+
+/// Safe value-type state for a size-capped rotating log file (`proxy.log` -> `proxy.log.1`).
+/// Designed to be owned directly or wrapped in a `Mutex` for concurrent proxy logging.
+@derive(Eq, Show)
+pub struct RotatingFileLog {
+    pub cfg: RotatingLogConfig
+    pub approx_bytes: u64 = 0
+    pub initialized: bool = false
+}
+
+/// Returns the default `proxy.log` path inside `config_dir`.
+pub fn log_file_path(config_dir: str) -> str {
+    std.path.join(config_dir, LOG_FILENAME)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn bytes_eq_ascii_ci(hay: [u8], start: u64, needle: [u8]) -> bool {
+    if start + needle.len() > hay.len() {
+        return false
+    }
+    for i in 0u64..needle.len() {
+        if ascii_lower_byte(hay[start + i]) != ascii_lower_byte(needle[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_to_str_lossless(buf: std.bytes.Bytes) -> str {
+    (try buf.to_str()).ok() ?? std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn redact_url_secret_params(input: str) -> str {
+    let n = input.len()
+    if n < 39 {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if bytes_eq_ascii_ci(input, i, b"secret=") {
+            let val_start = i + 7
+            let hex_len: u64 = 0
+            while val_start + hex_len < n && is_ascii_hex_byte(input.byte(val_start + hex_len)) {
+                hex_len += 1
+            }
+            if hex_len >= 32 {
+                let consume = if hex_len >= 34 && bytes_eq_ascii_ci(input, val_start, b"dd") {
+                    if hex_len > 66 { 66u64 } else { hex_len }
+                } else {
+                    if hex_len > 64 { 64u64 } else { hex_len }
+                }
+                for j in i..val_start {
+                    out.push_byte(input.byte(j))
+                }
+                out.push_bytes(b"<REDACTED>")
+                i = val_start + consume
+                continue
+            }
+        }
+        out.push_byte(input.byte(i))
+        i += 1
+    }
+    bytes_to_str_lossless(out)
+}
+
+priv fn replace_ascii_ci(input: str, needle: str, replacement: str) -> str {
+    let n = input.len()
+    let m = needle.len()
+    if m == 0 || n < m {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if i + m <= n && bytes_eq_ascii_ci(input, i, needle) {
+            out.push_str(replacement)
+            i += m
+        } else {
+            out.push_byte(input.byte(i))
+            i += 1
+        }
+    }
+    bytes_to_str_lossless(out)
+}
+
+/// Redacts any occurrence of `secret_hex` (case-insensitive when 32 hex chars),
+/// `dd<secret_hex>`, and any `secret=dd<32+ hex>` / `secret=<32+ hex>` query parameter
+/// value in `tg://proxy` URLs, replacing the secret bytes with `<REDACTED>`.
+pub fn redact_log_line(line: str, secret_hex: str) -> str {
+    let out = redact_url_secret_params(line)
+    let trimmed = secret_hex.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+
+    let core = if trimmed.len() == 34 && bytes_eq_ascii_ci(trimmed, 0, b"dd") {
+        trimmed[2..34].clone()
+    } else {
+        trimmed.clone()
+    }
+
+    if core.len() == 32 {
+        let dd_core = "dd$core"
+        out = replace_ascii_ci(out, dd_core, "<REDACTED>")
+        out = replace_ascii_ci(out, core, "<REDACTED>")
+    } else if trimmed.len() >= 16 {
+        let dd_raw = "dd$trimmed"
+        out = out.replace(dd_raw, "<REDACTED>")
+        out = out.replace(trimmed, "<REDACTED>")
+    }
+    out
+}
+
+priv fn ensure_single_newline(line: str) -> str {
+    let end = line.len()
+    while end > 0 && (line.byte(end - 1) == 10 || line.byte(end - 1) == 13) {
+        end -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(end + 1)
+    for i in 0u64..end {
+        out.push_byte(line.byte(i))
+    }
+    out.push_byte(10)
+    bytes_to_str_lossless(out)
+}
+
+/// Constructs a `RotatingFileLog` configured for `path`, `max_mb` MiB cap (`0` disables
+/// rotation/cap), and `secret_hex` for redaction.
+pub fn RotatingFileLog.new(
+    path: str,
+    max_mb: u64,
+    secret_hex: str,
+) -> RotatingFileLog {
+    let max_bytes: u64 = if max_mb == 0 {
+        0
+    } else {
+        let clamped_mb = if max_mb > MAX_LOG_MB_CAP { MAX_LOG_MB_CAP } else { max_mb }
+        clamped_mb * BYTES_PER_MIB
+    }
+    RotatingFileLog {
+        cfg: RotatingLogConfig {
+            path: path.clone(),
+            max_bytes,
+            secret_hex: secret_hex.clone(),
+        },
+        approx_bytes: 0,
+        initialized: false,
+    }
+}
+
+priv fn probe_existing_size(path: str) -> u64 needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(st) {
+        return st.len
+    }
+    0
+}
+
+priv fn rotate_log_file(path: str) needs { std.sys.Fs } {
+    let backup_path = "${path}.1"
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        return
+    }
+    let renamed = (try std.sys.Fs.rename(path, backup_path)).is_ok()
+    if !renamed {
+        let _ = (try std.sys.Fs.remove(backup_path)).is_ok()
+        let _ = (try std.sys.Fs.rename(path, backup_path)).is_ok()
+    }
+}
+
+/// Redacts `raw_line`, ensures a single trailing `\n`, rotates `path` -> `${path}.1`
+/// when exceeding `max_bytes`, and appends the line. All disk I/O errors are swallowed
+/// cleanly so logging can never crash the proxy.
+pub fn RotatingFileLog.write_line(
+    mut log: RotatingFileLog,
+    raw_line: str,
+) needs { std.sys.Fs } {
+    if log.cfg.path.trim().is_empty() {
+        return
+    }
+
+    let redacted = redact_log_line(raw_line, log.cfg.secret_hex)
+    let formatted = ensure_single_newline(redacted)
+    let line_bytes = formatted.len()
+
+    if !log.initialized {
+        if (try std.path.parent(log.cfg.path)) is .Ok(parent) && !parent.is_empty() {
+            let _ = (try std.sys.Fs.make_dir_all(parent)).is_ok()
+        }
+        log.approx_bytes = probe_existing_size(log.cfg.path)
+        log.initialized = true
+    }
+
+    if log.cfg.max_bytes > 0
+        && log.approx_bytes > 0
+        && (log.approx_bytes >= log.cfg.max_bytes
+            || line_bytes > (log.cfg.max_bytes - log.approx_bytes))
+    {
+        rotate_log_file(log.cfg.path)
+        log.approx_bytes = 0
+    }
+
+    if (try std.sys.Fs.open(log.cfg.path, .Append)) is .Ok(fd) {
+        defer std.sys.Fs.close_quiet(move fd)
+        if (try std.sys.Fs.write_all(fd, formatted)).is_ok() {
+            log.approx_bytes += line_bytes
+        }
+    }
+}

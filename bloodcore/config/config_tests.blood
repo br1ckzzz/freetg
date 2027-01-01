@@ -366,3 +366,301 @@ test "carousel_cache_disk_load_save_and_ttl_in_simhost" {
         }
     }
 }
+
+test "rotating_log_redacts_secrets_and_preserves_unrelated_hex" {
+    assert log_file_path("/app/FreeTG").ends_with(LOG_FILENAME)
+    assert DEFAULT_LOG_MAX_MB == 5
+
+    let secret_lower = "0123456789abcdef0123456789abcdef"
+    let secret_upper = "0123456789ABCDEF0123456789ABCDEF"
+    let unrelated_hex = "fedcba9876543210fedcba9876543210"
+
+    // Raw secret (lower + upper)
+    assert redact_log_line("key=$secret_lower upper=$secret_upper", secret_lower)
+        == "key=<REDACTED> upper=<REDACTED>"
+
+    // dd-prefixed secret (lower + upper)
+    assert redact_log_line("prefixed dd$secret_lower and DD$secret_upper", secret_lower)
+        == "prefixed <REDACTED> and <REDACTED>"
+
+    // Caller passes dd-prefixed secret_hex -> still redacts both bare and dd-prefixed
+    assert redact_log_line("bare=$secret_lower pref=dd$secret_lower", "dd$secret_lower")
+        == "bare=<REDACTED> pref=<REDACTED>"
+
+    // tg://proxy URL query param with dd-prefixed and bare 32-char hex (even if different from secret_hex)
+    let url_dd = "open tg://proxy?server=127.0.0.1&port=1080&secret=dd$unrelated_hex&extra=1"
+    assert redact_log_line(url_dd, secret_lower)
+        == "open tg://proxy?server=127.0.0.1&port=1080&secret=<REDACTED>&extra=1"
+
+    let url_bare = "open tg://proxy?server=127.0.0.1&port=1088&secret=$unrelated_hex"
+    assert redact_log_line(url_bare, secret_lower)
+        == "open tg://proxy?server=127.0.0.1&port=1088&secret=<REDACTED>"
+
+    // Unrelated 32-char hex NOT after secret= and NOT equal to secret_hex is preserved
+    let hash_line = "digest=$unrelated_hex short_secret=deadbeef ok"
+    assert redact_log_line(hash_line, secret_lower) == hash_line
+
+    // UTF-8 Cyrillic text preserved alongside redaction
+    let ru_line = "Запуск прокси: tg://proxy?server=127.0.0.1&port=1080&secret=dd$secret_lower"
+    assert redact_log_line(ru_line, secret_lower)
+        == "Запуск прокси: tg://proxy?server=127.0.0.1&port=1080&secret=<REDACTED>"
+}
+
+test "rotating_log_writes_redacts_and_rotates_in_simhost" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        std.tasks.Tasks.Deterministic,
+    } {
+        scope {
+            let t = fork {
+                let secret = "aabbccddeeff00112233445566778899"
+                let path = log_file_path("/app/FreeTG/logs")
+                let backup = "${path}.1"
+
+                // Constructor max_mb scaling and 0-disables-cap semantics
+                let capped = RotatingFileLog.new(path, DEFAULT_LOG_MAX_MB, secret)
+                assert capped.cfg.max_bytes == 5 * 1_048_576
+                let uncapped = RotatingFileLog.new(path, 0, secret)
+                assert uncapped.cfg.max_bytes == 0
+                assert !std.text.show(capped.cfg).contains(secret)
+
+                // Small byte cap for deterministic rotation testing
+                let logger = RotatingFileLog {
+                    cfg: RotatingLogConfig {
+                        path: path.clone(),
+                        max_bytes: 60,
+                        secret_hex: secret.clone(),
+                    },
+                }
+
+                // Write line 1 with secret and CRLF -> redacted + normalized to single \n
+                logger.write_line("line1 secret=dd$secret\r\n")
+                let text1 = (try std.sys.Fs.read_text(path)).ok() ?? ""
+                assert text1 == "line1 secret=<REDACTED>\n"
+                assert !text1.contains(secret)
+                assert logger.approx_bytes == text1.len()
+                assert (try std.sys.Fs.exists(backup)).ok() == .Some(false)
+
+                // Write line 2 still within 60-byte cap
+                logger.write_line("line2 raw $secret")
+                let text2 = (try std.sys.Fs.read_text(path)).ok() ?? ""
+                assert text2 == "line1 secret=<REDACTED>\nline2 raw <REDACTED>\n"
+                assert (try std.sys.Fs.exists(backup)).ok() == .Some(false)
+
+                // Write line 3 crossing 60-byte cap -> rotates proxy.log -> proxy.log.1
+                logger.write_line("line3 triggers first rotation!")
+                let bak1 = (try std.sys.Fs.read_text(backup)).ok() ?? ""
+                let cur1 = (try std.sys.Fs.read_text(path)).ok() ?? ""
+                assert bak1 == "line1 secret=<REDACTED>\nline2 raw <REDACTED>\n"
+                assert cur1 == "line3 triggers first rotation!\n"
+                assert logger.approx_bytes == cur1.len()
+
+                // Write line 4 crossing cap again -> overwrites proxy.log.1 cleanly
+                logger.write_line("line4 triggers second rotation cleanly!!")
+                let bak2 = (try std.sys.Fs.read_text(backup)).ok() ?? ""
+                let cur2 = (try std.sys.Fs.read_text(path)).ok() ?? ""
+                assert bak2 == "line3 triggers first rotation!\n"
+                assert cur2 == "line4 triggers second rotation cleanly!!\n"
+
+                // Fresh logger instance initialized against pre-existing file detects its size
+                let resumed = RotatingFileLog {
+                    cfg: RotatingLogConfig {
+                        path: path.clone(),
+                        max_bytes: 60,
+                        secret_hex: secret.clone(),
+                    },
+                }
+                resumed.write_line("line5 resumes and rotates old file!")
+                let bak3 = (try std.sys.Fs.read_text(backup)).ok() ?? ""
+                let cur3 = (try std.sys.Fs.read_text(path)).ok() ?? ""
+                assert bak3 == "line4 triggers second rotation cleanly!!\n"
+                assert cur3 == "line5 resumes and rotates old file!\n"
+
+                // Uncapped logger (max_mb = 0) never rotates
+                let uncapped_path = "/app/FreeTG/logs/uncapped.log"
+                let uncapped_log = RotatingFileLog.new(uncapped_path, 0, secret)
+                uncapped_log.write_line("first uncapped entry")
+                uncapped_log.write_line("second uncapped entry")
+                let uncapped_text = (try std.sys.Fs.read_text(uncapped_path)).ok() ?? ""
+                assert uncapped_text == "first uncapped entry\nsecond uncapped entry\n"
+                assert (try std.sys.Fs.exists("${uncapped_path}.1")).ok() == .Some(false)
+            }
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+
+    // Swallows I/O errors cleanly when filesystem refuses writes
+    provide { std.sys.Fs.Empty } {
+        let broken = RotatingFileLog.new("/readonly/proxy.log", 1, "")
+        broken.write_line("must not fail or trap")
+        assert broken.initialized
+        assert broken.approx_bytes == 0
+    }
+}
+
+test "ipc_encode_outbound_events_single_line_json" {
+    let ready_ev = IpcReadyEvent {
+        version: "0.5.0",
+        host: "127.0.0.1",
+        ports: [1080, 1088],
+    }
+    let ready_line = encode_ipc_ready(ready_ev)
+    assert ready_line.ends_with("\n")
+    let ready_body = ready_line[0..ready_line.len() - 1]
+    assert !ready_body.contains("\n")
+    let ready_cur = std.json.Cursor.new(ready_body)
+    assert ready_cur.str_or("event", "")? == "ready"
+    assert ready_cur.str_or("version", "")? == "0.5.0"
+    assert ready_cur.str_or("host", "")? == "127.0.0.1"
+    assert std.json.decode<IpcReadyEvent>(ready_body)? == ready_ev
+
+    let stats_ev = IpcStatsEvent {
+        active_conns: 4,
+        total_conns: 42,
+        bad_conns: 1,
+        dropped_conns: 2,
+        reqs_ok: 100,
+        reqs_retried: 3,
+        reqs_failed: 1,
+        sockets_open: 5,
+        sockets_rotated: 2,
+        idle: 3,
+        bytes_tx: 12345,
+        bytes_rx: 67890,
+        domains_healthy: 18,
+        domains_total: 19,
+        has_custom_worker: true,
+        workers_healthy: 1,
+        workers_total: 1,
+        workers_429: 0,
+        network_state: "ok",
+        last_rtt_ms: .Some(37),
+        last_dc: .Some(2),
+        last_route: "cf_pool",
+        frag_tls: true,
+        frag_strategy: "sni",
+        prefer_port80_cf: false,
+    }
+    let stats_line = encode_ipc_stats(stats_ev)
+    assert stats_line.ends_with("\n")
+    let stats_body = stats_line[0..stats_line.len() - 1]
+    assert !stats_body.contains("\n")
+    let sc = std.json.Cursor.new(stats_body)
+    assert sc.str_or("event", "")? == "stats"
+    assert sc.u64_or("active_conns", 0)? == 4
+    assert sc.u64_or("total_conns", 0)? == 42
+    assert sc.u64_or("bad_conns", 0)? == 1
+    assert sc.u64_or("dropped_conns", 0)? == 2
+    assert sc.u64_or("reqs_ok", 0)? == 100
+    assert sc.u64_or("reqs_retried", 0)? == 3
+    assert sc.u64_or("reqs_failed", 0)? == 1
+    assert sc.u64_or("sockets_open", 0)? == 5
+    assert sc.u64_or("sockets_rotated", 0)? == 2
+    assert sc.u64_or("idle", 0)? == 3
+    assert sc.u64_or("bytes_tx", 0)? == 12345
+    assert sc.u64_or("bytes_rx", 0)? == 67890
+    assert sc.u64_or("domains_healthy", 0)? == 18
+    assert sc.u64_or("domains_total", 0)? == 19
+    assert sc.bool_or("has_custom_worker", false)?
+    assert sc.u64_or("workers_healthy", 0)? == 1
+    assert sc.u64_or("workers_total", 0)? == 1
+    assert sc.u64_or("workers_429", 99)? == 0
+    assert sc.str_or("network_state", "")? == "ok"
+    assert sc.u64_or("last_rtt_ms", 0)? == 37
+    assert sc.u64_or("last_dc", 0)? == 2
+    assert sc.str_or("last_route", "")? == "cf_pool"
+    assert sc.bool_or("frag_tls", false)?
+    assert sc.str_or("frag_strategy", "")? == "sni"
+    assert !sc.bool_or("prefer_port80_cf", true)?
+    assert std.json.decode<IpcStatsEvent>(stats_body)? == stats_ev
+
+    // Optional fields serialize as null when .None
+    let stats_none = encode_ipc_stats(IpcStatsEvent {})
+    assert stats_none.contains("\"last_rtt_ms\":null")
+    assert stats_none.contains("\"last_dc\":null")
+
+    let probe_ev = IpcProbeResultEvent {
+        id: "probe-42",
+        ok: true,
+        bytes_sent: 22000,
+        detail: "ok via\ncf_pool",
+    }
+    let probe_line = encode_ipc_probe_result(probe_ev)
+    assert probe_line.ends_with("\n")
+    let probe_body = probe_line[0..probe_line.len() - 1]
+    assert !probe_body.contains("\n")
+    assert std.json.decode<IpcProbeResultEvent>(probe_body)? == probe_ev
+
+    let ack_ev = IpcAckEvent {
+        cmd: "set_bypass",
+        ok: true,
+        detail: "applied",
+    }
+    let ack_line = encode_ipc_ack(ack_ev)
+    assert ack_line.ends_with("\n")
+    let ack_body = ack_line[0..ack_line.len() - 1]
+    assert !ack_body.contains("\n")
+    assert std.json.decode<IpcAckEvent>(ack_body)? == ack_ev
+}
+
+test "ipc_parse_inbound_commands_defaults_and_rejections" {
+    assert parse_ipc_command("{\"cmd\":\"shutdown\"}\n") == .Some(.Shutdown)
+    assert parse_ipc_command("  {\"cmd\": \"RESUME\"}  ") == .Some(.Resume)
+    assert parse_ipc_command("{\"cmd\":\"stats\"}") == .Some(.GetStats)
+
+    // set_bypass with explicit fields and defaults
+    assert parse_ipc_command(
+        "{\"cmd\":\"set_bypass\",\"frag_tls\":true,\"frag_strategy\":\"multicut\",\"prefer_port80_cf\":true}",
+    ) == .Some(.SetBypass {
+        frag_tls: true,
+        frag_strategy: "multicut",
+        prefer_port80_cf: true,
+    })
+    assert parse_ipc_command("{\"cmd\":\"set_bypass\"}") == .Some(.SetBypass {
+        frag_tls: false,
+        frag_strategy: "none",
+        prefer_port80_cf: false,
+    })
+    assert parse_ipc_command(
+        "{\"cmd\":\"set_bypass\",\"frag_strategy\":\"RECORD2\"}",
+    ) == .Some(.SetBypass {
+        frag_tls: false,
+        frag_strategy: "record2",
+        prefer_port80_cf: false,
+    })
+
+    // probe_deep with explicit fields and defaults
+    assert parse_ipc_command(
+        "{\"cmd\":\"probe_deep\",\"id\":\"p1\",\"dc\":4,\"target_bytes\":32768}",
+    ) == .Some(.ProbeDeep {
+        id: "p1",
+        dc: 4,
+        target_bytes: 32768,
+    })
+    assert parse_ipc_command("{\"cmd\":\"probe_deep\"}") == .Some(.ProbeDeep {
+        id: "",
+        dc: 2,
+        target_bytes: 22_000,
+    })
+
+    // Blank, malformed, unknown, wrong types, out-of-range, trailing garbage -> .None
+    assert parse_ipc_command("") is .None
+    assert parse_ipc_command("   \r\n  ") is .None
+    assert parse_ipc_command("{not json") is .None
+    assert parse_ipc_command("[1, 2, 3]") is .None
+    assert parse_ipc_command("{}") is .None
+    assert parse_ipc_command("{\"cmd\":\"unknown\"}") is .None
+    assert parse_ipc_command("{\"cmd\":123}") is .None
+    assert parse_ipc_command("{\"cmd\":\"shutdown\"} trailing") is .None
+    assert parse_ipc_command("{\"cmd\":\"shutdown\", bad") is .None
+    assert parse_ipc_command("{\"cmd\":\"set_bypass\",\"frag_tls\":\"yes\"}") is .None
+    assert parse_ipc_command("{\"cmd\":\"set_bypass\",\"frag_strategy\":\"bogus\"}") is .None
+    assert parse_ipc_command("{\"cmd\":\"probe_deep\",\"dc\":0}") is .None
+    assert parse_ipc_command("{\"cmd\":\"probe_deep\",\"dc\":70000}") is .None
+    assert parse_ipc_command("{\"cmd\":\"probe_deep\",\"target_bytes\":\"many\"}") is .None
+}

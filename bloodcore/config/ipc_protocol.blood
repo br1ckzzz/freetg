@@ -1,0 +1,164 @@
+/// JSONL `--control-stdio` IPC protocol shared between BloodCore and Python `freetg/bloodcore_bridge.py`.
+/// Every outbound event is encoded as a single compact JSON object terminated by `\n`.
+namespace freetg.config
+
+/// Outbound startup handshake event emitted once listeners are bound.
+@derive(Eq, Show, std.Json)
+pub struct IpcReadyEvent {
+    pub event: str = "ready"
+    pub version: str
+    pub host: str
+    pub ports: Vec<u16>
+}
+
+/// Outbound live telemetry snapshot emitted periodically and in response to `{"cmd":"stats"}`.
+@derive(Eq, Show, std.Json)
+pub struct IpcStatsEvent {
+    pub event: str = "stats"
+    pub active_conns: u64 = 0
+    pub total_conns: u64 = 0
+    pub bad_conns: u64 = 0
+    pub dropped_conns: u64 = 0
+    pub reqs_ok: u64 = 0
+    pub reqs_retried: u64 = 0
+    pub reqs_failed: u64 = 0
+    pub sockets_open: u64 = 0
+    pub sockets_rotated: u64 = 0
+    pub idle: u64 = 0
+    pub bytes_tx: u64 = 0
+    pub bytes_rx: u64 = 0
+    pub domains_healthy: u64 = 0
+    pub domains_total: u64 = 0
+    pub has_custom_worker: bool = false
+    pub workers_healthy: u64 = 0
+    pub workers_total: u64 = 0
+    pub workers_429: u64 = 0
+    pub network_state: str = "ok"
+    pub last_rtt_ms: Option<u64> = .None
+    pub last_dc: Option<u16> = .None
+    pub last_route: str = "none"
+    pub frag_tls: bool = false
+    pub frag_strategy: str = "none"
+    pub prefer_port80_cf: bool = false
+}
+
+/// Outbound result for an asynchronous `probe_deep` request.
+@derive(Eq, Show, std.Json)
+pub struct IpcProbeResultEvent {
+    pub event: str = "probe_result"
+    pub id: str
+    pub ok: bool
+    pub bytes_sent: u64
+    pub detail: str
+}
+
+/// Outbound acknowledgement for a control command (`shutdown`, `resume`, `set_bypass`, etc.).
+@derive(Eq, Show, std.Json)
+pub struct IpcAckEvent {
+    pub event: str = "ack"
+    pub cmd: str
+    pub ok: bool
+    pub detail: str
+}
+
+/// Inbound JSONL control command sent by the parent GUI/bridge over stdin.
+@derive(Eq, Show)
+pub enum IpcCommand {
+    Shutdown,
+    Resume,
+    GetStats,
+    SetBypass {
+        frag_tls: bool
+        frag_strategy: str
+        prefer_port80_cf: bool
+    },
+    ProbeDeep {
+        id: str
+        dc: u16
+        target_bytes: u64
+    },
+}
+
+/// Encodes `IpcReadyEvent` as a single compact JSON line terminated by `\n`.
+pub fn encode_ipc_ready(ev: IpcReadyEvent) -> str {
+    "${std.json.encode(ev)}\n"
+}
+
+/// Encodes `IpcStatsEvent` as a single compact JSON line terminated by `\n`.
+pub fn encode_ipc_stats(ev: IpcStatsEvent) -> str {
+    "${std.json.encode(ev)}\n"
+}
+
+/// Encodes `IpcProbeResultEvent` as a single compact JSON line terminated by `\n`.
+pub fn encode_ipc_probe_result(ev: IpcProbeResultEvent) -> str {
+    "${std.json.encode(ev)}\n"
+}
+
+/// Encodes `IpcAckEvent` as a single compact JSON line terminated by `\n`.
+pub fn encode_ipc_ack(ev: IpcAckEvent) -> str {
+    "${std.json.encode(ev)}\n"
+}
+
+priv fn normalize_frag_strategy(raw: str) -> Option<str> {
+    let clean = std.text.ascii_lower_str(raw.trim())
+    match clean {
+        "none" | "sni" | "record2" | "multicut" => .Some(clean),
+        _ => .None,
+    }
+}
+
+/// Parses a single JSONL control command line via `std.json.Cursor`.
+/// Returns `.None` on blank, malformed, trailing-garbage, out-of-range, or unknown input.
+pub fn parse_ipc_command(line: str) -> Option<IpcCommand> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    let validate = std.json.Cursor.new(trimmed)
+    let .Ok(kind) = try validate.kind() else { return .None }
+    if kind != .Object {
+        return .None
+    }
+    let .Ok(_) = try validate.skip_value() else { return .None }
+    if !validate.at_end() {
+        return .None
+    }
+
+    let cur = std.json.Cursor.new(trimmed)
+    let .Ok(.Some(raw_cmd)) = try cur.opt_str("cmd") else { return .None }
+    let cmd = std.text.ascii_lower_str(raw_cmd.trim())
+
+    match cmd {
+        "shutdown" => .Some(.Shutdown),
+        "resume" => .Some(.Resume),
+        "stats" => .Some(.GetStats),
+        "set_bypass" => {
+            let .Ok(frag_tls) = try cur.bool_or("frag_tls", false) else { return .None }
+            let .Ok(raw_strategy) = try cur.str_or("frag_strategy", "none") else { return .None }
+            let .Some(frag_strategy) = normalize_frag_strategy(raw_strategy) else { return .None }
+            let .Ok(prefer_port80_cf) = try cur.bool_or("prefer_port80_cf", false) else {
+                return .None
+            }
+            .Some(.SetBypass {
+                frag_tls,
+                frag_strategy,
+                prefer_port80_cf,
+            })
+        }
+        "probe_deep" => {
+            let .Ok(id) = try cur.str_or("id", "") else { return .None }
+            let .Ok(dc_u64) = try cur.u64_or("dc", 2) else { return .None }
+            if dc_u64 == 0 || dc_u64 > 65535 {
+                return .None
+            }
+            let .Ok(target_bytes) = try cur.u64_or("target_bytes", 22_000) else { return .None }
+            .Some(.ProbeDeep {
+                id,
+                dc: dc_u64.to_u16(),
+                target_bytes,
+            })
+        }
+        _ => .None,
+    }
+}
