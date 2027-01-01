@@ -4,6 +4,9 @@ import sys
 
 _libcrypto = os.path.join(sys.base_prefix, 'DLLs', 'libcrypto-3.dll')
 _binaries = [(_libcrypto, '.')] if os.path.exists(_libcrypto) else []
+_bloodcore_exe = os.path.join('bloodcore', 'freetg-bloodcore.exe')
+if os.path.exists(_bloodcore_exe):
+    _binaries.append((_bloodcore_exe, '.'))
 
 a = Analysis(
     ['windows_app.py'],
@@ -58,7 +61,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    upx_exclude=[],
+    upx_exclude=['freetg-bloodcore.exe'],
     runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,

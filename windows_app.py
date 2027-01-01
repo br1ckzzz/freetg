@@ -9,7 +9,16 @@ import sys
 from pathlib import Path
 
 from freetg import __version__
-from freetg.app_config import APP_DIR, DEFAULT_CONFIG, ensure_dirs, load_config, resolve_theme, resource_path, setup_logging
+from freetg.app_config import (
+    APP_DIR,
+    DEFAULT_CONFIG,
+    ensure_dirs,
+    load_config,
+    resolve_bloodcore_binary,
+    resolve_theme,
+    resource_path,
+    setup_logging,
+)
 from freetg.crypto import AES_BACKEND_NAME
 from freetg.desync import cleanup_stale_winws, verify_sidecars
 from freetg.tray_app import ProxyController, run_tray_main
@@ -47,12 +56,16 @@ def run_selftest() -> int:
     winws2_exe = resource_path("assets/winws/winws2.exe")
     lua_antidpi = resource_path("assets/winws/lua/zapret-antidpi.lua")
     winws1_exe = resource_path("assets/winws/winws.exe")
+    bloodcore_bin = resolve_bloodcore_binary()
 
     controller = ProxyController()
     ok, err = controller.start(test_cfg, stats_interval=0, wait_ready=10.0)
     tcp_ok = False
+    engine_active = "none"
     if ok:
         try:
+            snap = controller.get_status_snapshot()
+            engine_active = str(snap.get("engine") or "python")
             with socket.create_connection(("127.0.0.1", test_port), timeout=3.0) as sock:
                 tcp_ok = True
         except OSError:
@@ -65,6 +78,9 @@ def run_selftest() -> int:
         "status": "SELFTEST_OK" if (ok and tcp_ok and sidecars_ok) else "SELFTEST_FAILED",
         "version": __version__,
         "aes_backend": AES_BACKEND_NAME,
+        "engine_active": engine_active,
+        "bloodcore_exists": bool(bloodcore_bin and bloodcore_bin.exists()),
+        "bloodcore_path": str(bloodcore_bin) if bloodcore_bin else "",
         "theme_resolved": resolve_theme("auto"),
         "logo_exists": logo_path.exists(),
         "logo_path": str(logo_path),

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import ctypes.wintypes as wintypes
 import json
 import logging
 import os
@@ -20,8 +19,10 @@ from .crypto import normalize_secret
 from .server import DEFAULT_SECRET, DEFAULT_WORKER_DOMAIN, FreeTGConfig
 
 if sys.platform == "win32":
+    import ctypes.wintypes as wintypes
     import winreg
 else:  # pragma: no cover
+    wintypes = None
     winreg = None
 
 APP_NAME = "FreeTG"

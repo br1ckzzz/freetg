@@ -29,11 +29,15 @@ def build_release_notes(version: str, exe_path: Path, sha_path: Path) -> str:
         section = extract_version_section(changelog_path.read_text(encoding="utf-8"), ver)
 
     size_mb = exe_path.stat().st_size / (1024 * 1024) if exe_path.exists() else 0.0
-    sha_hex = ""
+    bloodcore_exe = exe_path.parent / "freetg-bloodcore-windows-x86_64.exe"
+    bloodcore_mb = bloodcore_exe.stat().st_size / (1024 * 1024) if bloodcore_exe.exists() else 0.0
+    sha_lines: list[str] = []
     if sha_path.exists():
-        first = sha_path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()
-        if first:
-            sha_hex = first[0].split()[0]
+        sha_lines = [
+            line.strip()
+            for line in sha_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if line.strip()
+        ]
 
     parts = [f"## Что нового в FreeTG v{ver}"]
     if section:
@@ -41,16 +45,22 @@ def build_release_notes(version: str, exe_path: Path, sha_path: Path) -> str:
     else:
         parts.append(f"См. подробности в [CHANGELOG.md](https://github.com/br1ckzzz/freetg/blob/main/CHANGELOG.md).")
 
-    file_lines = ["---", "", "### Файлы и контрольная сумма"]
+    file_lines = ["---", "", "### Файлы и контрольные суммы"]
     if size_mb > 0:
-        file_lines.append(f"- **Windows (standalone):** `FreeTG.exe` (~{size_mb:.1f} МБ, автосборка GitHub Actions)")
+        file_lines.append(
+            f"- **Windows (standalone GUI + встроенный BloodCore):** `FreeTG.exe` (~{size_mb:.1f} МБ, автосборка GitHub Actions)"
+        )
     else:
-        file_lines.append("- **Windows (standalone):** `FreeTG.exe` (автосборка GitHub Actions)")
-    if sha_hex:
+        file_lines.append("- **Windows (standalone GUI + встроенный BloodCore):** `FreeTG.exe` (автосборка GitHub Actions)")
+    if bloodcore_mb > 0:
+        file_lines.append(
+            f"- **Windows (отдельный CLI-движок BloodCore):** `freetg-bloodcore-windows-x86_64.exe` (~{bloodcore_mb:.1f} МБ)"
+        )
+    if sha_lines:
         file_lines.extend([
-            "- **SHA-256 (`FreeTG.exe`):**",
+            "- **SHA-256:**",
             "```text",
-            sha_hex,
+            *sha_lines,
             "```",
         ])
     file_lines.extend([

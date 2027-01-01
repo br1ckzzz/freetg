@@ -5,11 +5,17 @@ on:
     branches: ["main", "exp/bloodcore"]
     paths:
       - "bloodcore/**"
+      - "freetg/bloodcore_bridge.py"
+      - "freetg/app_config.py"
+      - "test_freetg.py"
       - ".github/workflows/bloodcore.yml"
       - "scripts/privacy_gate.py"
   pull_request:
     paths:
       - "bloodcore/**"
+      - "freetg/bloodcore_bridge.py"
+      - "freetg/app_config.py"
+      - "test_freetg.py"
       - ".github/workflows/bloodcore.yml"
       - "scripts/privacy_gate.py"
   workflow_dispatch:
@@ -98,5 +104,7 @@ jobs:
           ./freetg-bloodcore --version
           ./freetg-bloodcore --selftest
 
-      - name: Run Privacy Gate
-        run: python3 scripts/privacy_gate.py
+      - name: Run Python bridge & crypto unit tests + Privacy Gate
+        run: |
+          python3 -m unittest test_freetg.CryptoUnitTests test_freetg.BloodCoreBridgeTests -v
+          python3 scripts/privacy_gate.py

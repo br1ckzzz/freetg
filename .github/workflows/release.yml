@@ -34,9 +34,58 @@ jobs:
       - name: Run Privacy Gate & unit tests
         run: |
           python scripts/privacy_gate.py
-          python -m unittest test_freetg.CryptoUnitTests -v
+          python -m unittest test_freetg.CryptoUnitTests test_freetg.BloodCoreBridgeTests -v
 
-      - name: Build standalone FreeTG.exe
+      - name: Ensure Clang & install Blood v0.0.30 (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path 'C:\Program Files\LLVM\bin\clang.exe') {
+            'C:\Program Files\LLVM\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          }
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            choco install llvm --no-progress -y
+            'C:\Program Files\LLVM\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          }
+          clang --version
+
+          $ver = '0.0.30'
+          $archive = "blood-$ver-windows-x86_64.zip"
+          $base = "https://github.com/anomalyco/blood/releases/download/v$ver"
+          $tmp = Join-Path $env:RUNNER_TEMP 'blood-install'
+          $dir = Join-Path $env:RUNNER_TEMP 'blood'
+          New-Item -ItemType Directory -Force -Path $tmp, $dir | Out-Null
+          Invoke-WebRequest -Uri "$base/$archive" -OutFile (Join-Path $tmp $archive)
+          Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile (Join-Path $tmp 'SHA256SUMS.txt')
+          $expected = ((Get-Content (Join-Path $tmp 'SHA256SUMS.txt') | Where-Object { $_ -match "\s+$([regex]::Escape($archive))$" }) -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $archive)).Hash.ToLowerInvariant()
+          if (-not $expected -or $actual -ne $expected) {
+            throw "Blood SHA-256 mismatch: expected=$expected actual=$actual"
+          }
+          Expand-Archive -Path (Join-Path $tmp $archive) -DestinationPath $dir -Force
+          $bloodExe = Get-ChildItem -Path $dir -Recurse -Filter 'blood.exe' | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found in $archive" }
+          $bloodBinDir = $bloodExe.DirectoryName
+          $bloodBinDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$bloodBinDir;$env:PATH"
+          & $bloodExe.FullName --version
+
+      - name: Build & verify BloodCore native engine
+        shell: pwsh
+        working-directory: bloodcore
+        run: |
+          $ErrorActionPreference = 'Stop'
+          blood check
+          blood lint
+          blood test freetg --engine vm
+          blood test freetg_awslc --engine native
+          blood build freetg.main -o freetg-bloodcore.exe --release
+          .\freetg-bloodcore.exe --version
+          .\freetg-bloodcore.exe --selftest
+
+      - name: Build standalone FreeTG.exe (with bundled BloodCore)
         run: |
           python -m pip install --upgrade pip pyinstaller cryptography
           python -m PyInstaller --noconfirm --clean FreeTG.spec
@@ -44,12 +93,15 @@ jobs:
       - name: Verify FreeTG.exe selftest & generate SHA256SUMS.txt
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item .\bloodcore\freetg-bloodcore.exe .\dist\freetg-bloodcore-windows-x86_64.exe -Force
           $p = Start-Process -FilePath .\dist\FreeTG.exe -ArgumentList '--selftest' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "FreeTG.exe --selftest failed with exit code $($p.ExitCode)" }
           $p2 = Start-Process -FilePath .\dist\FreeTG.exe -ArgumentList '--cleanup' -Wait -PassThru
           if ($p2.ExitCode -ne 0) { throw "FreeTG.exe --cleanup failed with exit code $($p2.ExitCode)" }
-          $hash = (Get-FileHash -Algorithm SHA256 .\dist\FreeTG.exe).Hash.ToLowerInvariant()
-          "$hash  FreeTG.exe`n" | Set-Content -Encoding ascii -NoNewline .\dist\SHA256SUMS.txt
+          $hashExe = (Get-FileHash -Algorithm SHA256 .\dist\FreeTG.exe).Hash.ToLowerInvariant()
+          $hashCore = (Get-FileHash -Algorithm SHA256 .\dist\freetg-bloodcore-windows-x86_64.exe).Hash.ToLowerInvariant()
+          "$hashExe  FreeTG.exe`n$hashCore  freetg-bloodcore-windows-x86_64.exe`n" | Set-Content -Encoding ascii -NoNewline .\dist\SHA256SUMS.txt
           Get-Content .\dist\SHA256SUMS.txt
           $pyVer = (python -c "import freetg; print(freetg.__version__)").Trim()
           python scripts/release_notes.py $pyVer .\dist\RELEASE_NOTES.md
@@ -60,4 +112,5 @@ jobs:
           body_path: dist/RELEASE_NOTES.md
           files: |
             dist/FreeTG.exe
+            dist/freetg-bloodcore-windows-x86_64.exe
             dist/SHA256SUMS.txt
