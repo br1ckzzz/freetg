@@ -7,6 +7,9 @@ priv const MAX_TLS_HANDSHAKE_STEPS: u64 = 64
 /// Maximum TLS handshake ciphertext buffer before aborting a misbehaving peer (256 KiB).
 priv const MAX_TLS_HANDSHAKE_RX: u64 = 262_144
 
+/// Maximum post-handshake TLS ciphertext buffer before aborting a misbehaving peer (256 KiB).
+priv const MAX_TLS_CIPHER_BUF: u64 = 262_144
+
 /// Transport-layer failures across TCP, TLS 1.3, HTTP Upgrade, and RFC 6455 WebSocket.
 @derive(Eq, Show)
 pub enum TransportError {
@@ -42,6 +45,65 @@ pub fn timeout_ms_to_timespec(timeout_ms: u64) -> Option<std.os.Timespec> {
     let sec = (timeout_ms / 1000).to_i64()
     let nsec = ((timeout_ms % 1000) * 1_000_000).to_i64()
     .Some(std.os.Timespec { sec, nsec })
+}
+
+/// Computes an optional monotonic deadline (`std.sys.Clock.now()` + `timeout_ms`) for
+/// end-to-end dial budgeting. Returns `.None` when `timeout_ms == 0`.
+pub fn deadline_from_timeout_ms(timeout_ms: u64) -> Option<u64> needs { std.sys.Clock } {
+    if timeout_ms == 0 {
+        return .None
+    }
+    let now = std.sys.Clock.now()
+    let max_ms = (std.u64.MAX - now) / 1_000_000
+    if timeout_ms >= max_ms {
+        return .Some(std.u64.MAX)
+    }
+    .Some(now + timeout_ms * 1_000_000)
+}
+
+priv fn check_deadline(deadline_ns: Option<u64>) needs { std.sys.Clock } fails { TransportError } {
+    if deadline_ns is .Some(dl) {
+        if std.sys.Clock.now() >= dl {
+            fail .Io { kind: .TimedOut, path: "" }
+        }
+    }
+}
+
+priv fn remaining_timespec(
+    deadline_ns: Option<u64>,
+) -> Option<std.os.Timespec> needs { std.sys.Clock } fails { TransportError } {
+    let .Some(dl) = deadline_ns else {
+        return .None
+    }
+    let now = std.sys.Clock.now()
+    if now >= dl {
+        fail .Io { kind: .TimedOut, path: "" }
+    }
+    let rem_ns = dl - now
+    let sec = (rem_ns / 1_000_000_000).to_i64()
+    let nsec = (rem_ns % 1_000_000_000).to_i64()
+    .Some(std.os.Timespec { sec, nsec })
+}
+
+priv fn sleep_bounded(
+    step_ns: u64,
+    deadline_ns: Option<u64>,
+) needs { std.sys.Clock, std.tasks.Tasks } fails { TransportError } {
+    let dur = match deadline_ns {
+        .Some(dl) => {
+            let now = std.sys.Clock.now()
+            if now >= dl {
+                fail .Io { kind: .TimedOut, path: "" }
+            }
+            let rem = dl - now
+            let wait_ns = if rem < step_ns { rem } else { step_ns }
+            std.time.nanos(wait_ns)
+        }
+        .None => std.time.nanos(step_ns),
+    }
+    try { std.tasks.sleep(dur)? } catch {
+        std.tasks.Cancelled {} => fail .Closed
+    }
 }
 
 /// Computes the TCP-segment split offset for a TLS ClientHello record (`0x16 ...`) so the
@@ -113,6 +175,38 @@ priv fn send_fd_all(
     }
 }
 
+priv fn send_fd_all_deadline(
+    fd: std.os.Fd,
+    data: [u8],
+    deadline_ns: Option<u64>,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { TransportError } {
+    if data.len() == 0 {
+        return
+    }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let off: u64 = 0
+    while off < tx.len() {
+        check_deadline(deadline_ns)?
+        let res = try std.sys.Net.send_from(fd, tx, off)
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    fail .Closed
+                }
+                off += n
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    sleep_bounded(1_000_000, deadline_ns)?
+                    continue
+                }
+                fail map_io_err(e)
+            }
+        }
+    }
+}
+
 priv fn send_fd_best_effort(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
     if data.len() == 0 {
         return true
@@ -142,27 +236,48 @@ priv fn recv_fd_into(
     }
 }
 
+priv fn recv_fd_into_deadline(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: Option<u64>,
+) -> u64 needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { TransportError } {
+    loop {
+        check_deadline(deadline_ns)?
+        let res = try std.sys.Net.recv_upto(fd, mut buf, max_bytes)
+        match res {
+            .Ok(n) => return n,
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    sleep_bounded(1_000_000, deadline_ns)?
+                    continue
+                }
+                fail map_io_err(e)
+            }
+        }
+    }
+}
+
 priv fn flush_client_hello(
     fd: std.os.Fd,
     mut tx: Vec<u8>,
     sni: str,
     frag_tls: bool,
-) needs { std.sys.Net, std.tasks.Tasks } fails { TransportError } {
+    deadline_ns: Option<u64>,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { TransportError } {
     if tx.is_empty() {
         return
     }
     if frag_tls {
         if split_client_hello_around_sni(tx.view_of(), sni) is .Some(cut) {
-            send_fd_all(fd, tx.view_of()[0..cut])?
-            try { std.tasks.sleep(std.time.millis(2))? } catch {
-                std.tasks.Cancelled {} => fail .Closed
-            }
-            send_fd_all(fd, tx.view_of()[cut..tx.len()])?
+            send_fd_all_deadline(fd, tx.view_of()[0..cut], deadline_ns)?
+            sleep_bounded(2_000_000, deadline_ns)?
+            send_fd_all_deadline(fd, tx.view_of()[cut..tx.len()], deadline_ns)?
             tx.clear()
             return
         }
     }
-    send_fd_all(fd, tx.view_of())?
+    send_fd_all_deadline(fd, tx.view_of(), deadline_ns)?
     tx.clear()
 }
 
@@ -210,6 +325,22 @@ pub fn TransportStream.connect_plain(
     TransportStream.from_plain_fd(move fd)
 }
 
+/// Dials a plain TCP socket bounded by an optional monotonic `deadline_ns` (`std.sys.Clock.now()`).
+pub fn TransportStream.connect_plain_deadline(
+    ip: str,
+    port: u16,
+    deadline_ns: Option<u64>,
+) -> TransportStream needs { std.sys.Net, std.sys.Clock } fails { TransportError } {
+    let addr = try { std.sys.SocketAddr.parse_ip(ip, port)? } catch {
+        std.Malformed { .. } => fail .BadAddress { addr: "$ip:$port" }
+    }
+    let timeout = remaining_timespec(deadline_ns)?
+    let fd = try { std.sys.Net.connect(addr, timeout)? } catch {
+        e => fail map_io_err(e)
+    }
+    TransportStream.from_plain_fd(move fd)
+}
+
 /// Performs a TLS 1.3 client handshake over an already-connected `fd`, optionally splitting
 /// the initial `ClientHello` across two TCP segments around `sni_host`.
 pub fn TransportStream.wrap_tls(
@@ -218,7 +349,26 @@ pub fn TransportStream.wrap_tls(
     roots: Shared<tls.TrustStore>,
     frag_tls: bool,
 ) -> TransportStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    TransportStream.wrap_tls_deadline(move fd, sni_host, roots, frag_tls, .None)?
+}
+
+/// Performs a TLS 1.3 client handshake over an already-connected `fd`, bounded by an optional
+/// monotonic `deadline_ns` (`std.sys.Clock.now()`). Sets `fd` non-blocking while running the
+/// deadline-bounded handshake loop.
+pub fn TransportStream.wrap_tls_deadline(
+    move fd: std.os.Fd,
+    sni_host: str,
+    roots: Shared<tls.TrustStore>,
+    frag_tls: bool,
+    deadline_ns: Option<u64>,
+) -> TransportStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
     errdefer std.sys.Net.close_quiet(move fd)
+    check_deadline(deadline_ns)?
+    if deadline_ns.is_some() {
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+            e => fail map_io_err(e)
+        }
+    }
 
     let server_name = try { tls.ServerName.parse(sni_host)? } catch {
         _ => fail .BadServerName { host: sni_host.clone() }
@@ -246,6 +396,7 @@ pub fn TransportStream.wrap_tls(
     let first_flight = true
 
     let established = for _ in 0u64..MAX_TLS_HANDSHAKE_STEPS {
+        check_deadline(deadline_ns)?
         let step = try { tls.Tls.step(conn, mut rx_cipher, mut tx_cipher)? } catch {
             e => {
                 if !tx_cipher.is_empty() {
@@ -257,10 +408,10 @@ pub fn TransportStream.wrap_tls(
         }
 
         if first_flight {
-            flush_client_hello(fd, mut tx_cipher, sni_host, frag_tls)?
+            flush_client_hello(fd, mut tx_cipher, sni_host, frag_tls, deadline_ns)?
             first_flight = false
         } else if !tx_cipher.is_empty() {
-            send_fd_all(fd, tx_cipher.view_of())?
+            send_fd_all_deadline(fd, tx_cipher.view_of(), deadline_ns)?
             tx_cipher.clear()
         }
 
@@ -268,7 +419,7 @@ pub fn TransportStream.wrap_tls(
             .Established { .. } | .ServerEstablished { .. } => break true,
             .NeedMore => {
                 recv_scratch.clear()
-                let got = recv_fd_into(fd, mut recv_scratch, 16384)?
+                let got = recv_fd_into_deadline(fd, mut recv_scratch, 16384, deadline_ns)?
                 if got == 0 {
                     fail .UnexpectedEof
                 }
@@ -298,7 +449,8 @@ pub fn TransportStream.wrap_tls(
     }
 }
 
-/// Dials TCP to `(ip, port)` and establishes a TLS 1.3 stream for `sni_host`.
+/// Dials TCP to `(ip, port)` and establishes a TLS 1.3 stream for `sni_host`,
+/// sharing `timeout_ms` across TCP connect and TLS handshake.
 pub fn TransportStream.connect_tls(
     ip: str,
     port: u16,
@@ -307,13 +459,31 @@ pub fn TransportStream.connect_tls(
     frag_tls: bool,
     timeout_ms: u64,
 ) -> TransportStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    let deadline_ns = deadline_from_timeout_ms(timeout_ms)
+    TransportStream.connect_tls_deadline(ip, port, sni_host, roots, frag_tls, deadline_ns)?
+}
+
+/// Dials TCP to `(ip, port)` and establishes a TLS 1.3 stream for `sni_host`,
+/// bounded end-to-end by an optional monotonic `deadline_ns` (`std.sys.Clock.now()`).
+pub fn TransportStream.connect_tls_deadline(
+    ip: str,
+    port: u16,
+    sni_host: str,
+    roots: Shared<tls.TrustStore>,
+    frag_tls: bool,
+    deadline_ns: Option<u64>,
+) -> TransportStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
     let addr = try { std.sys.SocketAddr.parse_ip(ip, port)? } catch {
         std.Malformed { .. } => fail .BadAddress { addr: "$ip:$port" }
     }
-    let fd = try { std.sys.Net.connect(addr, timeout_ms_to_timespec(timeout_ms))? } catch {
+    let timeout = remaining_timespec(deadline_ns)?
+    let fd = try { std.sys.Net.connect(addr, timeout)? } catch {
         e => fail map_io_err(e)
     }
-    TransportStream.wrap_tls(move fd, sni_host, roots, frag_tls)?
+    match deadline_ns {
+        .Some(_) => TransportStream.wrap_tls_deadline(move fd, sni_host, roots, frag_tls, deadline_ns)?,
+        .None => TransportStream.wrap_tls(move fd, sni_host, roots, frag_tls)?,
+    }
 }
 
 /// Returns `true` if this stream is protected by TLS 1.3.
@@ -353,6 +523,29 @@ pub fn TransportStream.write_all(
         s.tx_cipher.clear()
     } else {
         send_fd_all(s.fd, data)?
+    }
+}
+
+/// Writes all bytes in `data` to the underlying TCP or TLS stream, bounded by an optional
+/// monotonic `deadline_ns` (`std.sys.Clock.now()`).
+pub fn TransportStream.write_all_deadline(
+    mut s: TransportStream,
+    data: [u8],
+    deadline_ns: Option<u64>,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    if data.len() == 0 {
+        return
+    }
+    check_deadline(deadline_ns)?
+    if s.tls_conn is .Some(conn) {
+        s.tx_cipher.clear()
+        try { tls.Tls.seal(conn, data, mut s.tx_cipher)? } catch {
+            e => fail map_tls_err(e)
+        }
+        send_fd_all_deadline(s.fd, s.tx_cipher.view_of(), deadline_ns)?
+        s.tx_cipher.clear()
+    } else {
+        send_fd_all_deadline(s.fd, data, deadline_ns)?
     }
 }
 
@@ -418,6 +611,9 @@ pub fn TransportStream.read_into(
                         s.eof = true
                         return 0
                     }
+                    if s.rx_cipher.len() + got > MAX_TLS_CIPHER_BUF {
+                        fail .Tls { detail: "TLS ciphertext buffer exceeded 256 KiB cap" }
+                    }
                     s.rx_cipher.push_bytes(s.recv_scratch.view_of())
                 }
             }
@@ -428,6 +624,90 @@ pub fn TransportStream.read_into(
         return 0
     }
     let got = recv_fd_into(s.fd, mut out, max_bytes)?
+    if got == 0 {
+        s.eof = true
+    }
+    got
+}
+
+/// Appends up to `max_bytes` of incoming application data into `out`, bounded by an optional
+/// monotonic `deadline_ns` (`std.sys.Clock.now()`). Returns `0` on clean EOF.
+pub fn TransportStream.read_into_deadline(
+    mut s: TransportStream,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: Option<u64>,
+) -> u64 needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    if max_bytes == 0 {
+        return 0
+    }
+    if s.tls_conn is .Some(conn) {
+        if !s.rx_plain.is_empty() {
+            let take = if s.rx_plain.len() < max_bytes { s.rx_plain.len() } else { max_bytes }
+            out.push_bytes(s.rx_plain.view_range(0, take))
+            s.rx_plain.consume(take)
+            return take
+        }
+        if s.eof {
+            return 0
+        }
+        loop {
+            check_deadline(deadline_ns)?
+            s.open_scratch.clear()
+            s.tx_cipher.clear()
+            let opened = try {
+                tls.Tls.open_record(conn, mut s.rx_cipher, mut s.open_scratch, mut s.tx_cipher)?
+            } catch {
+                e => {
+                    if !s.tx_cipher.is_empty() {
+                        let _ = send_fd_best_effort(s.fd, s.tx_cipher.view_of())
+                        s.tx_cipher.clear()
+                    }
+                    fail map_tls_err(e)
+                }
+            }
+
+            if !s.tx_cipher.is_empty() {
+                send_fd_all_deadline(s.fd, s.tx_cipher.view_of(), deadline_ns)?
+                s.tx_cipher.clear()
+            }
+
+            match opened {
+                .Data => {
+                    if !s.open_scratch.is_empty() {
+                        s.rx_plain.push_bytes(s.open_scratch.view_of())
+                        s.open_scratch.clear()
+                        let take = if s.rx_plain.len() < max_bytes { s.rx_plain.len() } else { max_bytes }
+                        out.push_bytes(s.rx_plain.view_range(0, take))
+                        s.rx_plain.consume(take)
+                        return take
+                    }
+                }
+                .Handled => {}
+                .PeerClosed => {
+                    s.eof = true
+                    return 0
+                }
+                .NeedMore => {
+                    s.recv_scratch.clear()
+                    let got = recv_fd_into_deadline(s.fd, mut s.recv_scratch, 16384, deadline_ns)?
+                    if got == 0 {
+                        s.eof = true
+                        return 0
+                    }
+                    if s.rx_cipher.len() + got > MAX_TLS_CIPHER_BUF {
+                        fail .Tls { detail: "TLS ciphertext buffer exceeded 256 KiB cap" }
+                    }
+                    s.rx_cipher.push_bytes(s.recv_scratch.view_of())
+                }
+            }
+        }
+    }
+
+    if s.eof {
+        return 0
+    }
+    let got = recv_fd_into_deadline(s.fd, mut out, max_bytes, deadline_ns)?
     if got == 0 {
         s.eof = true
     }
@@ -497,7 +777,10 @@ pub fn TransportStream.try_read_into(
                             s.eof = true
                             return .Eof
                         }
-                        .Ok(_) => {
+                        .Ok(got) => {
+                            if s.rx_cipher.len() + got > MAX_TLS_CIPHER_BUF {
+                                fail .Tls { detail: "TLS ciphertext buffer exceeded 256 KiB cap" }
+                            }
                             s.rx_cipher.push_bytes(s.recv_scratch.view_of())
                         }
                         .Err(e) => {

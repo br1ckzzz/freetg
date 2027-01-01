@@ -77,7 +77,26 @@ pub fn WsStream.upgrade_over_stream(
     path: str,
     is_cf_direct: bool,
 ) -> WsStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    WsStream.upgrade_over_stream_deadline(move stream, http_host, path, is_cf_direct, .None)?
+}
+
+/// Upgrades an already-connected `TransportStream` to RFC 6455 WebSocket, bounded by an
+/// optional monotonic `deadline_ns` (`std.sys.Clock.now()`). Sets the socket non-blocking
+/// while running the deadline-bounded upgrade loop.
+pub fn WsStream.upgrade_over_stream_deadline(
+    move stream: TransportStream,
+    http_host: str,
+    path: str,
+    is_cf_direct: bool,
+    deadline_ns: Option<u64>,
+) -> WsStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
     errdefer TransportStream.close(move stream)
+    if deadline_ns is .Some(dl) {
+        if std.sys.Clock.now() >= dl {
+            fail .Io { kind: .TimedOut, path: "" }
+        }
+        stream.set_nonblocking(true)?
+    }
 
     let nonce = try { std.sys.Random.bytes(16)? } catch {
         std.os.Errno { .. } => fail .RngFailure
@@ -88,13 +107,13 @@ pub fn WsStream.upgrade_over_stream(
     let ws_key = std.enc.base64_str(nonce, std.enc.Base64.Standard)
     let expected_accept = ws_accept_key(ws_key)
     let req = build_ws_upgrade_request(path, http_host, ws_key, is_cf_direct)
-    stream.write_all(req)?
+    stream.write_all_deadline(req, deadline_ns)?
 
     let rx_buf = std.bytes.Bytes.with_capacity(4096)
     loop {
         match parse_http_upgrade_response(rx_buf.view_of())? {
             .Incomplete => {
-                let got = stream.read_into(mut rx_buf, 4096)?
+                let got = stream.read_into_deadline(mut rx_buf, 4096, deadline_ns)?
                 if got == 0 {
                     fail .UnexpectedEof
                 }
@@ -122,24 +141,40 @@ pub fn WsStream.upgrade_over_stream(
     WsStream.from_upgraded_stream(move stream, move rx_buf)
 }
 
-/// Dials TCP (plus optional TLS 1.3 + SNI ClientHello fragmentation) and performs WS Upgrade.
+/// Dials TCP (plus optional TLS 1.3 + SNI ClientHello fragmentation) and performs WS Upgrade,
+/// sharing one end-to-end deadline (`cfg.timeout_ms`) across TCP connect, TLS handshake, and HTTP Upgrade.
 pub fn WsStream.connect(
     cfg: WsConnectConfig,
     roots: Shared<tls.TrustStore>,
 ) -> WsStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    let deadline_ns = deadline_from_timeout_ms(cfg.timeout_ms)
     let stream = if cfg.use_tls {
-        TransportStream.connect_tls(
+        TransportStream.connect_tls_deadline(
             cfg.ip,
             cfg.port,
             cfg.sni_host,
             roots,
             cfg.frag_tls,
-            cfg.timeout_ms,
+            deadline_ns,
         )?
     } else {
-        TransportStream.connect_plain(cfg.ip, cfg.port, cfg.timeout_ms)?
+        TransportStream.connect_plain_deadline(cfg.ip, cfg.port, deadline_ns)?
     }
-    WsStream.upgrade_over_stream(move stream, cfg.http_host, cfg.path, cfg.is_cf_direct)?
+    match deadline_ns {
+        .Some(_) => WsStream.upgrade_over_stream_deadline(
+            move stream,
+            cfg.http_host,
+            cfg.path,
+            cfg.is_cf_direct,
+            deadline_ns,
+        )?,
+        .None => WsStream.upgrade_over_stream(
+            move stream,
+            cfg.http_host,
+            cfg.path,
+            cfg.is_cf_direct,
+        )?,
+    }
 }
 
 /// Sends a single binary WebSocket frame.
@@ -306,6 +341,10 @@ pub fn WsStream.set_nonblocking(
 pub fn WsStream.try_recv_message(
     mut ws: WsStream,
 ) -> WsPoll needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { TransportError } {
+    if ws.closed {
+        let _ = ws.probe_idle_alive(0, 0)
+        return .Closed
+    }
     while !ws.closed {
         let frame = loop {
             match decode_ws_frame(ws.rx_buf.view_of(), MAX_WS_FRAME)? {
@@ -400,6 +439,32 @@ pub fn WsStream.is_idle_healthy(ws: WsStream, now_ns: u64, max_idle_ns: u64) -> 
         return true
     }
     (now_ns - ws.created_ns) < max_idle_ns
+}
+
+/// Non-blocking liveness probe for an idle pre-warmed WebSocket.
+/// Verifies `is_idle_healthy`, ensures non-blocking mode, and probes `try_recv_message()` so
+/// peer-closed (`TCP FIN` / `WS CLOSE`) sockets sitting in the OS buffer are detected immediately.
+/// Returns `true` only if `.Pending`; marks `ws.closed = true` and returns `false` otherwise.
+pub fn WsStream.probe_idle_alive(
+    mut ws: WsStream,
+    now_ns: u64,
+    max_idle_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } {
+    if !ws.is_idle_healthy(now_ns, max_idle_ns) {
+        ws.closed = true
+        return false
+    }
+    if (try ws.set_nonblocking(true)).is_err() {
+        ws.closed = true
+        return false
+    }
+    match try ws.try_recv_message() {
+        .Ok(.Pending) => true,
+        .Ok(.Closed) | .Ok(.Message { .. }) | .Err(_) => {
+            ws.closed = true
+            false
+        }
+    }
 }
 
 /// Closes the WebSocket and its underlying TCP/TLS transport stream.

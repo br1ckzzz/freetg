@@ -973,3 +973,178 @@ test "simnet_tls13_sni_fragmentation_and_wss_roundtrip" {
         assert saw_split_client_hello.load(.Acquire)
     }
 }
+
+test "simnet_stalled_tls_handshake_hits_deadline_timeout" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        VmTls(),
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(101)
+        let host = "kws2.example.test"
+        let store = tls.TrustStore.new()
+        let roots = Shared.new(move store)
+        defer Shared.release(move roots)
+
+        let (client_fd, server_fd) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server_fd)
+
+        scope {
+            // Peer never responds after TCP accept (simulated post-SYN-ACK DPI blackhole)
+            let start_ns = std.sys.Clock.now()
+            let deadline_ns = deadline_from_timeout_ms(50)
+            assert deadline_ns == .Some(start_ns + 50_000_000)
+
+            let res = try TransportStream.wrap_tls_deadline(move client_fd, host, roots, true, deadline_ns)
+            match move res {
+                .Ok(stream) => {
+                    TransportStream.close(move stream)
+                    assert false
+                }
+                .Err(e) => assert e == .Io { kind: .TimedOut, path: "" }
+            }
+            assert std.sys.Clock.now() == start_ns + 50_000_000
+        }
+    } }
+}
+
+test "simnet_stalled_ws_upgrade_hits_deadline_timeout" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(102)
+
+        scope {
+            // Case 1: Completely silent peer after TCP connect
+            let (c1, s1) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move s1)
+
+            let start1 = std.sys.Clock.now()
+            let dl1 = deadline_from_timeout_ms(40)
+            let r1 = try WsStream.upgrade_over_stream_deadline(
+                TransportStream.from_plain_fd(move c1),
+                "lovetrue.co.uk",
+                "/apiws",
+                true,
+                dl1,
+            )
+            match move r1 {
+                .Ok(ws) => {
+                    WsStream.close(move ws)
+                    assert false
+                }
+                .Err(e) => assert e == .Io { kind: .TimedOut, path: "" }
+            }
+            assert std.sys.Clock.now() == start1 + 40_000_000
+
+            // Case 2: Peer sends partial HTTP 101 headers then stalls before \r\n\r\n
+            let (c2, s2) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move s2)
+            let stream2 = TransportStream.from_plain_fd(move c2)
+            let send_r2 = try send_fd_all(s2, b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n")
+            if send_r2.is_err() {
+                TransportStream.close(move stream2)
+                assert false
+                return
+            }
+
+            let start2 = std.sys.Clock.now()
+            let dl2 = deadline_from_timeout_ms(25)
+            let r2 = try WsStream.upgrade_over_stream_deadline(
+                move stream2,
+                "lovetrue.co.uk",
+                "/apiws",
+                true,
+                dl2,
+            )
+            match move r2 {
+                .Ok(ws) => {
+                    WsStream.close(move ws)
+                    assert false
+                }
+                .Err(e) => assert e == .Io { kind: .TimedOut, path: "" }
+            }
+            assert std.sys.Clock.now() == start2 + 25_000_000
+        }
+    } }
+}
+
+test "simnet_probe_idle_alive_detects_open_peer_closed_ws_close_and_unexpected_data" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(103)
+        let max_idle_ns: u64 = 45_000_000_000
+
+        scope {
+            // Case 1: Open & idle -> true; peer sends PING -> auto-PONG & still true; peer closes TCP -> false
+            let (c1, s1) = std.sim.SimNet.pair()?
+            let ws1 = WsStream.from_upgraded_stream(TransportStream.from_plain_fd(move c1), std.bytes.Bytes.new())
+            defer WsStream.close(move ws1)
+
+            assert ws1.probe_idle_alive(std.sys.Clock.now(), max_idle_ns)
+            assert !ws1.is_closed()
+
+            let ping_wire = std.bytes.Bytes.new()
+            encode_ws_server_frame(WS_OP_PING, true, b"keep", mut ping_wire)
+            let ping_ok = (try send_fd_all(s1, ping_wire.view_of())).is_ok()
+            assert ping_ok
+            assert ws1.probe_idle_alive(std.sys.Clock.now(), max_idle_ns)
+            assert !ws1.is_closed()
+
+            // Peer closes TCP socket (TCP FIN sits in client receive buffer)
+            std.sys.Net.close_quiet(move s1)
+            assert !ws1.probe_idle_alive(std.sys.Clock.now(), max_idle_ns)
+            assert ws1.is_closed()
+
+            // Case 2: Peer sends WS CLOSE frame while idle -> false & marks closed
+            let (c2, s2) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move s2)
+            let ws2 = WsStream.from_upgraded_stream(TransportStream.from_plain_fd(move c2), std.bytes.Bytes.new())
+            defer WsStream.close(move ws2)
+
+            let close_wire = std.bytes.Bytes.new()
+            encode_ws_server_frame(WS_OP_CLOSE, true, [0x03, 0xe8], mut close_wire)
+            send_fd_all(s2, close_wire.view_of())?
+            assert !ws2.probe_idle_alive(std.sys.Clock.now(), max_idle_ns)
+            assert ws2.is_closed()
+
+            // Case 3: Peer sends unexpected binary data while idle -> false & marks closed
+            let (c3, s3) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move s3)
+            let ws3 = WsStream.from_upgraded_stream(TransportStream.from_plain_fd(move c3), std.bytes.Bytes.new())
+            defer WsStream.close(move ws3)
+
+            let data_wire = std.bytes.Bytes.new()
+            encode_ws_server_frame(WS_OP_BINARY, true, b"stale", mut data_wire)
+            send_fd_all(s3, data_wire.view_of())?
+            assert !ws3.probe_idle_alive(std.sys.Clock.now(), max_idle_ns)
+            assert ws3.is_closed()
+
+            // Case 4: Idle age exceeds max_idle_ns -> false & marks closed
+            let (c4, s4) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move s4)
+            let ws4 = WsStream.from_upgraded_stream(TransportStream.from_plain_fd(move c4), std.bytes.Bytes.new())
+            defer WsStream.close(move ws4)
+
+            assert !ws4.probe_idle_alive(ws4.created_ns() + max_idle_ns, max_idle_ns)
+            assert ws4.is_closed()
+        }
+    } }
+}
