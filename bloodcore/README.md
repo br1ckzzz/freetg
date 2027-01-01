@@ -1,57 +1,116 @@
-# FreeTG BloodCore (Experimental)
+# FreeTG BloodCore (`v0.5.0`)
 
-Экспериментальное нативное ядро FreeTG на языке [Blood](https://github.com/anomalyco/blood) (`v0.0.30`), развиваемое параллельно с Python-реализацией в ветке `exp/bloodcore`.
+Нативное ядро FreeTG на языке [Blood](https://github.com/anomalyco/blood) (`v0.0.30`), развиваемое параллельно с Python-реализацией в ветке `exp/bloodcore`.
 
 ## Цель
 
-Собрать компактный нативный CLI/демон (`freetg-bloodcore.exe`) с паритетом поведения `run_freetg.py` и общим `config.json`:
+Компактный нативный CLI/демон (`freetg-bloodcore` / `freetg-bloodcore.exe`) с поведенческим паритетом `run_freetg.py`, общим `config.json` и гибридной интеграцией в Windows GUI:
 - без Python runtime и PyInstaller;
-- с нулевым GC и явным владением буферами (`std.bytes.Bytes`);
-- со структурной конкурентностью (`std.tasks`: `scope`, `race`, `with_timeout`, `CancelToken`);
-- с детерминированным in-memory тестированием сети и протокола (`blood test --engine vm`).
+- без GC, с явным владением буферами (`std.bytes.Bytes`) и zero-alloc быстрым путём шифрования/фрейминга;
+- со структурной конкурентностью (`std.tasks`: `scope`, `race`, `with_timeout`, `CancelToken`) и событийным `std.sys.Poll`-реактором;
+- с детерминированным in-memory тестированием сети, диска и протокола (`blood test --engine vm`).
 
-## Этапы
+## Архитектура
 
-- [x] **Этап 1 — Криптоядро и MTProto-фрейминг (`freetg.crypto`):**
-  - `AES-256-CTR` (FIPS 197, чистый Blood, без heap-аллокаций, `wipe()` через `volatile_zero`);
-  - `normalize_secret`, `try_handshake`, `generate_relay_init` (`obfuscated2`);
-  - `MsgSplitter` (разбиение зашифрованного потока по границам MTProto-пакетов для WS-фреймов);
-  - `decode_mtproto_packet` / `encode_mtproto_reply` (Abridged / Intermediate / Secure Padded);
-  - побайтовый паритет с Python `freetg/crypto.py` + NIST SP 800-38A F.5.5 + property-тесты.
-- [x] **Этап 2 — Транспорт (`freetg.transport`):**
-  - линейный `TransportStream` (`Plain` Port 80 `ws://` и `Tls` Port 443 `wss://` поверх абстрактного сервиса `tls.Tls`);
-  - нативная TCP-сегментная фрагментация `ClientHello` по SNI (`split_client_hello_around_sni`);
-  - RFC 6455 WebSocket-кодек и клиент (`WsStream`: `send_binary`, `send_binary_batch`, сборка продолжений, авто-`PING/PONG` с замером RTT, классификация HTTP `429`/не-`101`);
-  - детерминированные in-memory VM-тесты на `std.sim.SimNet`, `SimClock` и `tls.Unaudited` (включая проверку расщепления `ClientHello` на 2 TCP-сегмента).
-  - *Примечание по AWS-LC:* весь `transport/` завязан только на сервис `tls.Tls`. Для production-сборки `.exe` (когда установлен LLVM и доступен `anoma.ly` для загрузки предсобранного `awslc-5.19.0-1-windows-x64.zip`) достаточно добавить `blood pkg add tls.awslc --caps Fs,Random --allow-ffi` и переключить `provide` в `main.blood` с `tls.Unaudited` на `tls.awslc.Sys, tls.awslc.Live`.
-- [x] **Этап 3 — Карусель (`freetg.carousel`):**
-  - `DcCarouselPool` с пулом из 15 Cloudflare Anycast IP и 19 встроенных публичных доменов (`pclead.co.uk` в блоклисте) + декодер Flowseal Caesar (`decode_cfproxy_entry`);
-  - 3-состояний классификатор отказов (`LocalOffline` сохраняет cooldown-ы / `DomainOrSni` штрафует домен на 180s / `EndpointDead` штрафует IP на 30s);
-  - изоляция Direct TG WS (`DC2`/`DC4` -> `149.154.167.220:443`, `kws{dc}[-1].web.telegram.org`, 600s cooldown, порог заморозки `< 24 KiB`);
-  - **2-Arm Staggered Happy Eyeballs (`350 ms`)** с ранним запуском Arm 2 при быстром отказе, отменой проигравшего и нулевыми утечками линейных сокетов;
-  - мульти-Worker HTTP 429 cooldown до `00:00 UTC` + линейный idle-пул (`Vec.new_linear`, TTL 45s) и отсутствие слепого авто-отката на CF Port 80 при таймауте Port 443;
-  - 12 детерминированных VM-тестов (`Tasks.Deterministic` + `SimClock` + `ScriptedDialer`) и CLI-команда `--probe-dc`.
-- [x] **Этап 4 — TCP-сервер, `ClientSession`, CLI (`run_freetg.py` parity) и `config.json` (`freetg.config`, `freetg.proxy`):**
-  - `freetg.config`: чтение/запись общего `config.json` с атомарным `.bak`-резервированием и автовосстановлением при повреждении, маппинг `bypass_mode` (`auto` / `port80` / `tls_frag` / `direct`), генерация `tg://proxy` ссылок и подбор свободного порта (`is_port_available`, `find_free_port`);
-  - `freetg.proxy`: `ClientSession` (полнодуплексный неблокирующий мост TCP ↔ WS, `cancel_on_client_gone` при обрыве клиента во время dial, 64 KiB retry-буфер до первого ответного байта, детектор заморозки Direct TG WS `< 24 KiB` → 600s cooldown, `MsgSplitter` для CF Direct vs атомарный `relay_init + payload` для Worker, 35s WS PING keepalive с RTT);
-  - `TcpProxyServer`: многопортовый TCP-листенер (`TCP_NODELAY` автоматически в `std.sys.Net`, ретраи на `EADDRINUSE`), структурный пул воркеров (`scope` + `fork`), стартовый баннер и периодическая статистика;
-  - полный CLI-паритет с `run_freetg.py` (`--host`, `--port`, `--auto-port`, `--extra-port`, `--secret`, `--worker-domain`, `--mode`, `--bypass-mode`, `--pool-size`, `--frag-tls`, `--use-config`, `--config-dir`, `--portable`, `--stats-interval`, `--print-link`, `--save-config`, `-v`) + детерминированные VM-тесты на `MemFs` и `SimNet`.
+| Модуль | Назначение |
+|---|---|
+| `crypto/` (`freetg.crypto`) | Чистый Blood `AES-256-CTR` (FIPS 197, zero-alloc, `wipe()` через `volatile_zero`), `obfuscated2` (`try_handshake`, `generate_relay_init`), `MsgSplitter`, фрейминг Abridged / Intermediate / Secure Padded. |
+| `transport/` (`freetg.transport`) | Линейный `TransportStream` (`Plain` Port 80 `ws://` / `Tls` Port 443 `wss://` поверх `tls.Tls`), Anti-DPI v2 стратегии фрагментации `ClientHello`, zero-alloc RFC 6455 `WsStream` с `Poll` FD, `http_get.blood` для HTTPS-обновления доменов. |
+| `carousel/` (`freetg.carousel`) | `DcCarouselPool` (15 Cloudflare Anycast IP + 19 встроенных доменов + декодер Flowseal Caesar), 3-раундовый 2-Arm Staggered Happy Eyeballs (`350 ms`), hot-DC пре-прогрев (`5 min` окно), TSPU auto-adaptation, изоляция Direct TG WS (включая постоянный skip при TLS Alert 70), `probe_deep_stream`, live-хуки `set_live_bypass` и `handle_system_resume`. |
+| `config/` (`freetg.config`) | Общий `config.json` с атомарным `.bak`-восстановлением, персистентный `carousel_cache.json`, ротируемый лог `proxy.log` с редакцией секретов (`rotating_log.blood`), JSONL IPC-протокол `--control-stdio` (`ipc_protocol.blood`). |
+| `proxy/` (`freetg.proxy`) | Многопортовый `std.sys.Poll`-сервер (`TcpProxyServer`), полнодуплексная `ClientSession` с dual-FD `Poll`-помпой, 64 KiB retry-буфером, WS `PING` keepalive (`35s`), пре-вормером и фоновым обновлением доменов/кеша. |
+| `main.blood` (`freetg`) | CLI, `--selftest`, `--probe-ws`, `--probe-dc`, `--probe-deep`, `--control-stdio`, `--log-dir`, обработка `SIGINT`/`SIGTERM`. |
 
-## Команды разработки
+> **Примечание по TLS-бэкенду:** весь `transport/` завязан на абстрактный сервис `tls.Tls`. По умолчанию используется чистый Blood `tls.Unaudited` (TLS 1.3). Для production-сборки с аудируемым AWS-LC достаточно добавить `blood pkg add tls.awslc --caps Fs,Random --allow-ffi` и переключить `provide` в `main.blood` на `tls.awslc.Sys, tls.awslc.Live`.
+
+## Этапы (Stages 1–8)
+
+- [x] **Этап 1 — Криптоядро и MTProto-фрейминг (`freetg.crypto`):** `AES-256-CTR`, `obfuscated2`, `MsgSplitter`, Abridged / Intermediate / Secure Padded, побайтовый паритет с `freetg/crypto.py` и NIST SP 800-38A F.5.5.
+- [x] **Этап 2 — Транспорт (`freetg.transport`):** линейный TCP/TLS `TransportStream`, SNI-фрагментация `ClientHello`, RFC 6455 `WsStream`, детерминированные VM-тесты на `SimNet`/`SimClock`.
+- [x] **Этап 3 — Карусель (`freetg.carousel`):** `DcCarouselPool`, 3-состояний классификатор отказов (`LocalOffline` / `DomainOrSni` 180s / `EndpointDead` 30s), Direct TG WS изоляция (`< 24 KiB` / 600s), 2-Arm Staggered Happy Eyeballs (`350 ms`), мульти-Worker HTTP 429 cooldown до `00:00 UTC`, линейный idle-пул (`45s` TTL).
+- [x] **Этап 4 — TCP-сервер, CLI и `config.json` (`freetg.config`, `freetg.proxy`):** общий `config.json` с `.bak`, `ClientSession`, многопортовый `TcpProxyServer`, паритет флагов `run_freetg.py`.
+- [x] **Этап 5 — Надёжность и эксплуатация:** дедлайны dial, лимит TLS-шифров, проверка живости idle-сокетов, RTT-приоритизация и retry с исключением узла, фоновый пре-вормер, зануление ключей сессии (`wipe()`), `std.Redacted<str>` для секрета, корректное завершение по `SIGINT`/`SIGTERM`, подробный режим `-v`.
+- [x] **Этап 6 (`v0.3.0`) — Zero-Alloc и событийный `Poll`-реактор:** in-place шифрование/фрейминг и zero-alloc декодирование WS без лишних аллокаций, событийный `std.sys.Poll` accept-цикл и dual-FD `Poll`-помпа сессии, масштабирование до `128` (до `512`) параллельных воркеров (`--workers`).
+- [x] **Этап 7 (`v0.4.0`) — Anti-DPI v2, `carousel_cache.json` и `--probe-deep`:** стратегии `none | sni | record2 | multicut`, TSPU freeze auto-adaptation на CF-маршрутах, DNS-расширение Worker-доменов, нативный HTTPS-рефрешер доменов, персистентный кеш `carousel_cache.json`, глубокий тест потока `--probe-deep`.
+- [x] **Этап 8 (`v0.5.0`) — Прод-тюнинг, логирование, JSONL IPC, гибридный GUI и CI:**
+  - адаптивный hot-DC пре-прогрев (`5 min` окно: `DC2` ctrl + активные DC, проактивная очистка протухших сокетов), постоянный skip Direct TG WS на сессию при TLS Alert 70 (`protocol_version`), 3-раундовый CF Happy Eyeballs (`1800 ms` → `2500 ms`);
+  - ротируемый файл логов `proxy.log` / `proxy.log.1` (`--log-dir`, по умолчанию `5 MiB`) с редакцией `secret` / `dd<secret>` и `tg://proxy` URL;
+  - JSONL-протокол `--control-stdio` (`ready`, `stats`, `probe_result`, `ack` ← `shutdown`, `resume`, `stats`, `set_bypass`, `probe_deep`);
+  - гибридная интеграция в Windows GUI (`freetg/bloodcore_bridge.py`, ключ `engine` в `config.json`);
+  - GitHub Actions CI (`.github/workflows/bloodcore.yml`).
+
+## CLI-флаги
+
+Базовые команды:
+- `freetg-bloodcore --version | --selftest | --help`
+- `freetg-bloodcore --probe-ws <ip> <port> <host> [--frag-tls] [--frag-strategy none|sni|record2|multicut]`
+- `freetg-bloodcore --probe-dc <dc> [--media] [--worker <dom>] [--port80] [--frag-tls] [--frag-strategy none|sni|record2|multicut]`
+- `freetg-bloodcore --probe-deep [--dc <n>] [--bytes <n>] [--worker <dom>] [--port80] [--frag-tls] [--frag-strategy none|sni|record2|multicut]`
+
+Основные флаги прокси-режима (помимо стандартных `--host`, `--port`, `--auto-port`, `--extra-port`, `--secret`, `--worker-domain`, `--mode`, `--bypass-mode`, `--pool-size`, `--use-config`, `--config-dir`, `--portable`, `--stats-interval`, `--workers`, `--print-link`, `--save-config`, `-v`):
+
+| Флаг | Описание |
+|---|---|
+| `--frag-strategy none\|sni\|record2\|multicut` | Стратегия Anti-DPI v2 фрагментации TLS `ClientHello` (`sni` — разрез по SNI, `record2` — разбиение на 2 TLS-записи, `multicut` — множественные разрезы вокруг SNI). Соответствует `--bypass-mode tls_frag \| tls_record_split \| tls_multi_cut`. |
+| `--probe-deep` | Глубокая проверка пропускной способности маршрута (по умолчанию `--dc 2 --bytes 22000`) для детекции TSPU-заморозки после ~16–24 KiB. |
+| `--control-stdio` | Машиночитаемый JSONL-режим управления: события (`ready`, `stats`, `probe_result`, `ack`) в `stdout`, команды (`shutdown`, `resume`, `stats`, `set_bypass`, `probe_deep`) в `stdin`, человекочитаемые логи в `stderr`. |
+| `--log-dir <dir>` | Директория для ротируемого файла логов `proxy.log` (ротация в `proxy.log.1` при превышении `log_max_mb`, по умолчанию `5 MiB`, автоматическая редакция секрета). |
+
+## Кеш `carousel_cache.json`
+
+Хранится рядом с `config.json` (в `%APPDATA%\FreeTG` / `$XDG_CONFIG_HOME/FreeTG` / `--config-dir` / `./FreeTG_data`).
+- Схема `version: 1`: хранит `updated_wall_secs`, до `64` проверенных публичных Cloudflare-доменов (`domains`) и до `16` самых быстрых узлов `{ ip, port, rtt_ms }` (`fast_endpoints`).
+- Срок актуальности записей — `7` суток (`MAX_CACHE_AGE_SECS`).
+- Загружается мгновенно (`< 1 ms`, без сетевого I/O) до старта прослушивания портов и сохраняется при завершении работы / фоновом обновлении.
+
+## Гибридная интеграция с Windows GUI
+
+В `config.json` (и в разделе «Расширенные» диалога настроек FreeTG) доступен выбор движка `"engine"`:
+- `"auto"` *(по умолчанию)* — запускает нативный `freetg-bloodcore.exe` через `freetg/bloodcore_bridge.py` (`--control-stdio`), если бинарник найден и не требуется Python-специфичный `/v2/slice`; иначе автоматически использует Python `FreeTGProxyServer`.
+- `"bloodcore"` — принудительно использует `freetg-bloodcore.exe` (с безопасным откатом на Python и предупреждением в логе, если бинарник отсутствует).
+- `"python"` — всегда использует встроенный Python-сервер.
+
+Поиск бинарника (`resolve_bloodcore_binary`):
+1. Переменная окружения `FREETG_BLOODCORE_BIN`.
+2. Рядом с исполняемым файлом FreeTG (`freetg-bloodcore.exe` / `freetg-bloodcore`).
+3. `<repo_root>/bloodcore/freetg-bloodcore.exe` (или `freetg-bloodcore` на POSIX).
+
+## Команды разработки и тестирования
+
+### Windows (PowerShell)
 
 ```powershell
+$env:PATH = "C:\Program Files\LLVM\bin;$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
 cd bloodcore
 
-# Проверка типов и владения
+# Проверка типов, владения и линтер
 blood check
-
-# Статический анализ
 blood lint
 
-# Запуск тестов в VM (работает без LLVM/Clang)
+# Детерминированные тесты в VM (не требуют компиляции LLVM)
 blood test --engine vm
 
-# Нативная сборка .exe (требует LLVM 16+: winget install LLVM.LLVM)
-blood build freetg.main -o freetg-bloodcore.exe
+# Релизная нативная сборка .exe (требует LLVM/Clang 16+)
+blood build freetg.main -o freetg-bloodcore.exe --release
+.\freetg-bloodcore.exe --version
 .\freetg-bloodcore.exe --selftest
+```
+
+### Linux / macOS
+
+```bash
+cd bloodcore
+blood check
+blood lint
+blood test --engine vm
+blood build freetg.main -o freetg-bloodcore --release
+./freetg-bloodcore --version
+./freetg-bloodcore --selftest
+```
+
+### Проверка Privacy Gate и Python-моста (из корня репозитория)
+
+```powershell
+python scripts/privacy_gate.py
+python -m unittest test_freetg.CryptoUnitTests test_freetg.BloodCoreBridgeTests -v
 ```

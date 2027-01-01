@@ -1,0 +1,95 @@
+name: BloodCore CI
+
+on:
+  push:
+    branches: ["main", "exp/bloodcore"]
+    paths:
+      - "bloodcore/**"
+      - ".github/workflows/bloodcore.yml"
+      - "scripts/privacy_gate.py"
+  pull_request:
+    paths:
+      - "bloodcore/**"
+      - ".github/workflows/bloodcore.yml"
+      - "scripts/privacy_gate.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bloodcore-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure Clang is installed
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version
+
+      - name: Install Blood v0.0.30 (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=0.0.30
+          host=linux-x86_64
+          dir="$HOME/.local/blood"
+          if [ -e "$dir" ] || [ -L "$dir" ]; then
+            echo "$dir already exists" >&2
+            exit 1
+          fi
+          mkdir -p "$HOME/.local"
+          tmp=$(mktemp -d "$HOME/.local/blood.XXXXXX")
+          cleanup() {
+            rc=$?
+            if [ ! -L "$tmp" ] && [ ! -L "$tmp/install" ] &&
+               [ ! -L "$tmp/install/std-store" ] && [ -d "$tmp/install/std-store" ]; then
+              find -P "$tmp/install/std-store" -type d -exec chmod u+w {} + || :
+            fi
+            rm -rf "$tmp" || :
+            return "$rc"
+          }
+          trap cleanup EXIT
+          archive="blood-$ver-$host.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v$ver"
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (
+            cd -- "$tmp"
+            grep "  $archive\$" SHA256SUMS.txt > archive.sha256
+            sha256sum -c archive.sha256
+          )
+          mkdir -m 0755 "$tmp/install"
+          tar -xzf "$tmp/$archive" -C "$tmp/install"
+          if [ ! -x "$tmp/install/blood" ] ||
+             [ ! -s "$tmp/install/std-store/sysroot.k2" ]; then
+            echo "expected blood and its standard library at the archive root" >&2
+            exit 1
+          fi
+          mv "$tmp/install" "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/blood" --version
+
+      - name: Check and lint BloodCore
+        working-directory: bloodcore
+        run: |
+          blood check
+          blood lint
+
+      - name: Run BloodCore VM test suite
+        working-directory: bloodcore
+        run: blood test --engine vm
+
+      - name: Build release binary and run selftest
+        working-directory: bloodcore
+        run: |
+          blood build freetg.main -o freetg-bloodcore --release
+          ./freetg-bloodcore --version
+          ./freetg-bloodcore --selftest
+
+      - name: Run Privacy Gate
+        run: python3 scripts/privacy_gate.py
