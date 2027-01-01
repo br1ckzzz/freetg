@@ -1,0 +1,561 @@
+/// Native tests for `freetg_awslc`: hardware AES-256-CTR + AWS-LC TLS 1.2/1.3 client `TlsLive`.
+namespace freetg_awslc
+
+priv const TEST_NOW_SECS: i64 = 1_800_000_000
+priv const TEST_NOT_BEFORE_SECS: i64 = 1_799_913_600
+priv const TEST_NOT_AFTER_SECS: i64 = 1_800_086_400
+
+priv fn ts_secs(secs: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: secs * NANOS_PER_SEC }
+}
+
+priv fn test_now() -> std.time.Timestamp {
+    ts_secs(TEST_NOW_SECS)
+}
+
+priv fn test_validity() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: ts_secs(TEST_NOT_BEFORE_SECS),
+        not_after: ts_secs(TEST_NOT_AFTER_SECS),
+    }
+}
+
+priv fn serial_byte(n: u8) -> [u8; 16] {
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, n]
+}
+
+priv fn abort_session(move sess: tls.Session) {
+    let _ = sess.abort()
+}
+
+/// Checks whether a TLS ClientHello payload contains a `supported_versions` extension (0x002b)
+/// advertising both TLS 1.3 (`0x0304`) and TLS 1.2 (`0x0303`).
+priv fn client_hello_offers_tls12_and_tls13(rec: [u8]) -> bool {
+    if rec.len() < 9 || rec[0] != 0x16 || rec[5] != 0x01 {
+        return false
+    }
+    let saw_13 = false
+    let saw_12 = false
+    let n = rec.len()
+    let i: u64 = 9
+    while i + 5 < n {
+        if rec[i] == 0x00 && rec[i + 1] == 0x2b {
+            let ext_len = (rec[i + 2].to_u64() << 8) | rec[i + 3].to_u64()
+            if ext_len >= 5 && i + 4 + ext_len <= n {
+                let list_len = rec[i + 4].to_u64()
+                if list_len + 1 == ext_len && (list_len & 1) == 0 {
+                    let pos = i + 5
+                    let end = pos + list_len
+                    while pos + 1 < end {
+                        let v = (rec[pos].to_u16() << 8) | rec[pos + 1].to_u16()
+                        if v == 0x0304 { saw_13 = true }
+                        if v == 0x0303 { saw_12 = true }
+                        pos += 2
+                    }
+                    return saw_13 && saw_12
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn make_p256_server_hs(
+    leaf_der: Vec<u8>,
+    leaf_key: [u8; 32],
+    move names: Vec<str>,
+) -> tls.ServerHandshake fails { tls.ServerConfigError } {
+    let key = tls.ServerKey.p256(leaf_key)?
+    let identity = tls.ServerIdentity { chain: [leaf_der.clone()], key, names }
+    let listener = tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [move identity],
+        fallback: .Some(0),
+        alpn: [],
+        suites: [],
+        groups: [],
+    })?
+    let hs = listener.handshake([0x55; 32])
+    listener.close()
+    hs
+}
+
+test "AES-256-CTR matches NIST SP 800-38A F.5.5 64-byte vector and counter advance" {
+    // NIST SP 800-38A Appendix F.5.5 (CTR-AES256.Encrypt / Decrypt)
+    let key: [u8; 32] = [
+        0x60, 0x3d, 0xeb, 0x10, 0x15, 0xca, 0x71, 0xbe,
+        0x2b, 0x73, 0xae, 0xf0, 0x85, 0x7d, 0x77, 0x81,
+        0x1f, 0x35, 0x2c, 0x07, 0x3b, 0x61, 0x08, 0xd7,
+        0x2d, 0x98, 0x10, 0xa3, 0x09, 0x14, 0xdf, 0xf4,
+    ]
+    let init_ctr: [u8; 16] = [
+        0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+        0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
+    ]
+    let expected_ctr_after: [u8; 16] = [
+        0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+        0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xff, 0x03,
+    ]
+    let plain: [u8; 64] = [
+        0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96,
+        0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a,
+        0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c,
+        0x9e, 0xb7, 0x6f, 0xac, 0x45, 0xaf, 0x8e, 0x51,
+        0x30, 0xc8, 0x1c, 0x46, 0xa3, 0x5c, 0xe4, 0x11,
+        0xe5, 0xfb, 0xc1, 0x19, 0x1a, 0x0a, 0x52, 0xef,
+        0xf6, 0x9f, 0x24, 0x45, 0xdf, 0x4f, 0x9b, 0x17,
+        0xad, 0x2b, 0x41, 0x7b, 0xe6, 0x6c, 0x37, 0x10,
+    ]
+    let expected_ct: [u8; 64] = [
+        0x60, 0x1e, 0xc3, 0x13, 0x77, 0x57, 0x89, 0xa5,
+        0xb7, 0xa7, 0xf5, 0x04, 0xbb, 0xf3, 0xd2, 0x28,
+        0xf4, 0x43, 0xe3, 0xca, 0x4d, 0x62, 0xb5, 0x9a,
+        0xca, 0x84, 0xe9, 0x90, 0xca, 0xca, 0xf5, 0xc5,
+        0x2b, 0x09, 0x30, 0xda, 0xa2, 0x3d, 0xe9, 0x4c,
+        0xe8, 0x70, 0x17, 0xba, 0x2d, 0x84, 0x98, 0x8d,
+        0xdf, 0xc9, 0xc5, 0x8d, 0xb6, 0x7a, 0xad, 0xa6,
+        0x13, 0xc2, 0xdd, 0x08, 0x45, 0x79, 0x41, 0xa6,
+    ]
+
+    provide { Sys } {
+        let ctr = init_ctr
+        let buf = plain
+        assert aes256_ctr_xor_blocks(key, mut ctr, mut buf)
+        assert std.bytes.eq(buf, expected_ct)
+        assert std.bytes.eq(ctr, expected_ctr_after)
+
+        // Decrypt back to plaintext from the original counter
+        let dec_ctr = init_ctr
+        assert aes256_ctr_xor_blocks(key, mut dec_ctr, mut buf)
+        assert std.bytes.eq(buf, plain)
+        assert std.bytes.eq(dec_ctr, expected_ctr_after)
+    }
+}
+
+test "AES-256-CTR 128-bit big-endian counter carry, 64 KiB round-trip, and alignment check" {
+    let key: [u8; 32] = [0x42; 32]
+
+    provide { Sys } {
+        // 1-block full 128-bit carry: [0xff; 16] -> [0x00; 16]
+        let ctr1: [u8; 16] = [0xff; 16]
+        let blk1: [u8; 16] = [0x5a; 16]
+        assert aes256_ctr_xor_blocks(key, mut ctr1, mut blk1)
+        let zero16: [u8; 16] = [0x00; 16]
+        assert std.bytes.eq(ctr1, zero16)
+
+        // 2-block wrap across 128-bit boundary matches two 1-block calls
+        let ctr2: [u8; 16] = [0xff; 16]
+        let two_blocks: [u8; 32] = [0x33; 32]
+        assert aes256_ctr_xor_blocks(key, mut ctr2, mut two_blocks)
+        let expected_ctr2: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        assert std.bytes.eq(ctr2, expected_ctr2)
+
+        let ctr_step: [u8; 16] = [0xff; 16]
+        let step_blocks: [u8; 32] = [0x33; 32]
+        assert aes256_ctr_xor_blocks(key, mut ctr_step, mut step_blocks[0..16])
+        assert std.bytes.eq(ctr_step, zero16)
+        assert aes256_ctr_xor_blocks(key, mut ctr_step, mut step_blocks[16..32])
+        assert std.bytes.eq(ctr_step, expected_ctr2)
+        assert std.bytes.eq(two_blocks, step_blocks)
+
+        // 64 KiB round-trip (4096 blocks = 0x1000)
+        let n: u64 = 65536
+        let orig: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n {
+            orig.push_byte(((i * 31 + 17) & 0xff).to_u8())
+        }
+        let work = orig.clone()
+        let ctr_big: [u8; 16] = [0; 16]
+        assert aes256_ctr_xor_blocks(key, mut ctr_big, mut work.slice_mut(0, n))
+        assert !std.bytes.eq(work.view_of(), orig.view_of())
+        let expected_big_ctr: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0x00]
+        assert std.bytes.eq(ctr_big, expected_big_ctr)
+
+        let ctr_dec: [u8; 16] = [0; 16]
+        assert aes256_ctr_xor_blocks(key, mut ctr_dec, mut work.slice_mut(0, n))
+        assert std.bytes.eq(work.view_of(), orig.view_of())
+        assert std.bytes.eq(ctr_dec, expected_big_ctr)
+
+        // Reject unaligned lengths; allow empty slice without mutating counter
+        let bad_ctr: [u8; 16] = [0x11; 16]
+        let unaligned: [u8; 15] = [0x22; 15]
+        assert !aes256_ctr_xor_blocks(key, mut bad_ctr, mut unaligned)
+        assert std.bytes.eq(bad_ctr, [0x11; 16])
+        assert std.bytes.eq(unaligned, [0x22; 15])
+
+        let empty: [u8; 0] = []
+        assert aes256_ctr_xor_blocks(key, mut bad_ctr, mut empty)
+        assert std.bytes.eq(bad_ctr, [0x11; 16])
+    }
+}
+
+test "TlsLive ClientHello advertises TLS 1.2 + TLS 1.3 and closes cleanly" {
+    let store = tls.TrustStore.new()
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+
+    let server_name = tls.ServerName.parse("example.com")?
+
+    provide { Sys, TlsLive } {
+        let conn = tls.Tls.open_client(
+            server_name,
+            roots,
+            [],
+            [],
+            [],
+            [0u8; 32],
+            test_now(),
+        )?
+        defer tls.Tls.close(move conn)
+        let rx: Vec<u8> = []
+        let tx: Vec<u8> = []
+        let step = tls.Tls.step(conn, mut rx, mut tx)?
+        assert step is .NeedMore
+        assert !tls.Tls.is_alive(conn)
+        assert tx.len() > 64
+        assert tx[0] == 0x16
+        assert tx[5] == 0x01
+        assert std.bytes.find(tx.view_of(), 0, tx.len(), "example.com") < tx.len()
+        assert client_hello_offers_tls12_and_tls13(tx.view_of())
+    }
+}
+
+test "TlsLive rejects garbage and truncated ServerHello with typed tls.Error" {
+    let store = tls.TrustStore.new()
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+
+    provide { Sys, TlsLive } {
+        // Case 1: garbage non-TLS record header (content type 0xff)
+        let sn1 = tls.ServerName.parse("example.com")?
+        let conn1 = tls.Tls.open_client(sn1, roots, [], [], [], [0u8; 32], test_now())?
+        defer tls.Tls.close(move conn1)
+        let rx1: Vec<u8> = []
+        let tx1: Vec<u8> = []
+        assert (tls.Tls.step(conn1, mut rx1, mut tx1)?) is .NeedMore
+        tx1.clear()
+
+        rx1.push_bytes([0xff, 0x03, 0x03, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef])
+        let res1 = try tls.Tls.step(conn1, mut rx1, mut tx1)
+        assert res1 is .Err(_)
+        assert !tls.Tls.is_alive(conn1)
+
+        // Case 2: malformed / truncated ServerHello inside Handshake record
+        let sn2 = tls.ServerName.parse("example.com")?
+        let conn2 = tls.Tls.open_client(sn2, roots, [], [], [], [0u8; 32], test_now())?
+        defer tls.Tls.close(move conn2)
+        let rx2: Vec<u8> = []
+        let tx2: Vec<u8> = []
+        assert (tls.Tls.step(conn2, mut rx2, mut tx2)?) is .NeedMore
+        tx2.clear()
+
+        // Handshake record claiming ServerHello length 4 with invalid truncated body
+        rx2.push_bytes([0x16, 0x03, 0x03, 0x00, 0x08, 0x02, 0x00, 0x00, 0x04, 0x03, 0x03, 0x00, 0x00])
+        let res2 = try tls.Tls.step(conn2, mut rx2, mut tx2)
+        assert res2 is .Err(_)
+        assert !tls.Tls.is_alive(conn2)
+    }
+}
+
+test "TlsLive full TLS 1.3 handshake, bidirectional data exchange, and close_notify" {
+    let ca_key: [u8; 32] = [0x11; 32]
+    let leaf_key: [u8; 32] = [0x22; 32]
+    let validity = test_validity()
+    let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "FreeTG Test CA",
+        key: ca_key,
+        serial: serial_byte(1),
+        validity,
+    })?
+    let leaf_der = tls.cert_leaf_p256(
+        "relay.example.com",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        serial_byte(2),
+    )?
+
+    let store = tls.TrustStore.new()
+    store.insert_der(ca_der.view_of())?
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+
+    let server_name = tls.ServerName.parse("relay.example.com")?
+    let server_hs = make_p256_server_hs(leaf_der, leaf_key, ["relay.example.com"])?
+
+    provide { Sys, TlsLive } {
+        let client = try {
+            tls.Tls.open_client(
+                server_name,
+                roots,
+                [],
+                [],
+                [],
+                [0u8; 32],
+                test_now(),
+            )?
+        } catch {
+            e => {
+                let _ = server_hs.abort()
+                fail e
+            }
+        }
+        errdefer tls.Tls.close(move client)
+        let c_rx: Vec<u8> = []
+        let c_tx: Vec<u8> = []
+        let s_rx = std.bytes.Bytes.new()
+        let s_tx = std.bytes.Bytes.new()
+
+        // 1. ClientHello
+        let ch_step = try tls.Tls.step(client, mut c_rx, mut c_tx)
+        if !(ch_step is .Ok(.NeedMore)) {
+            let _ = server_hs.abort()
+            tls.Tls.close(move client)
+            assert false
+            return
+        }
+        assert !c_tx.is_empty()
+        s_rx.push_bytes(c_tx.view_of())
+        c_tx.clear()
+
+        // 2. Server processes ClientHello -> ServerHello..Finished
+        let s_hs2 = match (try server_hs.step(mut s_rx, mut s_tx)) {
+            .Ok(.NeedMore { hs }) => hs
+            .Ok(.Established { session, .. }) => {
+                abort_session(move session)
+                tls.Tls.close(move client)
+                assert false
+                return
+            }
+            .Err(_) => {
+                tls.Tls.close(move client)
+                assert false
+                return
+            }
+        }
+        assert !s_tx.is_empty()
+        c_rx.push_bytes(s_tx.view_of())
+        s_tx.clear()
+
+        // 3. Client processes server flight -> Established + client Finished
+        let c_step = try tls.Tls.step(client, mut c_rx, mut c_tx)
+        let peer_ok = c_step is .Ok(.Established { .. })
+        if !peer_ok {
+            let _ = s_hs2.abort()
+            tls.Tls.close(move client)
+            assert false
+            return
+        }
+        assert tls.Tls.is_alive(client)
+        s_rx.push_bytes(c_tx.view_of())
+        c_tx.clear()
+
+        // 4. Server processes client Finished -> Established session
+        let s_sess = match (try s_hs2.step(mut s_rx, mut s_tx)) {
+            .Ok(.Established { session, .. }) => session
+            .Ok(.NeedMore { hs }) => {
+                let _ = hs.abort()
+                tls.Tls.close(move client)
+                assert false
+                return
+            }
+            .Err(_) => {
+                tls.Tls.close(move client)
+                assert false
+                return
+            }
+        }
+        defer abort_session(move s_sess)
+
+        // 5. Client -> Server via seal_pair
+        tls.Tls.seal_pair(client, "hello-", "freetg-awslc", mut c_tx)?
+        let s_rx_data = std.bytes.Bytes.from_vec(c_tx.clone())
+        c_tx.clear()
+        let s_plain = std.bytes.Bytes.new()
+        let s_reply = std.bytes.Bytes.new()
+        loop {
+            match s_sess.open(mut s_rx_data, mut s_plain, mut s_reply)? {
+                .Data | .Handled => continue
+                .NeedMore | .PeerClosed => break
+            }
+        }
+        assert std.bytes.eq(s_plain.view_of(), "hello-freetg-awslc")
+
+        // 6. Server -> Client via open_record
+        let srv_out = std.bytes.Bytes.with_capacity(256)
+        assert s_sess.seal("pong-from-server", mut srv_out) is .Ok(())
+        c_rx.push_bytes(srv_out.view_of())
+        let c_plain: Vec<u8> = []
+        while !c_rx.is_empty() {
+            let opened = tls.Tls.open_record(client, mut c_rx, mut c_plain, mut c_tx)?
+            assert opened is .Data || opened is .Handled
+        }
+        assert std.bytes.eq(c_plain.view_of(), "pong-from-server")
+
+        // 7. Clean close_notify
+        let shutdown_tx: Vec<u8> = []
+        assert tls.Tls.close_notify(move client, mut shutdown_tx)
+        assert !shutdown_tx.is_empty()
+    }
+}
+
+test "TlsLive rejects hostname mismatch and enforces client-only server ops" {
+    let ca_key: [u8; 32] = [0x31; 32]
+    let leaf_key: [u8; 32] = [0x32; 32]
+    let validity = test_validity()
+    let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "FreeTG Mismatch CA",
+        key: ca_key,
+        serial: serial_byte(3),
+        validity,
+    })?
+    let leaf_der = tls.cert_leaf_p256(
+        "good.example.com",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        serial_byte(4),
+    )?
+
+    let store = tls.TrustStore.new()
+    store.insert_der(ca_der.view_of())?
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+
+    let wrong_name = tls.ServerName.parse("wrong.example.com")?
+    let server_hs = make_p256_server_hs(leaf_der, leaf_key, [])?
+
+    provide { Sys, TlsLive } {
+        let client = try {
+            tls.Tls.open_client(
+                wrong_name,
+                roots,
+                [],
+                [],
+                [],
+                [0u8; 32],
+                test_now(),
+            )?
+        } catch {
+            e => {
+                let _ = server_hs.abort()
+                fail e
+            }
+        }
+        let c_rx: Vec<u8> = []
+        let c_tx: Vec<u8> = []
+        let ch_res = try tls.Tls.step(client, mut c_rx, mut c_tx)
+        if !(ch_res is .Ok(.NeedMore)) {
+            let _ = server_hs.abort()
+            tls.Tls.close(move client)
+            assert false
+            return
+        }
+
+        let s_rx = std.bytes.Bytes.from_vec(c_tx.clone())
+        let s_tx = std.bytes.Bytes.new()
+        match (try server_hs.step(mut s_rx, mut s_tx)) {
+            .Ok(.NeedMore { hs }) => { let _ = hs.abort() }
+            .Ok(.Established { session, .. }) => abort_session(move session)
+            .Err(_) => ()
+        }
+        c_rx.push_bytes(s_tx.view_of())
+        let final_tx: Vec<u8> = []
+        let c_step = try tls.Tls.step(client, mut c_rx, mut final_tx)
+        assert c_step is .Err(.Cert { fault: .NameMismatch, .. })
+        assert !tls.Tls.is_alive(client)
+        tls.Tls.close(move client)
+
+        // Server ops fail with tls.Error.Disabled and wipe ServerConfig cleanly
+        let key2 = tls.ServerKey.p256(leaf_key)?
+        let id2 = tls.ServerIdentity { chain: [leaf_der], key: key2, names: ["good.example.com"] }
+        let cfg2 = tls.ServerConfig {
+            identities: [move id2],
+            fallback: .Some(0),
+            alpn: [],
+            suites: [],
+            groups: [],
+        }
+        let disabled = try {
+            let srv = tls.Tls.open_server(move cfg2)?
+            tls.Tls.close_server(move srv)
+            false
+        } catch {
+            tls.Error.Disabled => true
+            _ => ?
+        }
+        assert disabled
+    }
+}
+
+test "TlsLive rejects untrusted CA certificate with UnknownIssuer" {
+    let ca_key: [u8; 32] = [0x51; 32]
+    let leaf_key: [u8; 32] = [0x52; 32]
+    let validity = test_validity()
+    let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Untrusted CA",
+        key: ca_key,
+        serial: serial_byte(7),
+        validity,
+    })?
+    let leaf_der = tls.cert_leaf_p256(
+        "untrusted.example.com",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        serial_byte(8),
+    )?
+
+    // Empty TrustStore -> must reject server cert with CertError.UnknownIssuer
+    let store = tls.TrustStore.new()
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+
+    let server_name = tls.ServerName.parse("untrusted.example.com")?
+    let server_hs = make_p256_server_hs(leaf_der, leaf_key, ["untrusted.example.com"])?
+
+    provide { Sys, TlsLive } {
+        let client = try {
+            tls.Tls.open_client(
+                server_name,
+                roots,
+                [],
+                [],
+                [],
+                [0u8; 32],
+                test_now(),
+            )?
+        } catch {
+            e => {
+                let _ = server_hs.abort()
+                fail e
+            }
+        }
+        let c_rx: Vec<u8> = []
+        let c_tx: Vec<u8> = []
+        let ch_res = try tls.Tls.step(client, mut c_rx, mut c_tx)
+        if !(ch_res is .Ok(.NeedMore)) {
+            let _ = server_hs.abort()
+            tls.Tls.close(move client)
+            assert false
+            return
+        }
+
+        let s_rx = std.bytes.Bytes.from_vec(c_tx.clone())
+        let s_tx = std.bytes.Bytes.new()
+        match (try server_hs.step(mut s_rx, mut s_tx)) {
+            .Ok(.NeedMore { hs }) => { let _ = hs.abort() }
+            .Ok(.Established { session, .. }) => abort_session(move session)
+            .Err(_) => ()
+        }
+        c_rx.push_bytes(s_tx.view_of())
+        let final_tx: Vec<u8> = []
+        let c_step = try tls.Tls.step(client, mut c_rx, mut final_tx)
+        assert c_step is .Err(.Cert { fault: .UnknownIssuer, .. })
+        assert !tls.Tls.is_alive(client)
+        tls.Tls.close(move client)
+    }
+}
