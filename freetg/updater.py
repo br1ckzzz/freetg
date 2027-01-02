@@ -12,22 +12,27 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from . import __version__
+from .app_config import APP_DIR
 
 log = logging.getLogger("freetg.updater")
 
 GITHUB_REPO = "br1ckzzz/freetg"
 LATEST_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
+RELEASE_DOWNLOAD_URL_PREFIX = f"https://github.com/{GITHUB_REPO}/releases/download/"
+_RELEASE_DOWNLOAD_PATH_PREFIX = f"/{GITHUB_REPO}/releases/download/"
 AUTO_UPDATE_INITIAL_DELAY_MS = 45_000
 AUTO_UPDATE_INTERVAL_MS = 6 * 3600 * 1000  # 6 hours
 
 _VER_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$", re.IGNORECASE)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
 _PYI_STRIP_ENV_VARS = frozenset({
     "_MEIPASS2",
@@ -161,9 +166,43 @@ def compute_file_sha256(path: Path) -> str:
     return h.hexdigest().lower()
 
 
+def is_allowed_release_download_url(url: str) -> bool:
+    """Strictly validate that url points to an official HTTPS GitHub Release asset with no traversal."""
+    if not isinstance(url, str) or not url or url != url.strip():
+        return False
+    if any(ch in url for ch in ("\r", "\n", "\t", " ", "\\", "\x00")):
+        return False
+    if not url.startswith(RELEASE_DOWNLOAD_URL_PREFIX):
+        return False
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or parsed.netloc != "github.com":
+        return False
+    if parsed.query or parsed.fragment:
+        return False
+    raw_path = parsed.path
+    if not raw_path.startswith(_RELEASE_DOWNLOAD_PATH_PREFIX):
+        return False
+    decoded_path = urllib.parse.unquote(raw_path)
+    if not decoded_path.startswith(_RELEASE_DOWNLOAD_PATH_PREFIX):
+        return False
+    if any(tok in decoded_path for tok in ("\\", "\x00", "\r", "\n")):
+        return False
+    # Reject encoded slash/backslash tricks (e.g. %2f, %5c) that change segment layout
+    raw_rel = raw_path[len(_RELEASE_DOWNLOAD_PATH_PREFIX):]
+    dec_rel = decoded_path[len(_RELEASE_DOWNLOAD_PATH_PREFIX):]
+    raw_segs = raw_rel.split("/")
+    dec_segs = dec_rel.split("/")
+    if len(raw_segs) < 2 or len(raw_segs) != len(dec_segs):
+        return False
+    for seg in (*raw_segs, *dec_segs):
+        if not seg or seg in (".", "..") or ".." in seg:
+            return False
+    return True
+
+
 def verify_file_sha256(path: Path, expected_hex: str) -> bool:
     exp = (expected_hex or "").strip().lower()
-    if len(exp) != 64 or not path.is_file():
+    if not _SHA256_HEX_RE.match(exp) or not path.is_file():
         return False
     return compute_file_sha256(path) == exp
 
@@ -194,32 +233,49 @@ def check_for_update_sync(
         return None, str(exc)
 
 
-def download_and_verify_update(
+def download_and_verify_update_with_sha(
     info: UpdateInfo,
     dest_dir: Path,
     *,
     timeout: float = 45.0,
-) -> Tuple[Optional[Path], Optional[str]]:
-    """Download the release .exe into dest_dir and verify SHA256SUMS.txt if published."""
+) -> Tuple[Optional[Path], Optional[str], Optional[str]]:
+    """Download the release .exe into dest_dir and unconditionally verify SHA256SUMS.txt."""
     if not info.download_url or info.download_url == info.html_url:
-        return None, "В релизе не найден прямой файл FreeTG.exe для скачивания."
+        return None, None, "В релизе не найден прямой файл FreeTG.exe для скачивания."
+    if not is_allowed_release_download_url(info.download_url):
+        return (
+            None,
+            None,
+            "Недопустимый URL загрузки обновления: разрешены только официальные HTTPS-ссылки GitHub Releases.",
+        )
+
+    if not info.checksums_url or not info.checksums_url.strip():
+        return (
+            None,
+            None,
+            "В релизе отсутствует обязательный файл контрольных сумм SHA256SUMS.txt — обновление отклонено.",
+        )
+    if not is_allowed_release_download_url(info.checksums_url):
+        return (
+            None,
+            None,
+            "Недопустимый URL файла SHA256SUMS.txt: разрешены только официальные HTTPS-ссылки GitHub Releases.",
+        )
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     target_path = dest_dir / f"FreeTG-{info.version}.exe.new"
     headers = {"User-Agent": f"FreeTG/{__version__}"}
 
-    expected_sha: Optional[str] = None
-    if info.checksums_url:
-        try:
-            req_sum = urllib.request.Request(info.checksums_url, headers=headers)
-            with urllib.request.urlopen(req_sum, timeout=10.0) as resp:
-                sums_text = resp.read().decode("utf-8", errors="replace")
-            sums = parse_sha256sums(sums_text)
-            expected_sha = sums.get(info.asset_name.lower()) or sums.get("freetg.exe")
-            if not expected_sha:
-                return None, "В SHA256SUMS.txt отсутствует запись для FreeTG.exe."
-        except Exception as exc:
-            return None, f"Не удалось загрузить SHA256SUMS.txt: {exc}"
+    try:
+        req_sum = urllib.request.Request(info.checksums_url, headers=headers)
+        with urllib.request.urlopen(req_sum, timeout=10.0) as resp:
+            sums_text = resp.read().decode("utf-8", errors="replace")
+        sums = parse_sha256sums(sums_text)
+        expected_sha = (sums.get(info.asset_name.lower()) or sums.get("freetg.exe") or "").strip().lower()
+        if not expected_sha or not _SHA256_HEX_RE.match(expected_sha):
+            return None, None, "В SHA256SUMS.txt отсутствует корректная запись SHA-256 для FreeTG.exe."
+    except Exception as exc:
+        return None, None, f"Не удалось загрузить SHA256SUMS.txt: {exc}"
 
     try:
         req_bin = urllib.request.Request(info.download_url, headers=headers)
@@ -235,16 +291,27 @@ def download_and_verify_update(
                 target_path.unlink()
         except OSError:
             pass
-        return None, f"Ошибка загрузки обновления: {exc}"
+        return None, None, f"Ошибка загрузки обновления: {exc}"
 
-    if expected_sha and not verify_file_sha256(target_path, expected_sha):
+    if not verify_file_sha256(target_path, expected_sha):
         try:
             target_path.unlink()
         except OSError:
             pass
-        return None, "Проверка контрольной суммы SHA-256 не пройдена — скачанный файл удалён."
+        return None, None, "Проверка контрольной суммы SHA-256 не пройдена — скачанный файл удалён."
 
-    return target_path, None
+    return target_path, expected_sha, None
+
+
+def download_and_verify_update(
+    info: UpdateInfo,
+    dest_dir: Path,
+    *,
+    timeout: float = 45.0,
+) -> Tuple[Optional[Path], Optional[str]]:
+    """Download the release .exe into dest_dir and unconditionally verify SHA256SUMS.txt."""
+    path, _sha, err = download_and_verify_update_with_sha(info, dest_dir, timeout=timeout)
+    return path, err
 
 
 def cleanup_stale_update_artifacts(exe_path: Optional[Path] = None) -> None:
@@ -265,15 +332,18 @@ def cleanup_stale_update_artifacts(exe_path: Optional[Path] = None) -> None:
                 except OSError:
                     pass
 
-    tmp_dir = Path(tempfile.gettempdir())
-    for pattern in ("freetg_update_*.cmd", "freetg_update_*.ps1"):
-        for item in tmp_dir.glob(pattern):
-            try:
-                # Only remove stale updater scripts older than 60s so an active one isn't touched
-                if (os.path.getmtime(item) + 60.0) < time.time():
-                    item.unlink()
-            except OSError:
-                pass
+    script_dirs = [APP_DIR, Path(tempfile.gettempdir())]
+    for script_dir in script_dirs:
+        if not script_dir.is_dir():
+            continue
+        for pattern in ("freetg_update_*.cmd", "freetg_update_*.ps1"):
+            for item in script_dir.glob(pattern):
+                try:
+                    # Only remove stale updater scripts older than 60s so an active one isn't touched
+                    if (os.path.getmtime(item) + 60.0) < time.time():
+                        item.unlink()
+                except OSError:
+                    pass
 
 
 def _ps_single_quote(val: str) -> str:
@@ -334,14 +404,24 @@ def schedule_windows_self_replace(
     new_exe: Path,
     current_exe: Path,
     *,
+    expected_sha256: Optional[str] = None,
     parent_pid: Optional[int] = None,
     relaunch: bool = True,
 ) -> Tuple[bool, Optional[str]]:
-    """Spawn an invisible PowerShell helper that swaps FreeTG.exe after exit and removes old files."""
+    """Spawn an invisible PowerShell helper in APP_DIR that verifies SHA-256, swaps FreeTG.exe, and cleans up."""
     if sys.platform != "win32":
         return False, "Автозамена бинарного файла поддерживается только на Windows."
     if not new_exe.is_file():
         return False, "Новый файл обновления не найден."
+
+    if expected_sha256 is not None:
+        exp_sha = expected_sha256.strip().lower()
+        if not _SHA256_HEX_RE.match(exp_sha):
+            return False, "Некорректная ожидаемая контрольная сумма SHA-256."
+        if not verify_file_sha256(new_exe, exp_sha):
+            return False, "Проверка контрольной суммы SHA-256 не пройдена перед заменой файла."
+    else:
+        exp_sha = compute_file_sha256(new_exe)
 
     cur_pid = int(parent_pid or os.getpid())
     # In PyInstaller --onefile, os.getppid() is the bootloader process holding FreeTG.exe open
@@ -352,7 +432,11 @@ def schedule_windows_self_replace(
             wait_pids.append(int(ppid))
 
     bak_exe = current_exe.with_suffix(".exe.old")
-    ps1_path = Path(tempfile.gettempdir()) / f"freetg_update_{cur_pid}.ps1"
+    try:
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return False, f"Не удалось создать каталог обновления {APP_DIR}: {exc}"
+    ps1_path = APP_DIR / f"freetg_update_{cur_pid}.ps1"
     pids_literal = ", ".join(str(p) for p in wait_pids)
     relaunch_block = (
         "  $env:_MEIPASS2 = $null\r\n"
@@ -364,7 +448,15 @@ def schedule_windows_self_replace(
         "  $env:PYTHONHOME = $null\r\n"
         "  $env:PYTHONPATH = $null\r\n"
         "  $env:PYINSTALLER_RESET_ENVIRONMENT = '1'\r\n"
-        '  Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)\r\n'
+        "  $dstHashOk = $false\r\n"
+        "  try {\r\n"
+        "    $dstHashOk = ((Get-FileHash -Algorithm SHA256 -LiteralPath $dst -ErrorAction Stop).Hash.ToLowerInvariant() -eq $ExpectedSha)\r\n"
+        "  } catch {\r\n"
+        "    $dstHashOk = $false\r\n"
+        "  }\r\n"
+        "  if ($dstHashOk) {\r\n"
+        '    Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)\r\n'
+        "  }\r\n"
         if relaunch
         else ""
     )
@@ -372,9 +464,11 @@ def schedule_windows_self_replace(
     script = (
         "$ErrorActionPreference = 'SilentlyContinue'\r\n"
         f"$pids = @({pids_literal})\r\n"
-        f"$src = {_ps_single_quote(str(new_exe.resolve()))}\r\n"
+        f"$NewExe = {_ps_single_quote(str(new_exe.resolve()))}\r\n"
+        "$src = $NewExe\r\n"
         f"$dst = {_ps_single_quote(str(current_exe.resolve()))}\r\n"
         f"$bak = {_ps_single_quote(str(bak_exe.resolve()))}\r\n"
+        f"$ExpectedSha = {_ps_single_quote(exp_sha)}\r\n"
         "\r\n"
         "for ($w = 0; $w -lt 60; $w++) {\r\n"
         "  $alive = $false\r\n"
@@ -385,6 +479,22 @@ def schedule_windows_self_replace(
         "  Start-Sleep -Milliseconds 300\r\n"
         "}\r\n"
         "Start-Sleep -Milliseconds 250\r\n"
+        "\r\n"
+        "$shaOk = $false\r\n"
+        "try {\r\n"
+        "  $shaOk = ((Get-FileHash -Algorithm SHA256 -LiteralPath $NewExe -ErrorAction Stop).Hash.ToLowerInvariant() -eq $ExpectedSha)\r\n"
+        "} catch {\r\n"
+        "  try {\r\n"
+        "    $shaOk = ((Get-FileHash -Algorithm SHA256 -Path $NewExe -ErrorAction Stop).Hash.ToLowerInvariant() -eq $ExpectedSha)\r\n"
+        "  } catch {\r\n"
+        "    $shaOk = $false\r\n"
+        "  }\r\n"
+        "}\r\n"
+        "if (-not $shaOk) {\r\n"
+        "  Remove-Item -LiteralPath $NewExe -Force -ErrorAction SilentlyContinue\r\n"
+        "  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n"
+        "  exit 1\r\n"
+        "}\r\n"
         "\r\n"
         "$swapped = $false\r\n"
         "for ($t = 0; $t -lt 20; $t++) {\r\n"

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 import json
 import logging
+import os
 import subprocess
 import sys
 import threading
@@ -16,6 +17,7 @@ from .app_config import (
     DEFAULT_CONFIG,
     parse_worker_domains,
     resolve_bloodcore_binary,
+    resolve_frag_strategy,
     sanitize_worker_domain,
 )
 from .crypto import normalize_secret
@@ -64,7 +66,8 @@ def build_bloodcore_args(
     """Build CLI flags for launching freetg-bloodcore in JSONL --control-stdio mode."""
     host = str(cfg.get("host", DEFAULT_CONFIG["host"])).strip() or "127.0.0.1"
     port = int(cfg.get("port", DEFAULT_CONFIG["port"]))
-    secret_hex = normalize_secret(str(cfg.get("secret", DEFAULT_SECRET))).hex()
+    # Validate secret early, but pass it via FREETG_SECRET env var (never argv)
+    normalize_secret(str(cfg.get("secret", DEFAULT_SECRET)))
 
     mode = str(cfg.get("mode", "auto")).strip().lower()
     if mode not in _VALID_MODES:
@@ -77,7 +80,9 @@ def build_bloodcore_args(
     pool_size = max(0, min(10, int(cfg.get("pool_size", 3))))
     interval_sec = max(1, int(round(float(stats_interval or 1.0))))
     worker_domain = sanitize_worker_domain(str(cfg.get("worker_domain", "")))
-    frag_tls = bool(cfg.get("frag_tls", False)) or bypass_mode in _TLS_FRAG_BYPASS_MODES
+    frag_strategy = resolve_frag_strategy(cfg)
+    frag_tls = bool(cfg.get("frag_tls", False)) or bypass_mode in _TLS_FRAG_BYPASS_MODES or bool(frag_strategy)
+    mini_apps_pac = bool(cfg.get("mini_apps_pac", True))
     cfg_dir = Path(config_dir) if config_dir is not None else APP_DIR
 
     args: List[str] = [
@@ -85,8 +90,6 @@ def build_bloodcore_args(
         host,
         "--port",
         str(port),
-        "--secret",
-        secret_hex,
         "--mode",
         mode,
         "--bypass-mode",
@@ -101,6 +104,10 @@ def build_bloodcore_args(
         args.extend(["--worker-domain", worker_domain])
     if frag_tls:
         args.append("--frag-tls")
+    if frag_strategy:
+        args.extend(["--frag-strategy", frag_strategy])
+    if not mini_apps_pac:
+        args.append("--no-pac")
     args.extend(["--config-dir", str(cfg_dir)])
     if bool(cfg.get("verbose", False)):
         args.append("-v")
@@ -223,6 +230,7 @@ class BloodCoreEngine:
         worker_domains = parse_worker_domains(str(cfg.get("worker_domain", "")))
 
         bypass_mode = str(cfg.get("bypass_mode", "auto")).strip().lower()
+        init_frag_strategy = resolve_frag_strategy(cfg)
         mode = str(cfg.get("mode", "auto")).strip().lower()
         if mode not in _VALID_MODES:
             mode = "auto"
@@ -252,18 +260,21 @@ class BloodCoreEngine:
                 "last_rtt_ms": 0,
                 "last_dc": 0,
                 "last_route": "",
-                "frag_tls": bool(cfg.get("frag_tls", False)) or bypass_mode in _TLS_FRAG_BYPASS_MODES,
-                "frag_strategy": "none",
+                "frag_tls": bool(cfg.get("frag_tls", False)) or bypass_mode in _TLS_FRAG_BYPASS_MODES or bool(init_frag_strategy),
+                "frag_strategy": init_frag_strategy or "none",
                 "prefer_port80_cf": bypass_mode == "port80",
             }
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+        child_env = os.environ.copy()
+        child_env["FREETG_SECRET"] = norm_secret
         try:
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                env=child_env,
                 creationflags=creationflags,
             )
         except OSError as exc:

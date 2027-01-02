@@ -45,6 +45,7 @@ from .app_config import (
     is_port_available,
     load_config,
     resolve_bloodcore_binary,
+    resolve_frag_strategy,
     resolve_theme,
     resource_path,
     sanitize_worker_domain,
@@ -82,6 +83,7 @@ from .updater import (
     check_for_update_sync,
     cleanup_stale_update_artifacts,
     download_and_verify_update,
+    download_and_verify_update_with_sha,
     schedule_windows_self_replace,
 )
 from .win_tray import Win32TrayIcon, apply_titlebar_theme, enable_high_dpi
@@ -191,8 +193,10 @@ _PROXY_RESTART_KEYS = frozenset({
     "desync_profile",
     "pool_size",
     "frag_tls",
+    "frag_strategy",
     "builtin_desync",
     "tg_web_bypass",
+    "mini_apps_pac",
     "auto_tune",
 })
 
@@ -672,7 +676,7 @@ class ProxyController:
                 )
                 if not ok_w and err_w:
                     log.warning("Failed to start forced %s bypass: %s", eng, err_w)
-        elif bypass_mode in ("port80", "tls_frag", "direct") or not cfg.get("builtin_desync", True):
+        elif bypass_mode in ("port80", "tls_frag", "tls_record_split", "tls_multi_cut", "direct") or not cfg.get("builtin_desync", True):
             desync_manager.stop()
 
         try:
@@ -890,8 +894,117 @@ class ProxyController:
                 if active_mode not in ("auto", "v1", "v2"):
                     active_mode = "auto"
                 init_frag = bool(active_cfg.get("frag_tls", False))
+            init_strategy = resolve_frag_strategy(active_cfg) or ("record2" if init_frag else "none")
 
             notes: List[str] = []
+
+            def _apply_live_flags(*, frag: bool, port80: bool, strategy: Optional[str] = None) -> None:
+                if cancel_ev.is_set():
+                    return
+                with self._lock:
+                    cur_bc = self._bloodcore
+                    cur_srv = self._server
+                if bc is not None and cur_bc is bc:
+                    bc.set_live_bypass(
+                        frag_tls=frag,
+                        frag_strategy=strategy if strategy is not None else ("record2" if frag else "none"),
+                        prefer_port80_cf=port80,
+                    )
+                    return
+                if srv is None or loop is None or cur_srv is not srv:
+                    return
+                srv.carousel.frag_tls = frag
+                srv.carousel.prefer_port80_cf = port80
+                try:
+                    loop.call_soon_threadsafe(srv.carousel.clear_all_cooldowns)
+                    asyncio.run_coroutine_threadsafe(srv.carousel.flush_stream_idle(), loop)
+                except RuntimeError:
+                    pass
+
+            if bc_active and bc is not None:
+                try:
+                    if cancel_ev.is_set():
+                        return
+                    # 1. Direct Port 443 via BloodCore native probe_deep_stream
+                    ok443, sent_b, err443 = bc.probe_deep_stream(dc=2, target_bytes=22000)
+                    if ok443 or cancel_ev.is_set():
+                        if ok443:
+                            log.info("Auto-tune check passed on Port 443 (BloodCore): %dB OK", sent_b)
+                        return
+
+                    # 2. CF Port 80 (driverless, safe alongside external/router zapret)
+                    log.warning("Port 443 check failed (%s at %dB); trying CF Port 80 (BloodCore)", err443, sent_b)
+                    _apply_live_flags(frag=False, port80=True, strategy="none")
+                    ok80, sent80, err80 = bc.probe_deep_stream(dc=2, target_bytes=22000)
+                    if cancel_ev.is_set():
+                        return
+                    if ok80:
+                        notes.append("включён режим CF Port 80 (без драйверов)")
+                        log.info("Auto-tune switched to CF Port 80 (%dB OK)", sent80)
+                    else:
+                        # 3. TLS frag on Port 443 (no driver needed)
+                        log.warning("CF Port 80 failed (%s); trying TLS ClientHello frag on 443 (BloodCore)", err80)
+                        _apply_live_flags(frag=True, port80=False, strategy="record2")
+                        ok_frag, sent_frag, err_frag = bc.probe_deep_stream(dc=2, target_bytes=22000)
+                        if cancel_ev.is_set():
+                            return
+                        if ok_frag:
+                            notes.append("включена TLS-фрагментация (порт 443)")
+                            log.info("Auto-tune enabled TLS frag record2 (%dB OK)", sent_frag)
+                        elif desync_manager.is_external_winws_running():
+                            _apply_live_flags(frag=init_frag, port80=False, strategy=init_strategy)
+                            notes.append(
+                                "обнаружен внешний zapret, но Cloudflare (443/80) недоступен; "
+                                "добавьте домены .co.uk / IP CF в ваш zapret или отключите его"
+                            )
+                        elif cfg.get("builtin_desync", True):
+                            # 4. Built-in zapret2 profiles (stops automatically if all profiles fail)
+                            _apply_live_flags(frag=False, port80=False, strategy="none")
+                            pref_prof = str(cfg.get("desync_profile", "auto")).lower()
+                            profiles = (
+                                list(ZAPRET2_PROFILE_ORDER)
+                                if pref_prof == "auto"
+                                else [pref_prof]
+                            )
+                            winws2_worked = False
+                            last_w_err: Optional[str] = None
+                            for prof in profiles:
+                                if cancel_ev.is_set():
+                                    return
+                                ok_w, err_w = desync_manager.start(
+                                    worker_domain,
+                                    profile=prof,
+                                    engine="zapret2",
+                                    include_tg_web=include_tg_web,
+                                )
+                                if not ok_w:
+                                    last_w_err = err_w
+                                    break
+                                re_ok, re_sent, re_err = bc.probe_deep_stream(dc=2, target_bytes=22000)
+                                if cancel_ev.is_set():
+                                    return
+                                if re_ok:
+                                    winws2_worked = True
+                                    label = ZAPRET2_PROFILE_LABELS.get(prof, prof)
+                                    notes.append(f"активирован zapret2 ({label})")
+                                    log.info("Auto-tune activated zapret2 profile %s (%dB OK)", prof, re_sent)
+                                    break
+                                log.warning("zapret2 profile %s did not pass: %s", prof, re_err)
+                            if not winws2_worked and not cancel_ev.is_set():
+                                desync_manager.stop()
+                                _apply_live_flags(frag=init_frag, port80=False, strategy=init_strategy)
+                                if last_w_err:
+                                    notes.append(f"zapret2 не запущен: {last_w_err}")
+                                else:
+                                    notes.append("все профили zapret2 не прошли проверку; обход остановлен")
+                        else:
+                            _apply_live_flags(frag=init_frag, port80=False, strategy=init_strategy)
+                except Exception as exc:
+                    log.debug("Auto-tune check (BloodCore) skipped: %r", exc)
+
+                if on_notice and notes and not cancel_ev.is_set():
+                    on_notice("Автоподбор обхода: " + "; ".join(notes))
+                return
 
             async def _probe_once(*, use_frag: bool = False, prefer_port80: bool = False) -> Tuple[bool, int, Optional[str]]:
                 probe_pool = DcCarouselPool(
@@ -917,29 +1030,6 @@ class ProxyController:
                     return True, sent_b, None
                 finally:
                     await probe_pool.close()
-
-            def _apply_live_flags(*, frag: bool, port80: bool) -> None:
-                if cancel_ev.is_set():
-                    return
-                with self._lock:
-                    cur_bc = self._bloodcore
-                    cur_srv = self._server
-                if bc is not None and cur_bc is bc:
-                    bc.set_live_bypass(
-                        frag_tls=frag,
-                        frag_strategy="record2" if frag else "none",
-                        prefer_port80_cf=port80,
-                    )
-                    return
-                if srv is None or loop is None or cur_srv is not srv:
-                    return
-                srv.carousel.frag_tls = frag
-                srv.carousel.prefer_port80_cf = port80
-                try:
-                    loop.call_soon_threadsafe(srv.carousel.clear_all_cooldowns)
-                    asyncio.run_coroutine_threadsafe(srv.carousel.flush_stream_idle(), loop)
-                except RuntimeError:
-                    pass
 
             probe_loop = asyncio.new_event_loop()
             asyncio.set_event_loop(probe_loop)
@@ -2098,13 +2188,13 @@ class UpdateDialog:
                 dest_dir = exe_dir if can_write else (APP_DIR / "updates")
             else:
                 dest_dir = APP_DIR / "updates"
-            path, err = download_and_verify_update(self._info, dest_dir)
+            path, expected_sha, err = download_and_verify_update_with_sha(self._info, dest_dir)
             if self.win.winfo_exists():
-                self.win.after(0, lambda: self._on_downloaded(path, err))
+                self.win.after(0, lambda: self._on_downloaded(path, expected_sha, err))
 
         threading.Thread(target=_worker, daemon=True, name="freetg-self-upd").start()
 
-    def _on_downloaded(self, new_path: Optional[Path], err: Optional[str]) -> None:
+    def _on_downloaded(self, new_path: Optional[Path], expected_sha: Optional[str], err: Optional[str]) -> None:
         self._downloading = False
         if not self.win.winfo_exists():
             return
@@ -2116,7 +2206,9 @@ class UpdateDialog:
 
         if IS_FROZEN and sys.platform == "win32":
             current_exe = Path(sys.executable).resolve()
-            ok, rep_err = schedule_windows_self_replace(new_path, current_exe)
+            ok, rep_err = schedule_windows_self_replace(
+                new_path, current_exe, expected_sha256=expected_sha
+            )
             if not ok:
                 self._upd_btn.configure(state="normal", text="Повторить")
                 HumanizedErrorDialog(self.win, rep_err or "Не удалось заменить файл", theme_pref=self._p["name"])
@@ -2991,6 +3083,7 @@ class SettingsDialog:
             "frag_tls": bool(self.frag_var.get()),
             "builtin_desync": bool(self.builtin_desync_var.get()),
             "tg_web_bypass": bool(self.tg_web_var.get()),
+            "mini_apps_pac": bool(self._cfg.get("mini_apps_pac", True)),
             "auto_tune": bool(self.auto_tune_var.get()),
             "verbose": bool(self.verbose_var.get()),
             "log_max_mb": log_max_mb,
@@ -2999,6 +3092,8 @@ class SettingsDialog:
             "skipped_update_tag": str(self._cfg.get("skipped_update_tag", "")),
             "theme": self._theme_pref,
         }
+        if "frag_strategy" in self._cfg and bypass_mode == str(self._cfg.get("bypass_mode", "auto")).lower():
+            new_cfg["frag_strategy"] = self._cfg["frag_strategy"]
 
         autostart_err: Optional[str] = None
         if bool(new_cfg["autostart"]) != bool(self._cfg.get("autostart", False)) or new_cfg["autostart"]:

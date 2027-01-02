@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import socket
 import sys
 from pathlib import Path
@@ -106,8 +107,18 @@ def run_selftest() -> int:
     return 0 if (ok and tcp_ok and sidecars_ok) else 1
 
 
+_FREETG_LOOPBACK_PAC_RE = re.compile(
+    r"^http://127\.0\.0\.1:\d+/freetg-(?:proxy|[0-9a-f]{8,32})\.pac$"
+)
+
+
+def _is_freetg_loopback_pac_url(url: str) -> bool:
+    """Return True if url matches a legacy or tokenized FreeTG loopback PAC URL."""
+    return bool(_FREETG_LOOPBACK_PAC_RE.match((url or "").strip()))
+
+
 def _cleanup_stale_win_pac() -> None:
-    """Remove any leftover FreeTG loopback AutoConfigURL from HKCU without admin rights."""
+    """Remove any leftover FreeTG loopback AutoConfigURL from HKCU, restoring any saved previous PAC."""
     if sys.platform != "win32":
         return
     try:
@@ -119,15 +130,39 @@ def _cleanup_stale_win_pac() -> None:
             winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE
         ) as key:
             val, _ = winreg.QueryValueEx(key, "AutoConfigURL")
-            s = str(val or "").strip()
-            if s.startswith("http://127.0.0.1:") and s.endswith("/freetg-proxy.pac"):
-                winreg.DeleteValue(key, "AutoConfigURL")
+            cur_url = str(val or "").strip()
+            if not _is_freetg_loopback_pac_url(cur_url):
+                return
+
+            prev_url = ""
+            has_prev_value = False
+            try:
+                prev_raw, _ = winreg.QueryValueEx(key, "FreeTGPrevAutoConfigURL")
+                has_prev_value = True
+                prev_url = str(prev_raw or "").strip()
+            except (FileNotFoundError, OSError):
+                has_prev_value = False
+
+            if prev_url and not _is_freetg_loopback_pac_url(prev_url):
+                winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, prev_url)
                 try:
-                    wininet = ctypes.windll.wininet
-                    wininet.InternetSetOptionW(None, 39, None, 0)
-                    wininet.InternetSetOptionW(None, 37, None, 0)
-                except Exception:
+                    winreg.DeleteValue(key, "FreeTGPrevAutoConfigURL")
+                except (FileNotFoundError, OSError):
                     pass
+            else:
+                winreg.DeleteValue(key, "AutoConfigURL")
+                if has_prev_value:
+                    try:
+                        winreg.DeleteValue(key, "FreeTGPrevAutoConfigURL")
+                    except (FileNotFoundError, OSError):
+                        pass
+
+            try:
+                wininet = ctypes.windll.wininet
+                wininet.InternetSetOptionW(None, 39, None, 0)
+                wininet.InternetSetOptionW(None, 37, None, 0)
+            except Exception:
+                pass
     except Exception:
         pass
 

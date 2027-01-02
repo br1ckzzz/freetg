@@ -1235,10 +1235,12 @@ class BloodCoreBridgeTests(unittest.TestCase):
         self.assertIn("--control-stdio", args)
         self.assertIn("--frag-tls", args)
         self.assertIn("-v", args)
+        self.assertNotIn("--secret", args)
+        self.assertNotIn(DEFAULT_SECRET, args)
+        self.assertNotIn("--no-pac", args)
         pairs = {args[i]: args[i + 1] for i in range(len(args) - 1) if args[i].startswith("--")}
         self.assertEqual(pairs["--host"], "127.0.0.1")
         self.assertEqual(pairs["--port"], "1088")
-        self.assertEqual(pairs["--secret"], DEFAULT_SECRET)
         self.assertEqual(pairs["--mode"], "v1")
         self.assertEqual(pairs["--bypass-mode"], "auto")
         self.assertEqual(pairs["--pool-size"], "4")
@@ -1246,14 +1248,35 @@ class BloodCoreBridgeTests(unittest.TestCase):
         self.assertEqual(pairs["--worker-domain"], "my.workers.dev")
         self.assertEqual(pairs["--config-dir"], str(Path("/tmp/freetg_cfg")))
 
-        for mode_name in ("tls_record_split", "tls_multi_cut"):
+        for mode_name, expected_strat in (
+            ("tls_frag", "sni"),
+            ("tls_record_split", "record2"),
+            ("tls_multi_cut", "multicut"),
+        ):
             m_args = build_bloodcore_args(
                 {"host": "127.0.0.1", "port": 1080, "secret": DEFAULT_SECRET, "bypass_mode": mode_name},
                 config_dir=Path("/tmp/freetg_cfg"),
             )
             m_pairs = {m_args[i]: m_args[i + 1] for i in range(len(m_args) - 1) if m_args[i].startswith("--")}
             self.assertEqual(m_pairs["--bypass-mode"], mode_name)
+            self.assertEqual(m_pairs["--frag-strategy"], expected_strat)
             self.assertIn("--frag-tls", m_args)
+            self.assertNotIn("--secret", m_args)
+
+        no_pac_args = build_bloodcore_args(
+            {
+                "host": "127.0.0.1",
+                "port": 1080,
+                "secret": DEFAULT_SECRET,
+                "mini_apps_pac": False,
+                "frag_strategy": "multicut",
+            },
+            config_dir=Path("/tmp/freetg_cfg"),
+        )
+        self.assertIn("--no-pac", no_pac_args)
+        self.assertIn("--frag-tls", no_pac_args)
+        self.assertIn("--frag-strategy", no_pac_args)
+        self.assertEqual(no_pac_args[no_pac_args.index("--frag-strategy") + 1], "multicut")
 
     def test_bloodcore_engine_mock_subprocess_jsonl_protocol(self):
         import logging
@@ -1498,6 +1521,538 @@ class BloodCoreBridgeTests(unittest.TestCase):
         finally:
             ctrl_bc.stop(timeout=4.0, stop_desync=False)
         self.assertFalse(ctrl_bc.is_running())
+
+
+class SecurityHardeningTests(unittest.TestCase):
+    def test_updater_url_allowlist_and_mandatory_sha256(self):
+        import io
+        import tempfile
+        import urllib.request
+        from pathlib import Path
+        from unittest.mock import patch
+        from freetg.updater import (
+            UpdateInfo,
+            download_and_verify_update,
+            download_and_verify_update_with_sha,
+            is_allowed_release_download_url,
+        )
+
+        good_exe = "https://github.com/br1ckzzz/freetg/releases/download/v0.7.4/FreeTG.exe"
+        good_sum = "https://github.com/br1ckzzz/freetg/releases/download/v0.7.4/SHA256SUMS.txt"
+        self.assertTrue(is_allowed_release_download_url(good_exe))
+        self.assertTrue(is_allowed_release_download_url(good_sum))
+
+        bad_urls = [
+            "",
+            "http://github.com/br1ckzzz/freetg/releases/download/v0.7.4/FreeTG.exe",
+            "https://evil.com/br1ckzzz/freetg/releases/download/v0.7.4/FreeTG.exe",
+            "https://github.com.evil.com/br1ckzzz/freetg/releases/download/v0.7.4/FreeTG.exe",
+            "https://github.com/other/freetg/releases/download/v0.7.4/FreeTG.exe",
+            "https://github.com/br1ckzzz/freetg/releases/download/v0.7.4/../../other/FreeTG.exe",
+            "https://github.com/br1ckzzz/freetg/releases/download/v0.7.4/%2e%2e/FreeTG.exe",
+            "https://github.com/br1ckzzz/freetg/releases/download/v0.7.4/a%2fb/FreeTG.exe",
+            "https://github.com/br1ckzzz/freetg/releases/download/v0.7.4/FreeTG.exe?redirect=1",
+            "https://github.com/br1ckzzz/freetg/releases/download/v0.7.4/FreeTG.exe#frag",
+            "https://github.com/br1ckzzz/freetg/releases/download/v0.7.4/",
+            "https://github.com/br1ckzzz/freetg/releases/download/v0.7.4\\FreeTG.exe",
+        ]
+        for u in bad_urls:
+            self.assertFalse(is_allowed_release_download_url(u), f"Should reject URL: {u!r}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+
+            # Missing checksums_url must be rejected unconditionally without any network call
+            info_no_sha = UpdateInfo(
+                tag="v0.7.4",
+                version="0.7.4",
+                html_url="https://github.com/br1ckzzz/freetg/releases/tag/v0.7.4",
+                download_url=good_exe,
+                notes_summary="test",
+                published_at="2027-01-01T00:00:00Z",
+                checksums_url="",
+            )
+            with patch.object(urllib.request, "urlopen", side_effect=AssertionError("should not fetch")):
+                path, err = download_and_verify_update(info_no_sha, td)
+                self.assertIsNone(path)
+                self.assertIsNotNone(err)
+                self.assertIn("SHA256SUMS.txt", err)
+
+                # Non-allowlisted download_url rejected
+                info_bad_dl = UpdateInfo(
+                    tag="v0.7.4",
+                    version="0.7.4",
+                    html_url="https://github.com/br1ckzzz/freetg/releases/tag/v0.7.4",
+                    download_url="https://evil.example/FreeTG.exe",
+                    notes_summary="test",
+                    published_at="2027-01-01T00:00:00Z",
+                    checksums_url=good_sum,
+                )
+                path2, err2 = download_and_verify_update(info_bad_dl, td)
+                self.assertIsNone(path2)
+                self.assertIsNotNone(err2)
+
+                # Non-allowlisted checksums_url rejected
+                info_bad_sum = UpdateInfo(
+                    tag="v0.7.4",
+                    version="0.7.4",
+                    html_url="https://github.com/br1ckzzz/freetg/releases/tag/v0.7.4",
+                    download_url=good_exe,
+                    notes_summary="test",
+                    published_at="2027-01-01T00:00:00Z",
+                    checksums_url="http://github.com/br1ckzzz/freetg/releases/download/v0.7.4/SHA256SUMS.txt",
+                )
+                path3, err3 = download_and_verify_update(info_bad_sum, td)
+                self.assertIsNone(path3)
+                self.assertIsNotNone(err3)
+
+            # Valid download + SHA-256 verification succeeds; mismatch deletes file
+            bin_bytes = b"FREETG_RELEASE_BINARY_V074"
+            good_hash = hashlib.sha256(bin_bytes).hexdigest()
+            info_ok = UpdateInfo(
+                tag="v0.7.4",
+                version="0.7.4",
+                html_url="https://github.com/br1ckzzz/freetg/releases/tag/v0.7.4",
+                download_url=good_exe,
+                notes_summary="test",
+                published_at="2027-01-01T00:00:00Z",
+                checksums_url=good_sum,
+            )
+
+            class _FakeResp(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    self.close()
+
+            def _fake_urlopen(req, timeout=10.0):
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if url == good_sum:
+                    return _FakeResp(f"{good_hash}  FreeTG.exe\n".encode("utf-8"))
+                if url == good_exe:
+                    return _FakeResp(bin_bytes)
+                raise AssertionError(f"Unexpected URL {url}")
+
+            with patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen):
+                got_path, got_sha, got_err = download_and_verify_update_with_sha(info_ok, td)
+                self.assertIsNone(got_err)
+                self.assertEqual(got_sha, good_hash)
+                self.assertIsNotNone(got_path)
+                self.assertEqual(got_path.read_bytes(), bin_bytes)
+
+            def _fake_urlopen_tampered(req, timeout=10.0):
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if url == good_sum:
+                    return _FakeResp(f"{good_hash}  FreeTG.exe\n".encode("utf-8"))
+                if url == good_exe:
+                    return _FakeResp(b"TAMPERED_BINARY")
+                raise AssertionError(f"Unexpected URL {url}")
+
+            with patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen_tampered):
+                bad_path, bad_err = download_and_verify_update(info_ok, td)
+                self.assertIsNone(bad_path)
+                self.assertIsNotNone(bad_err)
+                self.assertIn("SHA-256", bad_err)
+                self.assertFalse((td / "FreeTG-0.7.4.exe.new").exists())
+
+    def test_updater_ps1_written_to_app_dir_and_verifies_get_filehash(self):
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from freetg import updater
+
+        if sys.platform != "win32":
+            return
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            fake_app_dir = td / "app_data"
+            old_exe = td / "FreeTG.exe"
+            new_exe = td / "FreeTG-0.7.4.exe.new"
+            old_exe.write_bytes(b"OLD_EXE")
+            new_bytes = b"NEW_EXE_SIGNED"
+            new_exe.write_bytes(new_bytes)
+            expected_sha = hashlib.sha256(new_bytes).hexdigest()
+
+            # Reject mismatched expected_sha256 immediately before launching PowerShell
+            with patch.object(updater, "APP_DIR", fake_app_dir), \
+                 patch.object(subprocess, "Popen", side_effect=AssertionError("must not spawn")):
+                ok_bad, err_bad = updater.schedule_windows_self_replace(
+                    new_exe, old_exe, expected_sha256="0" * 64, parent_pid=424242, relaunch=True
+                )
+                self.assertFalse(ok_bad)
+                self.assertIn("SHA-256", err_bad or "")
+
+            spawned_cmds = []
+
+            def _capture_popen(cmd, **_kwargs):
+                spawned_cmds.append(cmd)
+                return object()
+
+            with patch.object(updater, "APP_DIR", fake_app_dir), \
+                 patch.object(subprocess, "Popen", side_effect=_capture_popen):
+                ok, err = updater.schedule_windows_self_replace(
+                    new_exe, old_exe, expected_sha256=expected_sha, parent_pid=424242, relaunch=True
+                )
+                self.assertTrue(ok, err)
+
+            ps1_path = fake_app_dir / "freetg_update_424242.ps1"
+            self.assertTrue(ps1_path.is_file(), "Update script must be written inside APP_DIR")
+            self.assertEqual(spawned_cmds[0][-1], str(ps1_path))
+            self.assertNotIn(str(Path(tempfile.gettempdir()) / "freetg_update_424242.ps1"), spawned_cmds[0])
+
+            ps1_text = ps1_path.read_text(encoding="utf-8-sig")
+            self.assertIn("Get-FileHash -Algorithm SHA256", ps1_text)
+            self.assertIn(".Hash.ToLowerInvariant() -eq $ExpectedSha", ps1_text)
+            self.assertIn(expected_sha, ps1_text)
+            self.assertLess(
+                ps1_text.index("Get-FileHash -Algorithm SHA256"),
+                ps1_text.index("Move-Item"),
+                "Get-FileHash verification must run before Move-Item",
+            )
+            self.assertLess(
+                ps1_text.index("Get-FileHash -Algorithm SHA256"),
+                ps1_text.index("Start-Process"),
+                "Get-FileHash verification must run before Start-Process",
+            )
+
+            # Live PowerShell tamper-abort test: if $NewExe changes before swap, abort & keep old_exe
+            dummy = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(0.8)"],
+                creationflags=0x08000000,
+            )
+            with patch.object(updater, "APP_DIR", fake_app_dir):
+                ok_live, err_live = updater.schedule_windows_self_replace(
+                    new_exe, old_exe, expected_sha256=expected_sha, parent_pid=dummy.pid, relaunch=False
+                )
+                self.assertTrue(ok_live, err_live)
+            # Tamper with new_exe while dummy process is still running
+            new_exe.write_bytes(b"TAMPERED_AFTER_VERIFY")
+            dummy.wait(timeout=5.0)
+
+            tamper_ps1 = fake_app_dir / f"freetg_update_{dummy.pid}.ps1"
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and (new_exe.exists() or tamper_ps1.exists()):
+                time.sleep(0.15)
+            self.assertEqual(old_exe.read_bytes(), b"OLD_EXE", "Tampered update must NOT overwrite current exe")
+            self.assertFalse(new_exe.exists(), "Tampered staging binary should be removed on hash mismatch")
+
+    def test_bloodcore_secret_env_var_and_app_config_strategies(self):
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from freetg import app_config
+        from freetg.bloodcore_bridge import BloodCoreEngine
+
+        # mini_apps_pac defaults to True and persists in config.json
+        self.assertIs(app_config.DEFAULT_CONFIG["mini_apps_pac"], True)
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            cfg_file = td / "config.json"
+            bak_file = td / "config.json.bak"
+            with patch.object(app_config, "APP_DIR", td), \
+                 patch.object(app_config, "CONFIG_FILE", cfg_file), \
+                 patch.object(app_config, "CONFIG_BACKUP_FILE", bak_file):
+                cfg = dict(app_config.DEFAULT_CONFIG)
+                cfg["mini_apps_pac"] = False
+                app_config.save_config(cfg)
+                loaded = app_config.load_config()
+                self.assertIs(loaded["mini_apps_pac"], False)
+
+        # to_freetg_config preserves tls_record_split and tls_multi_cut (does NOT fall back to auto)
+        for mode_name, exp_strat in (("tls_record_split", "record2"), ("tls_multi_cut", "multicut")):
+            fc = to_freetg_config({"bypass_mode": mode_name})
+            self.assertTrue(fc.frag_tls, f"{mode_name} must enable frag_tls")
+            self.assertFalse(fc.prefer_port80_cf)
+            self.assertFalse(fc.allow_port80_fallback, f"{mode_name} must not fall back to auto/port80")
+            self.assertEqual(app_config.resolve_frag_strategy({"bypass_mode": mode_name}), exp_strat)
+
+        # BloodCoreEngine.start passes secret via FREETG_SECRET env var and NEVER in argv
+        secret = "00112233445566778899aabbccddeeff"
+        env_check_script = (
+            "import json, os, sys\n"
+            "assert '--secret' not in sys.argv, f'secret flag in argv: {sys.argv}'\n"
+            "assert '00112233445566778899aabbccddeeff' not in ' '.join(sys.argv), 'secret value in argv'\n"
+            "assert '--no-pac' in sys.argv, f'missing --no-pac: {sys.argv}'\n"
+            "assert '--frag-strategy' in sys.argv and sys.argv[sys.argv.index('--frag-strategy') + 1] == 'record2'\n"
+            "assert os.environ.get('FREETG_SECRET') == '00112233445566778899aabbccddeeff', "
+            "f'missing env: {os.environ.get(\"FREETG_SECRET\")!r}'\n"
+            "sys.stdout.write(json.dumps({'event':'ready','version':'0.7.0','host':'127.0.0.1','ports':[1080]}) + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "for line in sys.stdin:\n"
+            "  if json.loads(line).get('cmd') == 'shutdown':\n"
+            "    sys.exit(0)\n"
+        )
+        eng = BloodCoreEngine(command_prefix=[sys.executable, "-u", "-c", env_check_script])
+        try:
+            ok, err = eng.start(
+                {
+                    "host": "127.0.0.1",
+                    "port": 1080,
+                    "secret": "dd" + secret,
+                    "bypass_mode": "tls_record_split",
+                    "mini_apps_pac": False,
+                },
+                wait_ready=5.0,
+            )
+            self.assertTrue(ok, err)
+            self.assertTrue(eng.is_running())
+        finally:
+            eng.stop(timeout=3.0)
+
+    def test_windows_app_pac_regex_and_crash_safe_restore(self):
+        import sys
+        import types
+        from unittest.mock import patch
+        import windows_app
+
+        # Regex matching legacy and randomized tokenized FreeTG loopback PAC URLs
+        self.assertTrue(windows_app._is_freetg_loopback_pac_url("http://127.0.0.1:1080/freetg-proxy.pac"))
+        self.assertTrue(windows_app._is_freetg_loopback_pac_url("http://127.0.0.1:1088/freetg-0123456789abcdef.pac"))
+        self.assertTrue(windows_app._is_freetg_loopback_pac_url("http://127.0.0.1:65535/freetg-deadbeef.pac"))
+        self.assertTrue(windows_app._is_freetg_loopback_pac_url("http://127.0.0.1:1080/freetg-" + ("a1" * 16) + ".pac"))
+
+        for non_match in (
+            "",
+            "http://127.0.0.1:1080/proxy.pac",
+            "http://127.0.0.1:1080/freetg-1234567.pac",  # < 8 hex
+            "http://127.0.0.1:1080/freetg-" + ("a" * 33) + ".pac",  # > 32 hex
+            "http://127.0.0.1:1080/freetg-DEADBEEF.pac",  # uppercase
+            "https://127.0.0.1:1080/freetg-proxy.pac",
+            "http://192.168.1.5:1080/freetg-proxy.pac",
+            "http://corp.local/wpad.dat",
+        ):
+            self.assertFalse(windows_app._is_freetg_loopback_pac_url(non_match), f"Should reject {non_match!r}")
+
+        def _run_cleanup_with_mock_reg(initial_store):
+            store = dict(initial_store)
+
+            class _FakeKey:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            fake_winreg = types.SimpleNamespace(
+                HKEY_CURRENT_USER=object(),
+                KEY_QUERY_VALUE=1,
+                KEY_SET_VALUE=2,
+                REG_SZ=1,
+                OpenKey=lambda root, path, reserved, access: _FakeKey(),
+                QueryValueEx=lambda key, name: (store[name], 1) if name in store else (_ for _ in ()).throw(FileNotFoundError(name)),
+                SetValueEx=lambda key, name, reserved, typ, val: store.__setitem__(name, val),
+                DeleteValue=lambda key, name: store.pop(name) if name in store else (_ for _ in ()).throw(FileNotFoundError(name)),
+            )
+
+            with patch.object(sys, "platform", "win32"), \
+                 patch.dict(sys.modules, {"winreg": fake_winreg}):
+                windows_app._cleanup_stale_win_pac()
+            return store
+
+        # 1. Stale tokenized FreeTG PAC + saved user PAC -> restore AutoConfigURL and delete FreeTGPrevAutoConfigURL
+        res1 = _run_cleanup_with_mock_reg({
+            "AutoConfigURL": "http://127.0.0.1:1080/freetg-a1b2c3d4e5f60718.pac",
+            "FreeTGPrevAutoConfigURL": "http://corp.example/proxy.pac",
+        })
+        self.assertEqual(res1.get("AutoConfigURL"), "http://corp.example/proxy.pac")
+        self.assertNotIn("FreeTGPrevAutoConfigURL", res1)
+
+        # 2. Stale legacy FreeTG PAC + no saved prev -> delete AutoConfigURL
+        res2 = _run_cleanup_with_mock_reg({
+            "AutoConfigURL": "http://127.0.0.1:1088/freetg-proxy.pac",
+        })
+        self.assertNotIn("AutoConfigURL", res2)
+
+        # 3. Stale FreeTG PAC + FreeTGPrevAutoConfigURL pointing to FreeTG loopback -> delete both
+        res3 = _run_cleanup_with_mock_reg({
+            "AutoConfigURL": "http://127.0.0.1:1080/freetg-0123456789abcdef.pac",
+            "FreeTGPrevAutoConfigURL": "http://127.0.0.1:1080/freetg-proxy.pac",
+        })
+        self.assertNotIn("AutoConfigURL", res3)
+        self.assertNotIn("FreeTGPrevAutoConfigURL", res3)
+
+        # 4. Non-FreeTG AutoConfigURL -> NEVER touch it
+        res4 = _run_cleanup_with_mock_reg({
+            "AutoConfigURL": "http://corp.example/wpad.dat",
+            "FreeTGPrevAutoConfigURL": "http://other.example/old.pac",
+        })
+        self.assertEqual(res4.get("AutoConfigURL"), "http://corp.example/wpad.dat")
+        self.assertEqual(res4.get("FreeTGPrevAutoConfigURL"), "http://other.example/old.pac")
+
+    def test_tray_app_bloodcore_auto_tune_routes_to_probe_deep_stream(self):
+        from unittest.mock import MagicMock, patch
+        from freetg import tray_app
+        from freetg.tray_app import ProxyController
+
+        # Case 1: BloodCore active, Port 443 succeeds on first probe_deep_stream
+        ctrl1 = ProxyController()
+        fake_bc1 = MagicMock()
+        fake_bc1.is_running.return_value = True
+        fake_bc1.probe_deep_stream.return_value = (True, 22200, None)
+        ctrl1._bloodcore = fake_bc1
+        ctrl1._active_engine = "bloodcore"
+        ctrl1._active_cfg = {"bypass_mode": "auto", "auto_tune": True}
+
+        with patch.object(tray_app, "DcCarouselPool", side_effect=AssertionError("Python pool must not be used")):
+            ctrl1.run_auto_tune_async({"bypass_mode": "auto", "auto_tune": True})
+            self.assertIsNotNone(ctrl1._autotune_thread)
+            ctrl1._autotune_thread.join(timeout=5.0)
+
+        fake_bc1.probe_deep_stream.assert_called_once_with(dc=2, target_bytes=22000)
+        fake_bc1.set_live_bypass.assert_not_called()
+
+        # Case 2: BloodCore active, Stage 1 (443) & Stage 2 (Port 80) fail, Stage 3 (TLS frag record2) passes
+        ctrl2 = ProxyController()
+        fake_bc2 = MagicMock()
+        fake_bc2.is_running.return_value = True
+        fake_bc2.probe_deep_stream.side_effect = [
+            (False, 16384, "443 freeze"),
+            (False, 3072, "port80 freeze"),
+            (True, 22200, None),
+        ]
+        ctrl2._bloodcore = fake_bc2
+        ctrl2._active_engine = "bloodcore"
+        ctrl2._active_cfg = {"bypass_mode": "auto", "auto_tune": True}
+        notices = []
+
+        with patch.object(tray_app, "DcCarouselPool", side_effect=AssertionError("Python pool must not be used")):
+            ctrl2.run_auto_tune_async(
+                {"bypass_mode": "auto", "auto_tune": True, "builtin_desync": False},
+                on_notice=notices.append,
+            )
+            ctrl2._autotune_thread.join(timeout=5.0)
+
+        self.assertEqual(fake_bc2.probe_deep_stream.call_count, 3)
+        self.assertEqual(fake_bc2.set_live_bypass.call_count, 2)
+        first_call = fake_bc2.set_live_bypass.call_args_list[0].kwargs
+        second_call = fake_bc2.set_live_bypass.call_args_list[1].kwargs
+        self.assertEqual(first_call, {"frag_tls": False, "frag_strategy": "none", "prefer_port80_cf": True})
+        self.assertEqual(second_call, {"frag_tls": True, "frag_strategy": "record2", "prefer_port80_cf": False})
+        self.assertTrue(notices and "TLS-фрагментация" in notices[0])
+
+        # Case 3: Python engine fallback still uses DcCarouselPool when BloodCore is NOT active
+        ctrl3 = ProxyController()
+        fake_srv = MagicMock()
+        fake_srv.config.worker_domain = ""
+        fake_srv.config.mode = "auto"
+        fake_srv.carousel.frag_tls = False
+        ctrl3._server = fake_srv
+        ctrl3._loop = MagicMock()
+        ctrl3._active_engine = "python"
+
+        pool_inits = []
+
+        class _FakeProbePool:
+            def __init__(self, *args, **kwargs):
+                pool_inits.append(kwargs)
+
+            async def initialize(self):
+                pass
+
+            async def probe_deep_stream(self, dc=2, target_bytes=22000):
+                return True, 22200, None
+
+            async def close(self):
+                pass
+
+        async def _fake_probe_dc(_pool, dc):
+            return dc, None
+
+        with patch.object(tray_app, "DcCarouselPool", _FakeProbePool), \
+             patch.object(tray_app, "_probe_dc_via_worker", side_effect=_fake_probe_dc):
+            ctrl3.run_auto_tune_async({"bypass_mode": "auto", "auto_tune": True})
+            ctrl3._autotune_thread.join(timeout=5.0)
+        self.assertEqual(len(pool_inits), 1)
+
+    def test_worker_v2_js_hardening(self):
+        import shutil
+        import subprocess
+        from pathlib import Path
+
+        worker_path = Path(__file__).resolve().parent / "worker_v2.js"
+        src = worker_path.read_text(encoding="utf-8")
+
+        # No fingerprint string in /v2/health
+        self.assertNotIn('"freetg-v2"', src)
+        self.assertNotIn("'freetg-v2'", src)
+        # Exact Telegram DC CIDRs present
+        for cidr in (
+            "149.154.160.0/20",
+            "91.108.4.0/22",
+            "91.108.8.0/22",
+            "91.108.12.0/22",
+            "91.108.16.0/22",
+            "91.108.56.0/22",
+            "91.105.192.0/23",
+            "185.76.151.0/24",
+        ):
+            self.assertIn(cidr, src)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            # Evaluate pure helper logic & handler behavior in Node (stubbing cloudflare:sockets)
+            js_test = r"""
+const fs = require('fs');
+const vm = require('vm');
+let code = fs.readFileSync(process.argv[1], 'utf8');
+code = code.replace(/^import\s+\{[^}]*\}\s+from\s+"cloudflare:sockets";\s*/m, 'function connect(){ throw new Error("no net"); }\n');
+code = code.replace(/export\s+default\s+\{/, 'const exported = {');
+code += '\nmodule.exports = { isAllowedTelegramHost, putSlice, sliceStore, deleteSlice, MAX_SLICE_ENTRIES, MAX_SLICE_BYTES, MAX_SLICE_STORE_BYTES, MAX_SYNC_REQ_BYTES, exported };\n';
+const mod = { exports: {} };
+const sandbox = {
+  module: mod,
+  exports: mod.exports,
+  URL, Response, Request, Headers, TextEncoder, TextDecoder, Uint8Array, ArrayBuffer, Map, Number, Date, Math,
+  crypto: require('crypto').webcrypto,
+  console,
+};
+vm.runInNewContext(code, sandbox);
+const { isAllowedTelegramHost, putSlice, sliceStore, MAX_SLICE_ENTRIES, MAX_SLICE_BYTES, MAX_SLICE_STORE_BYTES, MAX_SYNC_REQ_BYTES, exported } = mod.exports;
+
+const allow = ['149.154.160.1','149.154.175.254','91.108.4.5','91.108.8.1','91.108.12.1','91.108.16.1','91.108.56.100','91.105.192.1','91.105.193.254','185.76.151.10'];
+const deny = ['149.154.159.255','149.154.176.0','91.108.0.1','91.108.20.1','91.108.60.1','91.105.194.1','185.76.152.1','95.161.76.100','127.0.0.1','10.0.0.1','149.154.160.01',''];
+for (const ip of allow) { if (!isAllowedTelegramHost(ip)) throw new Error('should allow ' + ip); }
+for (const ip of deny) { if (isAllowedTelegramHost(ip)) throw new Error('should deny ' + ip); }
+
+// sliceStore caps: > MAX_SLICE_BYTES rejected; inserting many entries evicts oldest and obeys entry & byte caps
+if (putSlice('too-big', new Uint8Array(MAX_SLICE_BYTES + 1)) !== false) throw new Error('oversized slice accepted');
+for (let i = 0; i < 80; i++) {
+  if (!putSlice('k' + i, new Uint8Array(8192))) throw new Error('valid slice rejected');
+}
+if (sliceStore.size > MAX_SLICE_ENTRIES) throw new Error('entry cap exceeded');
+let totalB = 0;
+for (const v of sliceStore.values()) totalB += v.data.length;
+if (totalB > MAX_SLICE_STORE_BYTES) throw new Error('byte cap exceeded: ' + totalB);
+if (sliceStore.has('k0')) throw new Error('oldest slice was not evicted');
+
+(async () => {
+  const healthRes = await exported.fetch(new Request('https://worker.example/v2/health'));
+  if (healthRes.status !== 200) throw new Error('health status ' + healthRes.status);
+  const healthJson = await healthRes.json();
+  if (JSON.stringify(healthJson) !== '{"ok":true}') throw new Error('unexpected health body: ' + JSON.stringify(healthJson));
+
+  const bigReq = new Request('https://worker.example/v2/sync?dst=149.154.167.51', {
+    method: 'POST',
+    body: new Uint8Array(MAX_SYNC_REQ_BYTES + 1),
+  });
+  const bigRes = await exported.fetch(bigReq);
+  if (bigRes.status !== 413) throw new Error('expected 413 for oversized sync, got ' + bigRes.status);
+  console.log('NODE_WORKER_V2_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+            proc = subprocess.run(
+                [node_bin, "-e", js_test, str(worker_path)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, f"Node worker_v2.js test failed:\n{proc.stdout}\n{proc.stderr}")
+            self.assertIn("NODE_WORKER_V2_OK", proc.stdout)
 
 
 if __name__ == "__main__":

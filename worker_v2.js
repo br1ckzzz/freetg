@@ -9,24 +9,119 @@ import { connect } from "cloudflare:sockets";
 
 const SLICE_SIZE = 6144;
 const SLICE_TTL_MS = 45000;
+const MAX_SYNC_REQ_BYTES = 64 * 1024;
+const MAX_SLICE_ENTRIES = 64;
+const MAX_SLICE_BYTES = 64 * 1024;
+const MAX_SLICE_STORE_BYTES = 256 * 1024;
 const sliceStore = new Map();
+let sliceStoreBytes = 0;
+
+function ipv4ToUint32(ip) {
+  if (typeof ip !== "string") return -1;
+  const parts = ip.split(".");
+  if (parts.length !== 4) return -1;
+  let val = 0;
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return -1;
+    const n = Number(part);
+    if (n < 0 || n > 255) return -1;
+    val = ((val << 8) | n) >>> 0;
+  }
+  return val;
+}
+
+const TELEGRAM_DC_CIDRS = [
+  "149.154.160.0/20",
+  "91.108.4.0/22",
+  "91.108.8.0/22",
+  "91.108.12.0/22",
+  "91.108.16.0/22",
+  "91.108.56.0/22",
+  "91.105.192.0/23",
+  "185.76.151.0/24",
+].map((cidr) => {
+  const [baseIp, bitsStr] = cidr.split("/");
+  const bits = Number(bitsStr);
+  const mask = bits === 0 ? 0 : ((0xffffffff << (32 - bits)) >>> 0);
+  const net = (ipv4ToUint32(baseIp) & mask) >>> 0;
+  return [net, mask];
+});
+
+function deleteSlice(key) {
+  const entry = sliceStore.get(key);
+  if (!entry) return;
+  sliceStoreBytes = Math.max(0, sliceStoreBytes - entry.data.length);
+  sliceStore.delete(key);
+}
 
 function gcSlices() {
   const now = Date.now();
   for (const [k, v] of sliceStore.entries()) {
     if (now - v.ts > SLICE_TTL_MS) {
-      sliceStore.delete(k);
+      deleteSlice(k);
     }
   }
 }
 
+function putSlice(id, data) {
+  gcSlices();
+  if (data.length > MAX_SLICE_BYTES) {
+    return false;
+  }
+  while (
+    sliceStore.size > 0 &&
+    (sliceStore.size >= MAX_SLICE_ENTRIES || sliceStoreBytes + data.length > MAX_SLICE_STORE_BYTES)
+  ) {
+    const oldestKey = sliceStore.keys().next().value;
+    deleteSlice(oldestKey);
+  }
+  sliceStore.set(id, { data, ts: Date.now() });
+  sliceStoreBytes += data.length;
+  return true;
+}
+
 function isAllowedTelegramHost(dst) {
-  if (!dst) return false;
-  const m = /^(149\.154|91\.105|91\.108|95\.161)\.(\d{1,3})\.(\d{1,3})$/.exec(dst);
-  if (!m) return false;
-  const o3 = Number(m[2]);
-  const o4 = Number(m[3]);
-  return o3 >= 0 && o3 <= 255 && o4 >= 0 && o4 <= 255;
+  const addr = ipv4ToUint32(dst);
+  if (addr < 0) return false;
+  for (const [net, mask] of TELEGRAM_DC_CIDRS) {
+    if (((addr & mask) >>> 0) === net) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function readBodyWithLimit(request, maxBytes) {
+  const clHeader = request.headers.get("content-length");
+  if (clHeader !== null) {
+    const cl = Number(clHeader);
+    if (!Number.isFinite(cl) || cl < 0 || cl > maxBytes) {
+      return null;
+    }
+  }
+  if (!request.body) {
+    return new Uint8Array(0);
+  }
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.length > 0) {
+        total += value.length;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch {}
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  return concatBytes(chunks);
 }
 
 function toBytes(data) {
@@ -151,8 +246,8 @@ async function postToTelegramDc(dst, mtBody) {
         }
         throw new Error("Incomplete HTTP response from Telegram DC");
       }
-      if (totalLen > 4 * 1024 * 1024) {
-        throw new Error("Response exceeded 4MB bound");
+      if (totalLen > MAX_SLICE_BYTES + 8192) {
+        throw new Error("Response exceeded slice store bound");
       }
     }
   } finally {
@@ -221,7 +316,7 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/v2/health") {
-      return new Response(JSON.stringify({ ok: true, mode: "freetg-v2", slice: SLICE_SIZE }), {
+      return new Response(JSON.stringify({ ok: true }), {
         status: 200,
         headers: { "content-type": "application/json", "cache-control": "no-store" },
       });
@@ -232,7 +327,10 @@ export default {
       if (!isAllowedTelegramHost(dst)) {
         return new Response("Forbidden dst", { status: 403 });
       }
-      const reqBytes = new Uint8Array(await request.arrayBuffer());
+      const reqBytes = await readBodyWithLimit(request, MAX_SYNC_REQ_BYTES);
+      if (reqBytes === null) {
+        return new Response("Payload too large", { status: 413 });
+      }
       const { status, body } = await postToTelegramDc(dst, reqBytes);
 
       if (body.length <= SLICE_SIZE) {
@@ -246,9 +344,10 @@ export default {
         });
       }
 
-      gcSlices();
       const sliceId = crypto.randomUUID();
-      sliceStore.set(sliceId, { data: body, ts: Date.now() });
+      if (!putSlice(sliceId, body)) {
+        return new Response("Response too large", { status: 502 });
+      }
 
       const firstChunk = body.subarray(0, SLICE_SIZE);
       return new Response(firstChunk, {
@@ -264,16 +363,25 @@ export default {
     }
 
     if (request.method === "GET" && url.pathname === "/v2/slice") {
+      gcSlices();
       const id = url.searchParams.get("id");
       const off = parseInt(url.searchParams.get("off") || "0", 10);
-      const len = Math.min(SLICE_SIZE, parseInt(url.searchParams.get("len") || String(SLICE_SIZE), 10));
+      const rawLen = parseInt(url.searchParams.get("len") || String(SLICE_SIZE), 10);
+      const len = Math.min(SLICE_SIZE, Number.isFinite(rawLen) && rawLen > 0 ? rawLen : SLICE_SIZE);
+      if (!id || !Number.isFinite(off) || off < 0) {
+        return new Response("Bad slice parameters", { status: 400 });
+      }
       const entry = sliceStore.get(id);
       if (!entry) {
         return new Response("Slice expired or isolate miss", { status: 404 });
       }
+      if (off >= entry.data.length) {
+        deleteSlice(id);
+        return new Response("Offset out of range", { status: 416 });
+      }
       const end = Math.min(entry.data.length, off + len);
       if (end >= entry.data.length) {
-        sliceStore.delete(id);
+        deleteSlice(id);
       }
       return new Response(entry.data.subarray(off, end), {
         status: 200,

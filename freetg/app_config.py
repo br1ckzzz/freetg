@@ -43,6 +43,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "frag_tls": False,
     "builtin_desync": True,
     "tg_web_bypass": False,
+    "mini_apps_pac": True,
     "auto_tune": True,
     "verbose": False,
     "log_max_mb": 5,
@@ -271,19 +272,49 @@ def save_config(cfg: Dict[str, Any]) -> None:
         raise
 
 
+_FRAG_STRATEGY_ALIASES: Dict[str, str] = {
+    "sni": "sni",
+    "tls_frag": "sni",
+    "record2": "record2",
+    "tls_record_split": "record2",
+    "multicut": "multicut",
+    "tls_multi_cut": "multicut",
+}
+
+
+def resolve_frag_strategy(cfg: Dict[str, Any]) -> str:
+    """Resolve explicit frag_strategy or TLS bypass_mode into a BloodCore --frag-strategy value."""
+    raw_strat = str(cfg.get("frag_strategy", "") or "").strip().lower()
+    if raw_strat and raw_strat != "none":
+        mapped = _FRAG_STRATEGY_ALIASES.get(raw_strat)
+        if mapped:
+            return mapped
+    bypass_mode = str(cfg.get("bypass_mode", "auto") or "auto").strip().lower()
+    return _FRAG_STRATEGY_ALIASES.get(bypass_mode, "")
+
+
 def to_freetg_config(cfg: Dict[str, Any], *, stats_interval: float = 30.0) -> FreeTGConfig:
     domain = sanitize_worker_domain(str(cfg.get("worker_domain", DEFAULT_WORKER_DOMAIN)))
     mode = str(cfg.get("mode", "auto")).lower()
     if mode not in ("auto", "v1", "v2"):
         mode = "auto"
     bypass_mode = str(cfg.get("bypass_mode", "auto")).lower()
-    if bypass_mode not in ("auto", "port80", "windivert", "windivert1", "tls_frag", "direct"):
+    if bypass_mode not in (
+        "auto",
+        "port80",
+        "windivert",
+        "windivert1",
+        "tls_frag",
+        "tls_record_split",
+        "tls_multi_cut",
+        "direct",
+    ):
         bypass_mode = "auto"
     if bypass_mode == "port80":
         frag_tls = False
         prefer_port80_cf = True
         allow_port80_fallback = True
-    elif bypass_mode == "tls_frag":
+    elif bypass_mode in ("tls_frag", "tls_record_split", "tls_multi_cut"):
         frag_tls = True
         prefer_port80_cf = False
         allow_port80_fallback = False
@@ -292,7 +323,7 @@ def to_freetg_config(cfg: Dict[str, Any], *, stats_interval: float = 30.0) -> Fr
         prefer_port80_cf = False
         allow_port80_fallback = False
     else:
-        frag_tls = bool(cfg.get("frag_tls", False))
+        frag_tls = bool(cfg.get("frag_tls", False)) or bool(resolve_frag_strategy(cfg))
         prefer_port80_cf = False
         allow_port80_fallback = True
     return FreeTGConfig(
