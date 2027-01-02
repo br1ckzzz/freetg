@@ -32,6 +32,8 @@ Package {
             "freetg_tls_conn_negotiated_version",
             "freetg_tls_conn_free",
             "freetg_aes256_ctr_xor_blocks",
+            "freetg_fd_is_loopback_peer",
+            "freetg_is_valid_loopback_pac_url",
             "freetg_win_pac_get_current",
             "freetg_win_pac_install",
             "freetg_win_pac_restore",

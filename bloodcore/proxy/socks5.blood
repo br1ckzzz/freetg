@@ -14,6 +14,7 @@ pub const SOCKS5_ATYP_IPV6: u8 = 0x04
 /// RFC 1928 SOCKS5 reply codes.
 pub const SOCKS5_REP_SUCCEEDED: u8 = 0x00
 pub const SOCKS5_REP_GENERAL_FAILURE: u8 = 0x01
+pub const SOCKS5_REP_NOT_ALLOWED: u8 = 0x02
 pub const SOCKS5_REP_HOST_UNREACHABLE: u8 = 0x04
 pub const SOCKS5_REP_CONN_REFUSED: u8 = 0x05
 pub const SOCKS5_REP_CMD_NOT_SUPPORTED: u8 = 0x07
@@ -28,6 +29,8 @@ pub const TG_WEB_GATEWAY_IP: str = "149.154.167.220"
 pub const TG_BLOCKED_WEB_IP: str = "149.154.167.99"
 
 priv const SOCKS5_CONNECT_TIMEOUT_MS: u64 = 5_000
+priv const SOCKS5_DIRECT_TCP_TIMEOUT_MS: u64 = 2_500
+priv const SOCKS5_DIRECT_TCP_MAX_IPS: u64 = 3
 priv const SOCKS5_REQUEST_TIMEOUT_NS: u64 = 10_000_000_000
 priv const SOCKS5_IDLE_TIMEOUT_NS: u64 = 180_000_000_000
 priv const SOCKS5_POLL_MAX_TIMEOUT_NS: u64 = 250_000_000
@@ -136,6 +139,64 @@ pub fn parse_ipv4_octets(ip: str) -> Option<[u8; 4]> {
     }
     out[3] = val.to_u8()
     .Some(out)
+}
+
+/// Returns `true` iff `ip` is a publicly routable unicast IPv4 address (anti-SSRF filter).
+/// Blocks `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`,
+/// `172.16.0.0/12`, `192.168.0.0/16`, `224.0.0.0/4`, and `240.0.0.0/4`.
+pub fn is_public_routable_ipv4(ip: [u8; 4]) -> bool {
+    if ip[0] == 0 { return false }                             // 0.0.0.0/8
+    if ip[0] == 10 { return false }                            // 10.0.0.0/8
+    if ip[0] == 100 && (ip[1] & 0xc0) == 64 { return false }   // 100.64.0.0/10 (CGNAT)
+    if ip[0] == 127 { return false }                           // 127.0.0.0/8 (loopback)
+    if ip[0] == 169 && ip[1] == 254 { return false }           // 169.254.0.0/16 (link-local / metadata)
+    if ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31 { return false } // 172.16.0.0/12
+    if ip[0] == 192 && ip[1] == 168 { return false }           // 192.168.0.0/16
+    if ip[0] >= 224 { return false }                           // 224.0.0.0/4 + 240.0.0.0/4
+    true
+}
+
+/// Returns `true` iff `ip` is a publicly routable unicast IPv6 address (anti-SSRF filter).
+/// Blocks `::`, `::1`, `fc00::/7`, `fe80::/10`, `ff00::/8`, and IPv4-mapped `::ffff:x.y.z.w`
+/// unless `x.y.z.w` passes `is_public_routable_ipv4`.
+pub fn is_public_routable_ipv6(ip: [u8; 16]) -> bool {
+    let first15_zero = for i in 0u64..15u64 {
+        if ip[i] != 0 {
+            break false
+        }
+    } else {
+        true
+    }
+    if first15_zero && (ip[15] == 0 || ip[15] == 1) {
+        return false // :: and ::1
+    }
+    if (ip[0] & 0xfe) == 0xfc { return false }                 // fc00::/7 (ULA)
+    if ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80 { return false } // fe80::/10 (link-local)
+    if ip[0] == 0xff { return false }                          // ff00::/8 (multicast)
+
+    let first10_zero = for i in 0u64..10u64 {
+        if ip[i] != 0 {
+            break false
+        }
+    } else {
+        true
+    }
+    if first10_zero && ip[10] == 0xff && ip[11] == 0xff {
+        return is_public_routable_ipv4([ip[12], ip[13], ip[14], ip[15]])
+    }
+    true
+}
+
+/// Parses an IPv4 or IPv6 literal string and checks whether it is publicly routable (fails closed).
+pub fn is_public_routable_ip_str(ip: str) -> bool {
+    let s = ip.trim()
+    if parse_ipv4_octets(s) is .Some(v4) {
+        return is_public_routable_ipv4(v4)
+    }
+    if (try std.sys.Ipv6Addr.parse(s)) is .Ok(v6) {
+        return is_public_routable_ipv6(v6.octets())
+    }
+    false
 }
 
 /// Formats 4 IPv4 bytes as `"a.b.c.d"`.
@@ -344,42 +405,90 @@ priv fn dial_tcp_ip_nb(
     .Some(fd)
 }
 
-priv fn dial_socks5_addr(
+priv linear enum DirectDialOutcome {
+    Connected { fd: std.os.Fd }
+    Blocked
+    Unreachable
+}
+
+priv fn dial_socks5_direct_tcp(
     addr: Socks5Addr,
     port: u16,
-) -> Option<std.os.Fd> needs { std.sys.Dns, std.sys.Net } {
+) -> DirectDialOutcome needs { std.sys.Dns, std.sys.Net } {
     match addr {
         .Ipv4 { ip } => {
+            let .Some(oct) = parse_ipv4_octets(ip) else {
+                return .Blocked
+            }
+            if !is_public_routable_ipv4(oct) {
+                return .Blocked
+            }
             let connect_ip = if ip == TG_BLOCKED_WEB_IP { TG_WEB_GATEWAY_IP } else { ip }
-            dial_tcp_ip_nb(connect_ip, port, SOCKS5_CONNECT_TIMEOUT_MS)
+            match dial_tcp_ip_nb(connect_ip, port, SOCKS5_DIRECT_TCP_TIMEOUT_MS) {
+                .Some(fd) => .Connected { fd },
+                .None => .Unreachable,
+            }
         }
-        .Ipv6 { ip } => dial_tcp_ip_nb(ip, port, SOCKS5_CONNECT_TIMEOUT_MS),
+        .Ipv6 { ip } => {
+            let .Ok(v6) = (try std.sys.Ipv6Addr.parse(ip.trim())) else {
+                return .Blocked
+            }
+            if !is_public_routable_ipv6(v6.octets()) {
+                return .Blocked
+            }
+            match dial_tcp_ip_nb(ip, port, SOCKS5_DIRECT_TCP_TIMEOUT_MS) {
+                .Some(fd) => .Connected { fd },
+                .None => .Unreachable,
+            }
+        }
         .Domain { host } => {
             if is_telegram_web_host(host) {
-                return dial_tcp_ip_nb(TG_WEB_GATEWAY_IP, port, SOCKS5_CONNECT_TIMEOUT_MS)
+                return match dial_tcp_ip_nb(TG_WEB_GATEWAY_IP, port, SOCKS5_DIRECT_TCP_TIMEOUT_MS) {
+                    .Some(fd) => .Connected { fd },
+                    .None => .Unreachable,
+                }
             }
             let .Ok(resolved) = (try std.sys.Dns.resolve(host)) else {
-                return .None
+                return .Unreachable
             }
-            // Prefer IPv4 addresses first, substituting TG_WEB_GATEWAY_IP if DNS returns blocked .99.
+            // Enforce anti-SSRF check across EVERY resolved DNS IP BEFORE dialing any of them.
+            let v4_ips: Vec<str> = []
+            let v6_ips: Vec<str> = []
             for raw_ip in resolved {
                 let ip = raw_ip.trim()
-                if !ip.is_empty() && ip.contains(".") && !ip.contains(":") {
-                    let dial_ip = if ip == TG_BLOCKED_WEB_IP { TG_WEB_GATEWAY_IP } else { ip.clone() }
-                    if dial_tcp_ip_nb(dial_ip, port, SOCKS5_CONNECT_TIMEOUT_MS) is .Some(fd) {
-                        return .Some(fd)
-                    }
+                if ip.is_empty() {
+                    continue
+                }
+                if !is_public_routable_ip_str(ip) {
+                    return .Blocked
+                }
+                if ip.contains(".") && !ip.contains(":") {
+                    v4_ips.push(ip.clone())
+                } else if ip.contains(":") {
+                    v6_ips.push(ip.clone())
                 }
             }
-            for raw_ip in resolved {
-                let ip = raw_ip.trim()
-                if !ip.is_empty() && ip.contains(":") {
-                    if dial_tcp_ip_nb(ip.clone(), port, SOCKS5_CONNECT_TIMEOUT_MS) is .Some(fd) {
-                        return .Some(fd)
-                    }
+            let tried: u64 = 0
+            for ip in v4_ips {
+                if tried >= SOCKS5_DIRECT_TCP_MAX_IPS {
+                    break
+                }
+                tried += 1
+                let dial_ip = if ip == TG_BLOCKED_WEB_IP { TG_WEB_GATEWAY_IP } else { ip.clone() }
+                if dial_tcp_ip_nb(dial_ip, port, SOCKS5_DIRECT_TCP_TIMEOUT_MS) is .Some(fd) {
+                    return .Connected { fd }
                 }
             }
-            .None
+            for ip in v6_ips {
+                if tried >= SOCKS5_DIRECT_TCP_MAX_IPS {
+                    break
+                }
+                tried += 1
+                if dial_tcp_ip_nb(ip, port, SOCKS5_DIRECT_TCP_TIMEOUT_MS) is .Some(fd) {
+                    return .Connected { fd }
+                }
+            }
+            .Unreachable
         }
     }
 }
@@ -769,10 +878,21 @@ pub fn handle_socks5_session(
             if verbose {
                 std.sys.Stdio.eprintln("[socks5] direct TCP $addr:$port (frag=${effective_socks5_tls_frag(port, pool_cfg)})")
             }
-            let .Some(remote_fd) = dial_socks5_addr(addr, port) else {
-                let _ = send_socks5_reply(client_fd, SOCKS5_REP_HOST_UNREACHABLE)
-                std.sys.Net.close_quiet(move client_fd)
-                return
+            let remote_fd = match dial_socks5_direct_tcp(addr, port) {
+                .Connected { fd } => fd,
+                .Blocked => {
+                    if verbose {
+                        std.sys.Stdio.eprintln("[socks5] blocked non-public SSRF target")
+                    }
+                    let _ = send_socks5_reply(client_fd, SOCKS5_REP_NOT_ALLOWED)
+                    std.sys.Net.close_quiet(move client_fd)
+                    return
+                }
+                .Unreachable => {
+                    let _ = send_socks5_reply(client_fd, SOCKS5_REP_HOST_UNREACHABLE)
+                    std.sys.Net.close_quiet(move client_fd)
+                    return
+                }
             }
             if !send_socks5_reply(client_fd, SOCKS5_REP_SUCCEEDED) {
                 std.sys.Net.close_quiet(move remote_fd)
@@ -804,10 +924,145 @@ pub fn is_http_proxy_prefix(buf: [u8]) -> bool {
     false
 }
 
-/// Generates a targeted Proxy Auto-Config (`freetg-proxy.pac`) script that routes ONLY
+/// Returns `true` iff `token` is a valid per-boot PAC token (8..=32 lowercase hex characters).
+pub fn is_valid_pac_token(token: str) -> bool {
+    if token.len() < 8 || token.len() > 32 {
+        return false
+    }
+    std.enc.is_lower_hex(token)
+}
+
+/// Generates a per-boot random 16-hex-character PAC token using `std.sys.Random`.
+/// Returns an empty string on RNG failure (which disables PAC serving fail-closed).
+pub fn generate_pac_token() -> str needs { std.sys.Random } {
+    let raw_res = try std.sys.Random.bytes(8)
+    if raw_res is .Ok(raw) && raw.len() == 8 {
+        return std.enc.hex_str(raw.view_of())
+    }
+    ""
+}
+
+/// Returns `true` iff `url` matches a FreeTG loopback PAC URL:
+/// `http://127.0.0.1:<port>/freetg-<token>.pac` where `<token>` is `"proxy"` or 8..=32 lowercase hex.
+pub fn is_freetg_loopback_pac_url(url: str) -> bool {
+    let trimmed = url.trim()
+    let prefix = "http://127.0.0.1:"
+    if trimmed.len() <= prefix.len() + 12 || trimmed.len() >= 128 {
+        return false
+    }
+    let head = std.text.ascii_lower_str(trimmed[0..prefix.len()].clone())
+    if head != prefix {
+        return false
+    }
+    let rest = trimmed[prefix.len()..trimmed.len()]
+    let slash = std.bytes.find_byte(rest, 0, rest.len(), '/')
+    if slash == 0 || slash >= rest.len() {
+        return false
+    }
+    let port_str = rest[0..slash]
+    if port_str.byte(0) == '0' {
+        return false
+    }
+    let p_opt: Option<u64> = try std.num.parse_u64(port_str)
+    let .Some(port) = p_opt else { return false }
+    if port == 0 || port > 65535 {
+        return false
+    }
+    let path = rest[slash..rest.len()]
+    if !path.starts_with("/freetg-") || !path.ends_with(".pac") || path.len() <= 12 {
+        return false
+    }
+    let token = path[8..path.len() - 4].clone()
+    token == "proxy" || is_valid_pac_token(token)
+}
+
+/// Returns `true` iff an HTTP `CONNECT` request to `target` is permitted:
+/// port MUST be `443` and target MUST classify as Telegram Web/Mini-App or Telegram DC.
+pub fn is_http_connect_allowed(target: Socks5Target) -> bool {
+    if target.port != 443 {
+        return false
+    }
+    match classify_socks5_route(target) {
+        .TgWebGateway { .. } | .TelegramDc { .. } => true,
+        .DirectTcp { .. } => false,
+    }
+}
+
+/// Outcome of validating an incoming HTTP request against the anti-XSSI PAC policy.
+@derive(Copy, Eq, Show)
+pub enum PacRequestCheck {
+    Allowed,
+    Forbidden,
+    NotFound,
+}
+
+/// Validates an HTTP PAC request against the anti-XSSI policy:
+/// - Exact `GET /freetg-<expected_token>.pac` (no `/proxy.pac`, `/wpad.dat`, or query strings)
+/// - `Host` header MUST be present (once) and match `127.0.0.1:<local_port>` or `localhost:<local_port>`
+/// - MUST NOT contain `Origin:`, `Referer:`, or any `Sec-Fetch-` header (case-insensitive).
+pub fn validate_pac_http_request(
+    method: str,
+    target: str,
+    header_bytes: [u8],
+    expected_token: str,
+    local_port: u16,
+) -> PacRequestCheck {
+    if method != "GET" || !is_valid_pac_token(expected_token) {
+        return .NotFound
+    }
+    let expected_path = "/freetg-$expected_token.pac"
+    if target != expected_path {
+        return .NotFound
+    }
+
+    let first_crlf = std.bytes.find(header_bytes, 0, header_bytes.len(), b"\r\n")
+    if first_crlf >= header_bytes.len() {
+        return .Forbidden
+    }
+    let hdr_block = std.text.from_utf8_lossy(header_bytes[first_crlf + 2..header_bytes.len()])
+    let saw_host = false
+    let host_val = ""
+
+    for raw_line in hdr_block.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == 0 || colon >= line.len() {
+            return .Forbidden
+        }
+        let name = std.text.ascii_lower_str(line[0..colon].trim())
+        let val = line[colon + 1..line.len()].trim()
+        if name == "origin" || name == "referer" || name.starts_with("sec-fetch-") {
+            return .Forbidden
+        }
+        if name == "host" {
+            if saw_host {
+                return .Forbidden
+            }
+            saw_host = true
+            host_val = std.text.ascii_lower_str(val)
+        }
+    }
+
+    if !saw_host {
+        return .Forbidden
+    }
+    let want_v4 = "127.0.0.1:$local_port"
+    let want_local = "localhost:$local_port"
+    if host_val != want_v4 && host_val != want_local {
+        return .Forbidden
+    }
+    .Allowed
+}
+
+/// Generates a targeted Proxy Auto-Config (`freetg-<token>.pac`) script that routes ONLY
 /// Telegram Web / Mini-App bootstrap domains (`telegram.org`, `*.telegram.org`, `t.me`,
-/// `*.t.me`, `telegram.me`, `149.154.167.99`) through `proxy_host:proxy_port` while
-/// delegating all other traffic either to `DIRECT` or to a pre-existing chained PAC (`prev_pac_js`).
+/// `*.t.me`, `telegram.me`, `149.154.167.99`) through `PROXY host:port` (without `; DIRECT`
+/// fallback so Chromium does not fall back to blocked direct QUIC) while delegating all other
+/// traffic either to `DIRECT` or to a pre-existing chained PAC (`prev_pac_js`) wrapped inside
+/// an IIFE closure so no helper bindings leak into global scope.
 pub fn format_pac_script_with_chain(
     proxy_host: str,
     proxy_port: u16,
@@ -815,27 +1070,26 @@ pub fn format_pac_script_with_chain(
 ) -> str {
     let host = if proxy_host.trim().is_empty() { "127.0.0.1" } else { proxy_host.trim() }
     if prev_pac_js.trim().is_empty() {
-        return "function FindProxyForURL(url, host) {\n  var h = (host || \"\").toLowerCase();\n  if (h === \"telegram.org\" || dnsDomainIs(h, \".telegram.org\") ||\n      h === \"t.me\" || dnsDomainIs(h, \".t.me\") ||\n      h === \"telegram.me\" || dnsDomainIs(h, \".telegram.me\") ||\n      h === \"149.154.167.99\") {\n    return \"PROXY $host:$proxy_port; SOCKS5 $host:$proxy_port; DIRECT\";\n  }\n  return \"DIRECT\";\n}\n"
+        return "function FindProxyForURL(url, host) {\n  var h = (host || \"\").toLowerCase();\n  if (h === \"telegram.org\" || dnsDomainIs(h, \".telegram.org\") ||\n      h === \"t.me\" || dnsDomainIs(h, \".t.me\") ||\n      h === \"telegram.me\" || dnsDomainIs(h, \".telegram.me\") ||\n      h === \"149.154.167.99\") {\n    return \"PROXY $host:$proxy_port\";\n  }\n  return \"DIRECT\";\n}\n"
     }
-    let out = std.bytes.Bytes.with_capacity(prev_pac_js.len() + 512)
-    out.push_str("var __freetg_prev = (function() {\n")
+    let out = std.bytes.Bytes.with_capacity(prev_pac_js.len() + 640)
+    out.push_str("var FindProxyForURL = (function() {\n")
+    out.push_str("  var __freetg_prev = (function() {\n")
+    out.push_str("    var FindProxyForURL;\n")
     out.push_str(prev_pac_js)
-    out.push_str("\nreturn typeof FindProxyForURL === \"function\" ? FindProxyForURL : function() { return \"DIRECT\"; };\n})();\n")
-    out.push_str("function FindProxyForURL(url, host) {\n")
-    out.push_str("  var h = (host || \"\").toLowerCase();\n")
-    out.push_str("  if (h === \"telegram.org\" || dnsDomainIs(h, \".telegram.org\") ||\n")
-    out.push_str("      h === \"t.me\" || dnsDomainIs(h, \".t.me\") ||\n")
-    out.push_str("      h === \"telegram.me\" || dnsDomainIs(h, \".telegram.me\") ||\n")
-    out.push_str("      h === \"149.154.167.99\") {\n")
-    out.push_str("    return \"PROXY ")
+    out.push_str("\n    return typeof FindProxyForURL === \"function\" ? FindProxyForURL : function() { return \"DIRECT\"; };\n")
+    out.push_str("  })();\n")
+    out.push_str("  return function(url, host) {\n")
+    out.push_str("    var h = (host || \"\").toLowerCase();\n")
+    out.push_str("    if (h === \"telegram.org\" || dnsDomainIs(h, \".telegram.org\") ||\n")
+    out.push_str("        h === \"t.me\" || dnsDomainIs(h, \".t.me\") ||\n")
+    out.push_str("        h === \"telegram.me\" || dnsDomainIs(h, \".telegram.me\") ||\n")
+    out.push_str("        h === \"149.154.167.99\") {\n")
+    out.push_str("      return \"PROXY ")
     out.push_str(host)
     out.push_str(":")
     out.push_u64(proxy_port.to_u64())
-    out.push_str("; SOCKS5 ")
-    out.push_str(host)
-    out.push_str(":")
-    out.push_u64(proxy_port.to_u64())
-    out.push_str("; DIRECT\";\n  }\n  return __freetg_prev(url, host);\n}\n")
+    out.push_str("\";\n    }\n    return __freetg_prev(url, host);\n  };\n})();\n")
     out.to_str() ?? ""
 }
 
@@ -1007,7 +1261,7 @@ pub fn handle_http_proxy_session(
     move client_fd: std.os.Fd,
     initial: [u8],
     pool: freetg.carousel.DcCarouselPool,
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
     let pool_cfg = pool.config()
     let verbose = pool_cfg.verbose
 
@@ -1064,29 +1318,35 @@ pub fn handle_http_proxy_session(
         return
     }
 
-    if method == "GET" || method == "HEAD" {
-        let is_pac = target == "/freetg-proxy.pac"
-            || target.starts_with("/freetg-proxy.pac?")
-            || target == "/proxy.pac"
-            || target.starts_with("/proxy.pac?")
-            || target == "/wpad.dat"
-        if is_pac {
-            let local_port = (try std.sys.Net.local_port(client_fd)).ok() ?? 1080u16
-            let prev_js = pool.pac_chain()
-            let body = format_pac_script_with_chain("127.0.0.1", local_port, prev_js)
-            let resp = std.bytes.Bytes.with_capacity(body.len() + 192)
-            resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: ")
-            resp.push_u64(body.len())
-            resp.push_str("\r\nCache-Control: no-cache, no-store\r\nConnection: close\r\n\r\n")
-            if method == "GET" {
+    if method == "GET" {
+        let local_port = (try std.sys.Net.local_port(client_fd)).ok() ?? 1080u16
+        let expected_token = pool.pac_token()
+        match validate_pac_http_request(
+            method,
+            target,
+            buf.view_range(0, header_end),
+            expected_token,
+            local_port,
+        ) {
+            .Allowed => {
+                let prev_js = pool.pac_chain()
+                let body = format_pac_script_with_chain("127.0.0.1", local_port, prev_js)
+                let resp = std.bytes.Bytes.with_capacity(body.len() + 256)
+                resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: ")
+                resp.push_u64(body.len())
+                resp.push_str("\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
                 resp.push_str(body)
+                let _ = send_fd_all_nb(client_fd, resp.view_of())
+                if verbose {
+                    std.sys.Stdio.eprintln("[http] served PAC (port=$local_port)")
+                }
             }
-            let _ = send_fd_all_nb(client_fd, resp.view_of())
-            if verbose {
-                std.sys.Stdio.eprintln("[http] served $target (port=$local_port)")
+            .Forbidden => {
+                let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             }
-        } else {
-            let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .NotFound => {
+                let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            }
         }
         std.sys.Net.close_quiet(move client_fd)
         return
@@ -1100,6 +1360,15 @@ pub fn handle_http_proxy_session(
 
     let .Some(socks_target) = parse_connect_host_port(target) else {
         let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    if !is_http_connect_allowed(socks_target) {
+        if verbose {
+            std.sys.Stdio.eprintln("[http-connect] rejected disallowed target $target")
+        }
+        let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         std.sys.Net.close_quiet(move client_fd)
         return
     }
@@ -1124,11 +1393,10 @@ pub fn handle_http_proxy_session(
             relay_tcp_duplex(move client_fd, move remote_fd, tail_bytes.view_of(), host, .None, pool)
         }
         .TelegramDc { ip, port, .. } => {
-            let remote_opt: Option<std.os.Fd> = match dial_tcp_ip_nb(TG_WEB_GATEWAY_IP, port, SOCKS5_CONNECT_TIMEOUT_MS) {
-                .Some(fd) => .Some(fd),
-                .None => dial_tcp_ip_nb(ip, port, SOCKS5_CONNECT_TIMEOUT_MS),
+            if verbose {
+                std.sys.Stdio.eprintln("[http-connect] TG DC direct $ip:$port")
             }
-            let .Some(remote_fd) = move remote_opt else {
+            let .Some(remote_fd) = dial_tcp_ip_nb(ip, port, SOCKS5_CONNECT_TIMEOUT_MS) else {
                 let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 std.sys.Net.close_quiet(move client_fd)
                 return
@@ -1141,26 +1409,9 @@ pub fn handle_http_proxy_session(
             let strat = effective_socks5_tls_frag(port, pool_cfg)
             relay_tcp_duplex(move client_fd, move remote_fd, tail_bytes.view_of(), "", strat, pool)
         }
-        .DirectTcp { addr, port } => {
-            let sni_hint = match addr {
-                .Domain { host } => host.clone(),
-                .Ipv4 { .. } | .Ipv6 { .. } => "",
-            }
-            if verbose {
-                std.sys.Stdio.eprintln("[http-connect] direct TCP $addr:$port")
-            }
-            let .Some(remote_fd) = dial_socks5_addr(addr, port) else {
-                let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                std.sys.Net.close_quiet(move client_fd)
-                return
-            }
-            if !send_fd_all_nb(client_fd, b"HTTP/1.1 200 Connection Established\r\n\r\n") {
-                std.sys.Net.close_quiet(move remote_fd)
-                std.sys.Net.close_quiet(move client_fd)
-                return
-            }
-            let strat = effective_socks5_tls_frag(port, pool_cfg)
-            relay_tcp_duplex(move client_fd, move remote_fd, tail_bytes.view_of(), sni_hint, strat, pool)
+        .DirectTcp { .. } => {
+            let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            std.sys.Net.close_quiet(move client_fd)
         }
     }
 }

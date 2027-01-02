@@ -559,3 +559,82 @@ test "TlsLive rejects untrusted CA certificate with UnknownIssuer" {
         tls.Tls.close(move client)
     }
 }
+
+priv fn check_native_fd_loopback(fd: std.os.Fd) -> bool needs { Sys } {
+    let bfd = std.os.Fd.borrow(fd)
+    if std.os.target() is .Windows {
+        let res = std.os.with_win32_socket(bfd) { sock =>
+            fd_is_loopback_peer(sock.to_i64())
+        }
+        res ?? false
+    } else {
+        fd_is_loopback_peer(bfd.raw_fd().to_i64())
+    }
+}
+
+test "fd_is_loopback_peer detects native loopback sockets and rejects invalid fds" {
+    provide { Sys, std.sys.Net.Live } {
+        // Invalid descriptor fails closed.
+        assert !fd_is_loopback_peer(-1)
+
+        // Real IPv4 loopback TCP pair: both ends must report loopback peer.
+        let addr4 = std.sys.SocketAddr.localhost(0)
+        let listener4 = std.sys.Net.listen(addr4, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener4)
+        let port4 = std.sys.Net.local_port(listener4)?
+        let cli4 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port4), .None)?
+        defer std.sys.Net.close_quiet(move cli4)
+        let srv4 = std.sys.Net.accept(listener4)?
+        defer std.sys.Net.close_quiet(move srv4)
+
+        assert check_native_fd_loopback(srv4)
+        assert check_native_fd_loopback(cli4)
+        // Listening socket has no peer -> must return false.
+        assert !check_native_fd_loopback(listener4)
+
+        // Real IPv6 ::1 loopback TCP pair (when host supports IPv6).
+        let addr6 = std.sys.SocketAddr.localhost_v6(0)
+        if (try std.sys.Net.listen(addr6, std.sys.ListenOptions {})) is .Ok(listener6) {
+            defer std.sys.Net.close_quiet(move listener6)
+            if (try std.sys.Net.local_port(listener6)) is .Ok(port6) {
+                if (try std.sys.Net.connect(std.sys.SocketAddr.localhost_v6(port6), .None)) is .Ok(cli6) {
+                    defer std.sys.Net.close_quiet(move cli6)
+                    if (try std.sys.Net.accept(listener6)) is .Ok(srv6) {
+                        defer std.sys.Net.close_quiet(move srv6)
+                        assert check_native_fd_loopback(srv6)
+                        assert check_native_fd_loopback(cli6)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "loopback PAC URL validation accepts proxy and 8..32 lowercase hex tokens without touching registry" {
+    provide { Sys } {
+        assert is_valid_loopback_pac_url("http://127.0.0.1:1080/freetg-proxy.pac")
+        assert is_valid_loopback_pac_url("http://127.0.0.1:1080/freetg-01234567.pac")
+        assert is_valid_loopback_pac_url("http://127.0.0.1:65535/freetg-0123456789abcdef.pac")
+        assert is_valid_loopback_pac_url("http://127.0.0.1:1/freetg-0123456789abcdef0123456789abcdef.pac")
+
+        // Rejected: bad tokens, uppercase, bad ports, non-loopback hosts, old aliases, query strings.
+        assert !is_valid_loopback_pac_url("http://127.0.0.1:1080/proxy.pac")
+        assert !is_valid_loopback_pac_url("http://127.0.0.1:1080/wpad.dat")
+        assert !is_valid_loopback_pac_url("http://127.0.0.1:1080/freetg-1234567.pac")
+        assert !is_valid_loopback_pac_url("http://127.0.0.1:1080/freetg-0123456789abcdef0123456789abcdef0.pac")
+        assert !is_valid_loopback_pac_url("http://127.0.0.1:1080/freetg-0123456789ABCDEF.pac")
+        assert !is_valid_loopback_pac_url("http://127.0.0.1:1080/freetg-0123456789abcdex.pac")
+        assert !is_valid_loopback_pac_url("http://127.0.0.1:1080/freetg-0123456789abcdef.pac?x=1")
+        assert !is_valid_loopback_pac_url("http://127.0.0.1:0/freetg-0123456789abcdef.pac")
+        assert !is_valid_loopback_pac_url("http://127.0.0.1:65536/freetg-0123456789abcdef.pac")
+        assert !is_valid_loopback_pac_url("http://127.0.0.1:01080/freetg-0123456789abcdef.pac")
+        assert !is_valid_loopback_pac_url("http://192.168.1.1:1080/freetg-0123456789abcdef.pac")
+        assert !is_valid_loopback_pac_url("https://127.0.0.1:1080/freetg-0123456789abcdef.pac")
+
+        // Invalid URLs fail validation before touching Windows HKCU registry.
+        if std.os.target() is .Windows {
+            assert win_pac_install("http://evil.example.com:1080/freetg-0123456789abcdef.pac", false) == -1
+            assert win_pac_install("http://127.0.0.1:1080/proxy.pac", false) == -1
+        }
+    }
+}

@@ -508,6 +508,20 @@ pub fn DcCarouselPool.pac_chain(pool: DcCarouselPool) -> str {
     }
 }
 
+/// Stores the per-boot random 16-hex-char PAC endpoint token (`/freetg-<token>.pac`).
+pub fn DcCarouselPool.set_pac_token(pool: DcCarouselPool, token: str) {
+    Shared.with_mutex(pool.state) { mut st =>
+        st.pac_token = token.clone()
+    }
+}
+
+/// Returns the per-boot random PAC token (empty string disables PAC serving).
+pub fn DcCarouselPool.pac_token(pool: DcCarouselPool) -> str {
+    Shared.with_mutex(pool.state) { mut st =>
+        st.pac_token.clone()
+    }
+}
+
 /// Returns the number of currently parked idle streaming sockets.
 pub fn DcCarouselPool.active_idle_count(pool: DcCarouselPool) -> u64 {
     Shared.with_mutex(pool.idle) { mut ipool =>

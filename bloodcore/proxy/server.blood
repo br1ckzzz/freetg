@@ -12,6 +12,93 @@ pub struct ServerStats {
     pub connections_dropped: u64 = 0
 }
 
+/// Swappable peer loopback checker (defaults to `AssumeLoopback` for VM / SimNet tests;
+/// overridden with native OS `getpeername` via `freetg_awslc.fd_is_loopback_peer` in `main.blood`).
+pub shareable service PeerLoopbackCheck default PeerLoopbackCheck.AssumeLoopback {
+    fn is_loopback_peer(fd: std.os.Fd) -> bool
+}
+
+/// Default fallback layer for VM / SimNet tests where native OS socket descriptors do not exist.
+pub layer PeerLoopbackCheck.AssumeLoopback: PeerLoopbackCheck {
+    fn is_loopback_peer(fd: std.os.Fd) -> bool {
+        let _ = std.os.Fd.borrow(fd).raw_fd()
+        true
+    }
+}
+
+/// Policy/test layer that treats all accepted sockets as non-loopback (LAN) peers.
+pub layer PeerLoopbackCheck.DenyNonLoopback: PeerLoopbackCheck {
+    fn is_loopback_peer(fd: std.os.Fd) -> bool {
+        let _ = std.os.Fd.borrow(fd).raw_fd()
+        false
+    }
+}
+
+/// Fixed capacity of the MTProto obfuscated2 handshake replay cache ring buffer.
+pub const REPLAY_CACHE_CAPACITY: u64 = 512
+
+@derive(Copy, Eq)
+priv struct Nonce16 {
+    hi: u64
+    lo: u64
+}
+
+priv fn nonce16_from_arr(b: [u8; 16]) -> Nonce16 {
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0u64..8u64 {
+        hi = (hi << 8) | b[i].to_u64()
+        lo = (lo << 8) | b[8 + i].to_u64()
+    }
+    Nonce16 { hi, lo }
+}
+
+/// Extracts the 16-byte replay nonce (`handshake[8..24]`) from a 64-byte MTProto obfuscated2 frame.
+pub fn extract_handshake_nonce(handshake: [u8; 64]) -> [u8; 16] {
+    let nonce: [u8; 16] = [0; 16]
+    for i in 0u64..16u64 {
+        nonce[i] = handshake[8 + i]
+    }
+    nonce
+}
+
+/// Fixed 512-entry ring buffer storing seen 16-byte MTProto handshake nonces (`handshake[8..24]`)
+/// to reject exact handshake replays without unbounded memory growth.
+pub struct HandshakeReplayCache {
+    priv entries: Vec<Nonce16>
+    priv count: u64 = 0
+    priv cursor: u64 = 0
+}
+
+/// Creates an empty fixed-capacity `HandshakeReplayCache` (`REPLAY_CACHE_CAPACITY` = 512).
+pub fn HandshakeReplayCache.new() -> HandshakeReplayCache {
+    HandshakeReplayCache {
+        entries: Vec.filled(REPLAY_CACHE_CAPACITY, Nonce16 { hi: 0, lo: 0 }),
+        count: 0,
+        cursor: 0,
+    }
+}
+
+/// Returns `true` if `nonce` has not been seen in the active 512-entry window and inserts it;
+/// returns `false` on an exact duplicate without mutating the ring.
+pub fn HandshakeReplayCache.check_and_insert(
+    mut cache: HandshakeReplayCache,
+    nonce: [u8; 16],
+) -> bool {
+    let target = nonce16_from_arr(nonce)
+    for i in 0u64..cache.count {
+        if cache.entries[i] == target {
+            return false
+        }
+    }
+    cache.entries[cache.cursor] = target
+    cache.cursor = (cache.cursor + 1) % REPLAY_CACHE_CAPACITY
+    if cache.count < REPLAY_CACHE_CAPACITY {
+        cache.count += 1
+    }
+    true
+}
+
 /// Controls whether `serve_listeners` runs the background idle pool pre-warmer fiber.
 @derive(Copy, Eq, Show)
 pub enum PrewarmMode {
@@ -118,11 +205,7 @@ pub fn format_startup_banner(
         out.push_str(link)
         out.push_str("\n  SOCKS5 link   : ")
         out.push_str(socks_link)
-        out.push_str(" (Mini Apps + MTProto)\n  Mini Apps PAC : http://")
-        out.push_str(freetg.config.get_link_host(cfg.host))
-        out.push_str(":")
-        out.push_u64(port.to_u64())
-        out.push_str("/freetg-proxy.pac\n")
+        out.push_str(" (Mini Apps + MTProto)\n  Mini Apps PAC : tokenized local PAC (auto-registered on Windows)\n")
     }
     out.push_str("================================================================\n")
     out.to_str() ?? ""
@@ -484,14 +567,16 @@ priv fn read_initial_client_frame(
     .Mtproto { handshake: hs_arr }
 }
 
-/// Handles one accepted local client socket: auto-detects RFC 1928 SOCKS5 (Telegram Mini Apps +
-/// MTProto) vs 64-byte MTProto `dd`-secret obfs2 handshake and dispatches accordingly.
+/// Handles one accepted client socket: auto-detects RFC 1928 SOCKS5 / HTTP CONNECT+PAC
+/// (loopback peers only) vs 64-byte MTProto `dd`-secret obfs2 handshake (with replay protection)
+/// and dispatches accordingly.
 pub fn handle_client_socket(
     move client_fd: std.os.Fd,
     secret: [u8; 16],
     pool: freetg.carousel.DcCarouselPool,
     stats: Shared<Mutex<ServerStats>>,
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer, freetg.crypto.Aes256CtrAccel } {
+    replay_cache: Shared<Mutex<HandshakeReplayCache>>,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer, freetg.crypto.Aes256CtrAccel, PeerLoopbackCheck } {
     let verbose = pool.config().verbose
     Shared.with_mutex(stats) { mut st =>
         st.connections_total += 1
@@ -503,6 +588,7 @@ pub fn handle_client_socket(
         }
     }
 
+    let is_loopback = PeerLoopbackCheck.is_loopback_peer(client_fd)
     let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).is_ok()
     match read_initial_client_frame(client_fd, HANDSHAKE_TIMEOUT_NS) {
         .Closed => {
@@ -511,10 +597,22 @@ pub fn handle_client_socket(
             return
         }
         .Http { initial } => {
+            if !is_loopback {
+                Shared.with_mutex(stats) { mut st => st.connections_bad += 1 }
+                if verbose { std.sys.Stdio.eprintln("[session] non-loopback HTTP/PAC request rejected") }
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
             handle_http_proxy_session(move client_fd, initial.view_of(), pool)
             return
         }
         .Socks5 { greeting } => {
+            if !is_loopback {
+                Shared.with_mutex(stats) { mut st => st.connections_bad += 1 }
+                if verbose { std.sys.Stdio.eprintln("[session] non-loopback SOCKS5 request rejected") }
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
             handle_socks5_session(move client_fd, greeting.view_of(), pool)
             return
         }
@@ -522,6 +620,18 @@ pub fn handle_client_socket(
             let .Some(hs) = freetg.crypto.try_handshake(hs_arr, secret) else {
                 Shared.with_mutex(stats) { mut st => st.connections_bad += 1 }
                 if verbose { std.sys.Stdio.eprintln("[session] bad MTProto handshake rejected") }
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            let nonce = extract_handshake_nonce(hs_arr)
+            let fresh = Shared.with_mutex(replay_cache) { mut rc =>
+                rc.check_and_insert(nonce)
+            }
+            if !fresh {
+                hs.decryptor.wipe()
+                hs.encryptor.wipe()
+                Shared.with_mutex(stats) { mut st => st.connections_bad += 1 }
+                if verbose { std.sys.Stdio.eprintln("[session] replayed MTProto handshake nonce rejected") }
                 std.sys.Net.close_quiet(move client_fd)
                 return
             }
@@ -589,13 +699,14 @@ priv fn run_client_worker(
     jobs_ch: std.sync.Channel<ClientJob>,
     secret: [u8; 16],
     stats: Shared<Mutex<ServerStats>>,
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer, freetg.crypto.Aes256CtrAccel } {
+    replay_cache: Shared<Mutex<HandshakeReplayCache>>,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer, freetg.crypto.Aes256CtrAccel, PeerLoopbackCheck } {
     loop {
         match (try jobs_ch.recv()) {
             .Ok(job) => {
                 let ClientJob { client_fd, pool } = job
                 defer freetg.carousel.DcCarouselPool.release(move pool)
-                handle_client_socket(move client_fd, secret, pool, stats)
+                handle_client_socket(move client_fd, secret, pool, stats, replay_cache)
             }
             .Err(_) => return,
         }
@@ -1189,7 +1300,7 @@ pub fn serve_listeners(
     control_mode: ControlMode,
     stdout_lock: Shared<Mutex<()>>,
     file_log: Shared<Mutex<Option<freetg.config.RotatingFileLog>>>,
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer, freetg.crypto.Aes256CtrAccel } {
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer, freetg.crypto.Aes256CtrAccel, PeerLoopbackCheck } {
     defer Vec.drain_with(move listeners) { move fd => std.sys.Net.close_quiet(move fd) }
     let workers = if worker_count == 0 {
         1
@@ -1241,6 +1352,8 @@ pub fn serve_listeners(
 
     let stats_handle = Shared.share(stats)
     defer Shared.release_mutex(move stats_handle)
+    let replay_cache = Shared.new_mutex(HandshakeReplayCache.new())
+    defer Shared.release_mutex(move replay_cache)
     let ipc_stats_handle = Shared.share(stats)
     defer Shared.release_mutex(move ipc_stats_handle)
     let prewarm_stop_flag = Shared.share(stop_flag)
@@ -1256,7 +1369,7 @@ pub fn serve_listeners(
     scope {
         let worker_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0u64..workers {
-            let t = fork { run_client_worker(jobs_ch, secret, stats_handle) }
+            let t = fork { run_client_worker(jobs_ch, secret, stats_handle, replay_cache) }
             Vec.push_linear(mut worker_tasks, move t)
         }
         let prewarm_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()

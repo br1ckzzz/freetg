@@ -10,6 +10,29 @@ priv layer AwsLcAesAccel: freetg.crypto.Aes256CtrAccel needs { freetg_awslc.Sys 
     }
 }
 
+/// Native OS peer loopback check backed by `getpeername` in `freetg_awslc_shim.c`.
+priv layer AwsLcPeerLoopbackCheck: freetg.proxy.PeerLoopbackCheck needs { freetg_awslc.Sys, std.sys.Net } {
+    fn is_loopback_peer(fd: std.os.Fd) -> bool {
+        let bfd = std.os.Fd.borrow(fd)
+        if std.sys.Net.native_fd_borrowed(bfd).is_none() {
+            return false
+        }
+        if std.os.target() is .Windows {
+            let res = std.os.with_win32_socket(bfd) { sock =>
+                freetg_awslc.fd_is_loopback_peer(sock.to_i64())
+            }
+            res ?? false
+        } else {
+            let raw = bfd.raw_fd()
+            if raw < 0 {
+                false
+            } else {
+                freetg_awslc.fd_is_loopback_peer(raw.to_i64())
+            }
+        }
+    }
+}
+
 @derive(Eq, Show)
 priv enum SelftestError {
     CheckFailed { detail: str },
@@ -30,6 +53,7 @@ pub struct CliOptions {
     pub auto_port: bool = false
     pub extra_ports: Vec<u16>
     pub secret: str = freetg.crypto.DEFAULT_SECRET
+    pub secret_override: bool = false
     pub worker_domain: str = ""
     pub mode: str = "auto"
     pub bypass_mode: str = "auto"
@@ -270,6 +294,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliCommand fails { CliError } {
             if i + 1 >= args.len() { fail .MissingValue { flag: "--secret" } }
             i += 1
             opts.secret = args[i].clone()
+            opts.secret_override = true
         } else if arg == "--worker-domain" {
             if i + 1 >= args.len() { fail .MissingValue { flag: "--worker-domain" } }
             i += 1
@@ -351,7 +376,17 @@ pub fn parse_cli_args(args: Vec<str>) -> CliCommand fails { CliError } {
     .Serve { opts }
 }
 
-/// Resolves `CliOptions` (optionally backed by `config.json`) into a runtime `ProxyConfig`.
+priv fn env_freetg_secret() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("FREETG_SECRET") is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed.clone())
+        }
+    }
+    .None
+}
+
+/// Resolves `CliOptions` (optionally backed by `config.json` and `FREETG_SECRET`) into a runtime `ProxyConfig`.
 pub fn resolve_proxy_config(
     opts: CliOptions,
 ) -> (freetg.config.ProxyConfig, freetg.config.AppConfig, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } fails { freetg.config.ConfigError } {
@@ -367,6 +402,11 @@ pub fn resolve_proxy_config(
 
     if opts.use_config {
         let saved = freetg.config.load_config_at(cfg_path)
+        if opts.secret_override {
+            saved.secret = opts.secret.clone()
+        } else if env_freetg_secret() is .Some(env_sec) {
+            saved.secret = env_sec
+        }
         let proxy = freetg.config.to_proxy_config(saved, opts.stats_interval_secs)?
         if opts.auto_port && !proxy.ports.is_empty() && !freetg.config.is_port_available(proxy.host, proxy.ports[0]) {
             proxy.ports[0] = freetg.config.find_free_port(proxy.host)
@@ -394,6 +434,14 @@ pub fn resolve_proxy_config(
         return (proxy, saved, cfg_path)
     }
 
+    let effective_secret = if opts.secret_override {
+        opts.secret.clone()
+    } else if env_freetg_secret() is .Some(env_sec) {
+        env_sec
+    } else {
+        opts.secret.clone()
+    }
+
     let primary_port = if opts.auto_port && !freetg.config.is_port_available(opts.host, opts.port) {
         freetg.config.find_free_port(opts.host)
     } else {
@@ -418,7 +466,7 @@ pub fn resolve_proxy_config(
     let app_cfg = freetg.config.AppConfig {
         host: opts.host.clone(),
         port: primary_port,
-        secret: opts.secret.clone(),
+        secret: effective_secret,
         worker_domain: freetg.carousel.sanitize_worker_domain(opts.worker_domain),
         mode: opts.mode.clone(),
         bypass_mode: effective_bypass_mode,
@@ -908,7 +956,7 @@ priv fn run_proxy_server(
     log_dir: Option<str>,
     log_max_mb: u64,
     auto_pac: bool,
-) needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, tls.Tls, freetg.crypto.Aes256CtrAccel, freetg_awslc.Sys } fails { freetg.transport.TransportError } {
+) needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, tls.Tls, freetg.crypto.Aes256CtrAccel, freetg.proxy.PeerLoopbackCheck, freetg_awslc.Sys } fails { freetg.transport.TransportError } {
     let secret = try { freetg.crypto.normalize_secret(cfg.secret_hex())? } catch {
         e => fail .Tls { detail: "invalid secret: $e" }
     }
@@ -931,14 +979,17 @@ priv fn run_proxy_server(
         bound_ports.push(bound)
     }
 
+    let pac_token = freetg.proxy.generate_pac_token()
+    pool.set_pac_token(pac_token)
+
     let pac_installed = false
-    if auto_pac && !bound_ports.is_empty() {
-        let pac_url = "http://127.0.0.1:${bound_ports[0]}/freetg-proxy.pac"
+    if auto_pac && !bound_ports.is_empty() && freetg.proxy.is_valid_pac_token(pac_token) {
+        let pac_url = "http://127.0.0.1:${bound_ports[0]}/freetg-$pac_token.pac"
         let allow_replace = false
         if freetg_awslc.win_pac_get_current() is .Some(prev_url) {
-            let p_low = std.text.ascii_lower_str(prev_url.trim())
-            let is_own = p_low.starts_with("http://127.0.0.1:") && p_low.ends_with("/freetg-proxy.pac")
-            if !p_low.is_empty() && !is_own {
+            let p_trim = prev_url.trim()
+            let is_own = freetg.proxy.is_freetg_loopback_pac_url(p_trim)
+            if !p_trim.is_empty() && !is_own {
                 if freetg.proxy.fetch_local_http_pac(prev_url) is .Some(prev_js) {
                     pool.set_pac_chain(prev_js)
                     allow_replace = true
@@ -1072,7 +1123,7 @@ Proxy flags:
   --port <port>            Primary listen port (default: 1080)
   --auto-port              Pick a free port automatically if --port is occupied
   --extra-port <port>      Additional listen port (repeatable)
-  --secret <hex>           32-char hex MTProto secret (or 34-char starting with dd)
+  --secret <hex>           32-char hex MTProto secret (or 34-char starting with dd; also reads FREETG_SECRET env)
   --worker-domain <dom>    Optional Cloudflare Worker domain(s)
   --mode auto|v1|v2        Worker protocol mode (default: auto)
   --bypass-mode <mode>     auto | port80 | windivert | windivert1 | tls_frag | tls_record_split | tls_multi_cut | direct (default: auto)
@@ -1134,7 +1185,7 @@ pub fn main() -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         }
         .ProbeWs { ip, port, host, frag_tls, frag_strategy } => {
             let use_tls = port != 80
-            let ok = provide { std.tasks.PoolTasks, freetg_awslc.Sys, freetg_awslc.TlsLive, AwsLcAesAccel } {
+            let ok = provide { std.tasks.PoolTasks, freetg_awslc.Sys, freetg_awslc.TlsLive, AwsLcAesAccel, AwsLcPeerLoopbackCheck } {
                 try {
                     probe_ws_endpoint(ip, port, host, use_tls, frag_tls, frag_strategy)?
                     true
@@ -1217,7 +1268,7 @@ pub fn main() -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio,
             }
             let cache_path = freetg.config.carousel_cache_path(cfg_dir)
 
-            let ok = provide { std.tasks.PoolTasks, freetg_awslc.Sys, freetg_awslc.TlsLive, AwsLcAesAccel } {
+            let ok = provide { std.tasks.PoolTasks, freetg_awslc.Sys, freetg_awslc.TlsLive, AwsLcAesAccel, AwsLcPeerLoopbackCheck } {
                 try {
                     run_proxy_server(
                         proxy_cfg,

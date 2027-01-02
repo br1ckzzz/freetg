@@ -1619,39 +1619,185 @@ int32_t freetg_aes256_ctr_xor_blocks(const uint8_t *key, uint8_t *counter,
     return 0;
 }
 
-/* ---- Part C: Zero-admin Windows HKCU AutoConfigURL (proxy.pac) helper ---- */
+/* ---- Part C: Peer loopback check & zero-admin Windows HKCU AutoConfigURL (proxy.pac) helper ---- */
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <wininet.h>
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#endif
+
+static int is_loopback_sockaddr(const struct sockaddr_storage *ss, size_t slen) {
+    if (ss->ss_family == AF_INET) {
+        if (slen < sizeof(struct sockaddr_in)) {
+            return 0;
+        }
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)ss;
+        const uint8_t *b = (const uint8_t *)&sin->sin_addr;
+        return (b[0] == 127u) ? 1 : 0;
+    }
+    if (ss->ss_family == AF_INET6) {
+        if (slen < sizeof(struct sockaddr_in6)) {
+            return 0;
+        }
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ss;
+        const uint8_t *b = (const uint8_t *)&sin6->sin6_addr;
+        int is_v6_loopback = 1;
+        for (size_t i = 0u; i < 15u; i++) {
+            if (b[i] != 0u) {
+                is_v6_loopback = 0;
+                break;
+            }
+        }
+        if (is_v6_loopback && b[15] == 1u) {
+            return 1;
+        }
+        int is_v4_mapped = 1;
+        for (size_t i = 0u; i < 10u; i++) {
+            if (b[i] != 0u) {
+                is_v4_mapped = 0;
+                break;
+            }
+        }
+        if (is_v4_mapped && b[10] == 0xffu && b[11] == 0xffu && b[12] == 127u) {
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+int32_t freetg_fd_is_loopback_peer(int64_t fd) {
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+#ifdef _WIN32
+    SOCKET sock = (SOCKET)(uint64_t)fd;
+    if (sock == INVALID_SOCKET) {
+        return 0;
+    }
+    int slen = (int)sizeof(ss);
+    if (getpeername(sock, (struct sockaddr *)&ss, &slen) != 0 || slen <= 0) {
+        return 0;
+    }
+    return is_loopback_sockaddr(&ss, (size_t)slen);
+#else
+    if (fd < 0 || fd > (int64_t)INT_MAX) {
+        return 0;
+    }
+    socklen_t slen = (socklen_t)sizeof(ss);
+    if (getpeername((int)fd, (struct sockaddr *)&ss, &slen) != 0) {
+        return 0;
+    }
+    return is_loopback_sockaddr(&ss, (size_t)slen);
+#endif
+}
+
+static int is_lower_hex_u8(uint8_t c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+static int is_valid_loopback_pac_ascii(const uint8_t *url, size_t len) {
+    static const char kPrefix[] = "http://127.0.0.1:";
+    static const char kMid[] = "/freetg-";
+    static const char kSuffix[] = ".pac";
+    const size_t plen = sizeof(kPrefix) - 1u;
+    const size_t mlen = sizeof(kMid) - 1u;
+    const size_t slen = sizeof(kSuffix) - 1u;
+    if (url == NULL || len <= plen + mlen + slen || len >= 128u) {
+        return 0;
+    }
+    if (memcmp(url, kPrefix, plen) != 0) {
+        return 0;
+    }
+    size_t pos = plen;
+    uint32_t port = 0u;
+    size_t port_digits = 0u;
+    while (pos < len && url[pos] >= '0' && url[pos] <= '9') {
+        if (port_digits == 0u && url[pos] == '0') {
+            return 0;
+        }
+        port = port * 10u + (uint32_t)(url[pos] - '0');
+        port_digits++;
+        pos++;
+        if (port_digits > 5u || port > 65535u) {
+            return 0;
+        }
+    }
+    if (port_digits == 0u || port == 0u) {
+        return 0;
+    }
+    if (len - pos < mlen + slen) {
+        return 0;
+    }
+    if (memcmp(url + pos, kMid, mlen) != 0) {
+        return 0;
+    }
+    pos += mlen;
+    if (memcmp(url + len - slen, kSuffix, slen) != 0) {
+        return 0;
+    }
+    size_t tok_len = (len - slen) - pos;
+    if (tok_len == 5u && memcmp(url + pos, "proxy", 5u) == 0) {
+        return 1;
+    }
+    if (tok_len < 8u || tok_len > 32u) {
+        return 0;
+    }
+    for (size_t i = 0u; i < tok_len; i++) {
+        if (!is_lower_hex_u8(url[pos + i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int32_t freetg_is_valid_loopback_pac_url(const uint8_t *url, size_t len) {
+    return is_valid_loopback_pac_ascii(url, len);
+}
+
+#ifdef _WIN32
+#define FREETG_PAC_URL_CAP 2084u
 
 static const wchar_t kInternetSettingsKey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 static const wchar_t kAutoConfigUrlValue[] = L"AutoConfigURL";
-static const wchar_t kLoopbackPacPrefix[] = L"http://127.0.0.1:";
-static const wchar_t kPacSuffix[] = L"/freetg-proxy.pac";
+static const wchar_t kPrevAutoConfigUrlValue[] = L"FreeTGPrevAutoConfigURL";
 
-static wchar_t g_installed_pac_url[160];
-static wchar_t g_prev_pac_url[256];
+static wchar_t g_installed_pac_url[FREETG_PAC_URL_CAP];
+static wchar_t g_prev_pac_url[FREETG_PAC_URL_CAP];
 static int g_has_prev_pac = 0;
 static int g_pac_installed = 0;
 static int g_pac_atexit_registered = 0;
 
-static int wstr_starts_with(const wchar_t *s, const wchar_t *prefix) {
-    size_t plen = wcslen(prefix);
-    return wcsncmp(s, prefix, plen) == 0;
-}
-
-static int wstr_ends_with(const wchar_t *s, const wchar_t *suffix) {
-    size_t slen = wcslen(s);
-    size_t xlen = wcslen(suffix);
-    if (slen < xlen) {
+static int is_freetg_loopback_pac_wstr(const wchar_t *s) {
+    if (s == NULL) {
         return 0;
     }
-    return wcscmp(s + (slen - xlen), suffix) == 0;
+    size_t wlen = wcslen(s);
+    if (wlen == 0u || wlen >= 128u) {
+        return 0;
+    }
+    uint8_t ascii[128];
+    for (size_t i = 0u; i < wlen; i++) {
+        wchar_t wc = s[i];
+        if (wc < 0x20 || wc > 0x7e) {
+            return 0;
+        }
+        /* Normalize scheme prefix case (`HTTP://` -> `http://`) while keeping token strict. */
+        if (i < 4u && wc >= L'A' && wc <= L'Z') {
+            wc = (wchar_t)(wc - L'A' + L'a');
+        }
+        ascii[i] = (uint8_t)wc;
+    }
+    return is_valid_loopback_pac_ascii(ascii, wlen);
 }
 
 static void notify_wininet_proxy_changed(void) {
@@ -1659,22 +1805,30 @@ static void notify_wininet_proxy_changed(void) {
     (void)InternetSetOptionW(NULL, INTERNET_OPTION_REFRESH, NULL, 0);
 }
 
-static int is_valid_loopback_pac_ascii(const uint8_t *url, size_t len) {
-    static const char kPrefix[] = "http://127.0.0.1:";
-    static const char kSuffix[] = "/freetg-proxy.pac";
-    size_t plen = sizeof(kPrefix) - 1u;
-    size_t slen = sizeof(kSuffix) - 1u;
-    if (url == NULL || len <= plen + slen || len >= 128u) {
+static int query_reg_wstr(HKEY hkey, const wchar_t *value_name,
+                          wchar_t *out, size_t out_cap, int *out_too_large) {
+    if (out_too_large != NULL) {
+        *out_too_large = 0;
+    }
+    if (out == NULL || out_cap == 0u) {
         return 0;
     }
-    if (memcmp(url, kPrefix, plen) != 0 || memcmp(url + len - slen, kSuffix, slen) != 0) {
-        return 0;
-    }
-    for (size_t i = plen; i < len - slen; i++) {
-        if (url[i] < '0' || url[i] > '9') {
-            return 0;
+    out[0] = L'\0';
+    DWORD cb = (DWORD)(out_cap * sizeof(wchar_t));
+    DWORD type = 0;
+    LONG rc = RegQueryValueExW(hkey, value_name, NULL, &type, (LPBYTE)out, &cb);
+    if (rc == ERROR_MORE_DATA) {
+        out[0] = L'\0';
+        if (out_too_large != NULL) {
+            *out_too_large = 1;
         }
+        return 0;
     }
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
+        out[0] = L'\0';
+        return 0;
+    }
+    out[out_cap - 1u] = L'\0';
     return 1;
 }
 
@@ -1687,14 +1841,10 @@ int32_t freetg_win_pac_get_current(uint8_t *out, size_t cap) {
                       KEY_QUERY_VALUE, &hkey) != ERROR_SUCCESS) {
         return 0;
     }
-    wchar_t current[256];
-    DWORD cb = (DWORD)sizeof(current);
-    DWORD type = 0;
+    wchar_t current[FREETG_PAC_URL_CAP];
+    int too_large = 0;
     int32_t written = 0;
-    if (RegQueryValueExW(hkey, kAutoConfigUrlValue, NULL, &type,
-                         (LPBYTE)current, &cb) == ERROR_SUCCESS &&
-        (type == REG_SZ || type == REG_EXPAND_SZ)) {
-        current[255] = L'\0';
+    if (query_reg_wstr(hkey, kAutoConfigUrlValue, current, FREETG_PAC_URL_CAP, &too_large)) {
         size_t wlen = wcslen(current);
         int needed = WideCharToMultiByte(CP_UTF8, 0, current, (int)wlen, NULL, 0, NULL, NULL);
         if (needed > 0 && (size_t)needed <= cap) {
@@ -1718,23 +1868,34 @@ int32_t freetg_win_pac_restore(void) {
         g_prev_pac_url[0] = L'\0';
         return 0;
     }
-    wchar_t current[256];
-    DWORD cb = (DWORD)sizeof(current);
-    DWORD type = 0;
+    wchar_t current[FREETG_PAC_URL_CAP];
+    wchar_t prev_reg[FREETG_PAC_URL_CAP];
+    int too_large = 0;
     int changed = 0;
-    if (RegQueryValueExW(hkey, kAutoConfigUrlValue, NULL, &type,
-                         (LPBYTE)current, &cb) == ERROR_SUCCESS &&
-        (type == REG_SZ || type == REG_EXPAND_SZ)) {
-        current[255] = L'\0';
+    int was_ours = 0;
+    if (query_reg_wstr(hkey, kAutoConfigUrlValue, current, FREETG_PAC_URL_CAP, &too_large)) {
         int matches_ours = (g_pac_installed && g_installed_pac_url[0] != L'\0' &&
                             wcscmp(current, g_installed_pac_url) == 0);
-        int is_freetg_loopback = (wstr_starts_with(current, kLoopbackPacPrefix) &&
-                                  wstr_ends_with(current, kPacSuffix));
+        int is_freetg_loopback = is_freetg_loopback_pac_wstr(current);
         if (matches_ours || is_freetg_loopback) {
-            if (g_has_prev_pac && g_prev_pac_url[0] != L'\0') {
-                DWORD bytes = (DWORD)((wcslen(g_prev_pac_url) + 1u) * sizeof(wchar_t));
+            was_ours = 1;
+            const wchar_t *restore_src = NULL;
+            if (g_has_prev_pac && g_prev_pac_url[0] != L'\0' &&
+                !is_freetg_loopback_pac_wstr(g_prev_pac_url)) {
+                restore_src = g_prev_pac_url;
+            } else {
+                int prev_too_large = 0;
+                if (query_reg_wstr(hkey, kPrevAutoConfigUrlValue, prev_reg,
+                                   FREETG_PAC_URL_CAP, &prev_too_large) &&
+                    prev_reg[0] != L'\0' &&
+                    !is_freetg_loopback_pac_wstr(prev_reg)) {
+                    restore_src = prev_reg;
+                }
+            }
+            if (restore_src != NULL) {
+                DWORD bytes = (DWORD)((wcslen(restore_src) + 1u) * sizeof(wchar_t));
                 if (RegSetValueExW(hkey, kAutoConfigUrlValue, 0, REG_SZ,
-                                   (const BYTE *)g_prev_pac_url, bytes) == ERROR_SUCCESS) {
+                                   (const BYTE *)restore_src, bytes) == ERROR_SUCCESS) {
                     changed = 1;
                 }
             } else {
@@ -1743,6 +1904,9 @@ int32_t freetg_win_pac_restore(void) {
                 }
             }
         }
+    }
+    if (was_ours || g_pac_installed || g_has_prev_pac) {
+        (void)RegDeleteValueW(hkey, kPrevAutoConfigUrlValue);
     }
     (void)RegCloseKey(hkey);
     g_pac_installed = 0;
@@ -1762,10 +1926,10 @@ static void freetg_win_pac_atexit(void) {
 }
 
 int32_t freetg_win_pac_install(const uint8_t *url, size_t len, int32_t allow_replace) {
-    if (!is_valid_loopback_pac_ascii(url, len)) {
+    if (!is_valid_loopback_pac_ascii(url, len) || len >= FREETG_PAC_URL_CAP) {
         return -1;
     }
-    wchar_t wurl[160];
+    wchar_t wurl[FREETG_PAC_URL_CAP];
     for (size_t i = 0u; i < len; i++) {
         wurl[i] = (wchar_t)url[i];
     }
@@ -1778,28 +1942,47 @@ int32_t freetg_win_pac_install(const uint8_t *url, size_t len, int32_t allow_rep
         return -1;
     }
 
-    wchar_t existing[256];
-    DWORD cb = (DWORD)sizeof(existing);
-    DWORD type = 0;
+    wchar_t existing[FREETG_PAC_URL_CAP];
+    wchar_t saved_prev[FREETG_PAC_URL_CAP];
+    int existing_too_large = 0;
     g_has_prev_pac = 0;
     g_prev_pac_url[0] = L'\0';
-    if (RegQueryValueExW(hkey, kAutoConfigUrlValue, NULL, &type,
-                         (LPBYTE)existing, &cb) == ERROR_SUCCESS &&
-        (type == REG_SZ || type == REG_EXPAND_SZ)) {
-        existing[255] = L'\0';
-        int is_ours = (wstr_starts_with(existing, kLoopbackPacPrefix) &&
-                       wstr_ends_with(existing, kPacSuffix));
+    if (query_reg_wstr(hkey, kAutoConfigUrlValue, existing, FREETG_PAC_URL_CAP, &existing_too_large)) {
+        int is_ours = is_freetg_loopback_pac_wstr(existing);
         if (existing[0] != L'\0' && !is_ours) {
             if (!allow_replace) {
                 (void)RegCloseKey(hkey);
                 return 2; /* Preserve user's existing non-FreeTG PAC */
             }
             size_t elen = wcslen(existing);
-            if (elen < 255u) {
+            if (elen < FREETG_PAC_URL_CAP) {
                 memcpy(g_prev_pac_url, existing, (elen + 1u) * sizeof(wchar_t));
                 g_has_prev_pac = 1;
+                DWORD prev_bytes = (DWORD)((elen + 1u) * sizeof(wchar_t));
+                (void)RegSetValueExW(hkey, kPrevAutoConfigUrlValue, 0, REG_SZ,
+                                     (const BYTE *)existing, prev_bytes);
             }
+        } else if (is_ours) {
+            /* Crash recovery: preserve existing FreeTGPrevAutoConfigURL without overwriting it. */
+            int prev_too_large = 0;
+            if (query_reg_wstr(hkey, kPrevAutoConfigUrlValue, saved_prev,
+                               FREETG_PAC_URL_CAP, &prev_too_large) &&
+                saved_prev[0] != L'\0' &&
+                !is_freetg_loopback_pac_wstr(saved_prev)) {
+                size_t slen = wcslen(saved_prev);
+                if (slen < FREETG_PAC_URL_CAP) {
+                    memcpy(g_prev_pac_url, saved_prev, (slen + 1u) * sizeof(wchar_t));
+                    g_has_prev_pac = 1;
+                }
+            }
+        } else {
+            (void)RegDeleteValueW(hkey, kPrevAutoConfigUrlValue);
         }
+    } else if (existing_too_large) {
+        (void)RegCloseKey(hkey);
+        return 2; /* Existing AutoConfigURL exceeds 2084 chars: never clobber */
+    } else {
+        (void)RegDeleteValueW(hkey, kPrevAutoConfigUrlValue);
     }
 
     DWORD bytes = (DWORD)((len + 1u) * sizeof(wchar_t));

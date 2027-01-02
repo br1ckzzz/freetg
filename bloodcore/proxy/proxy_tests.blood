@@ -190,6 +190,7 @@ test "proxy_e2e_tcp_mtproto_streaming_roundtrip_and_bad_handshake" {
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
         freetg.crypto.Aes256CtrAccel.Software,
+        PeerLoopbackCheck.AssumeLoopback,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(42)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -832,6 +833,7 @@ test "proxy_background_prewarmer_populates_idle_pool" {
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
         freetg.crypto.Aes256CtrAccel.Software,
+        PeerLoopbackCheck.AssumeLoopback,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(55)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -1020,6 +1022,7 @@ test "proxy_poll_accept_loop_multi_listener_and_stop_flag" {
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
         freetg.crypto.Aes256CtrAccel.Software,
+        PeerLoopbackCheck.AssumeLoopback,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(61)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -1135,6 +1138,7 @@ test "proxy_poll_open_failure_falls_back_cleanly" {
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
         freetg.crypto.Aes256CtrAccel.Software,
+        PeerLoopbackCheck.AssumeLoopback,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(62)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -1255,6 +1259,7 @@ test "proxy_connections_dropped_accounting_and_stats_format" {
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
         freetg.crypto.Aes256CtrAccel.Software,
+        PeerLoopbackCheck.AssumeLoopback,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(63)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -1361,6 +1366,7 @@ test "proxy_prewarmer_uses_prewarm_targets_skips_full_buckets" {
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
         freetg.crypto.Aes256CtrAccel.Software,
+        PeerLoopbackCheck.AssumeLoopback,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(64)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -2795,6 +2801,7 @@ test "proxy_serve_listeners_control_stdio_and_rotating_proxy_log_in_simhost" {
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
         freetg.crypto.Aes256CtrAccel.Software,
+        PeerLoopbackCheck.AssumeLoopback,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(702)
         let raw_secret = "0123456789abcdef0123456789abcdef"
@@ -3069,6 +3076,7 @@ test "socks5_dual_protocol_server_routes_tg_dc_direct_tcp_and_0x05_mtproto" {
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
         freetg.crypto.Aes256CtrAccel.Software,
+        PeerLoopbackCheck.AssumeLoopback,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(707)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
@@ -3087,8 +3095,8 @@ test "socks5_dual_protocol_server_routes_tg_dc_direct_tcp_and_0x05_mtproto" {
             send_fd_chan(srv_ch, move up_s)
         }
 
-        // Bind mock Mini-App backend listener on 127.0.0.1:<mini_port> and map via Memory DNS.
-        let (mini_lfd, mini_port) = bind_listener_with_retry("127.0.0.1", 0)?
+        // Bind mock Mini-App backend listener on a public-routable IP in SimNet and map via Memory DNS.
+        let (mini_lfd, mini_port) = bind_listener_with_retry("93.184.216.34", 0)?
         let mini_lch = std.sync.Channel.new<std.os.Fd>(1)
         defer std.sync.Channel.close_drain(move mini_lch) { move f => std.sys.Net.close_quiet(move f) }
         match mini_lch.try_send(move mini_lfd) {
@@ -3125,7 +3133,7 @@ test "socks5_dual_protocol_server_routes_tg_dc_direct_tcp_and_0x05_mtproto" {
             std.sys.Dns.Memory,
             ChannelUpstreamDialer(up_ch, 5, counters),
         } {
-            std.sys.DnsTable.set("miniapp.example.test", ["127.0.0.1"])
+            std.sys.DnsTable.set("miniapp.example.test", ["93.184.216.34"])
 
             let pool_srv = freetg.carousel.DcCarouselPool.share(pool)
             let pool_box = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
@@ -3364,7 +3372,8 @@ test "http_pac_script_and_connect_tunnel_in_simhost" {
     assert pac.contains("FindProxyForURL")
     assert pac.contains("telegram.org")
     assert pac.contains("149.154.167.99")
-    assert pac.contains("PROXY 127.0.0.1:1080; SOCKS5 127.0.0.1:1080; DIRECT")
+    assert pac.contains("return \"PROXY 127.0.0.1:1080\";")
+    assert !pac.contains("; DIRECT")
     assert pac.contains("return \"DIRECT\";")
 
     let chained = format_pac_script_with_chain(
@@ -3372,9 +3381,12 @@ test "http_pac_script_and_connect_tunnel_in_simhost" {
         1080,
         "function FindProxyForURL(u, h) { return 'PROXY 127.0.0.1:18080'; }",
     )
+    assert chained.starts_with("var FindProxyForURL = (function()")
+    assert !chained.starts_with("var __freetg_prev")
     assert chained.contains("__freetg_prev")
     assert chained.contains("PROXY 127.0.0.1:18080")
-    assert chained.contains("PROXY 127.0.0.1:1080; SOCKS5 127.0.0.1:1080; DIRECT")
+    assert chained.contains("return \"PROXY 127.0.0.1:1080\";")
+    assert !chained.contains("; DIRECT")
     assert chained.contains("return __freetg_prev(url, host);")
 
     provide {
@@ -3387,14 +3399,16 @@ test "http_pac_script_and_connect_tunnel_in_simhost" {
         std.tasks.Tasks.Deterministic,
         tls.Disabled,
         freetg.crypto.Aes256CtrAccel.Software,
+        PeerLoopbackCheck.AssumeLoopback,
     } { provide { std.tasks.SimClock } {
         std.sim.Env.seed(808)
         let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
 
-        let (mini_lfd, mini_port) = bind_listener_with_retry("127.0.0.1", 0)?
-        let mini_lch = std.sync.Channel.new<std.os.Fd>(1)
-        defer std.sync.Channel.close_drain(move mini_lch) { move f => std.sys.Net.close_quiet(move f) }
-        match mini_lch.try_send(move mini_lfd) {
+        // Bind mock Telegram Web gateway on 149.154.167.220:443 in SimNet.
+        let (tg_lfd, _) = bind_listener_with_retry(TG_WEB_GATEWAY_IP, 443)?
+        let tg_lch = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move tg_lch) { move f => std.sys.Net.close_quiet(move f) }
+        match tg_lch.try_send(move tg_lfd) {
             .Ok(_) => {}
             .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
         }
@@ -3406,6 +3420,10 @@ test "http_pac_script_and_connect_tunnel_in_simhost" {
         let roots = Shared.new(tls.TrustStore.new())
         let pool = freetg.carousel.DcCarouselPool.new(freetg.carousel.CarouselConfig { pool_size: 0 }, move roots)
         defer freetg.carousel.DcCarouselPool.close(move pool)
+        let pac_tok = generate_pac_token()
+        assert is_valid_pac_token(pac_tok)
+        pool.set_pac_token(pac_tok)
+
         let stats = Shared.new_mutex(ServerStats {})
         defer Shared.release_mutex(move stats)
         let stop_flag = Shared.new_atomic(false)
@@ -3416,17 +3434,17 @@ test "http_pac_script_and_connect_tunnel_in_simhost" {
         defer std.sync.Channel.close_drain(move up_ch) { move s => staged_close(move s) }
 
         let got_pac = std.sync.Atomic.new(false)
+        let old_alias_404 = std.sync.Atomic.new(false)
         let got_connect = std.sync.Atomic.new(false)
-        let got_mini_hello = std.sync.Atomic.new(false)
-        let mini_stop = std.sync.Atomic.new(false)
+        let disallowed_connect_403 = std.sync.Atomic.new(false)
+        let got_tg_hello = std.sync.Atomic.new(false)
+        let tg_stop = std.sync.Atomic.new(false)
 
         provide {
             std.sys.Stdio.Null,
             std.sys.Dns.Memory,
             ChannelUpstreamDialer(up_ch, 5, counters),
         } {
-            std.sys.DnsTable.set("miniapp.example.test", ["127.0.0.1"])
-
             let pool_srv = freetg.carousel.DcCarouselPool.share(pool)
             let pool_box = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
             defer std.sync.Channel.close_drain(move pool_box) { move p => freetg.carousel.DcCarouselPool.release(move p) }
@@ -3443,7 +3461,7 @@ test "http_pac_script_and_connect_tunnel_in_simhost" {
 
             let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", bound_port)?
             scope {
-                let t_mini = fork { run_mock_miniapp_echo_server(mini_lch, mini_stop, got_mini_hello) }
+                let t_tg = fork { run_mock_miniapp_echo_server(tg_lch, tg_stop, got_tg_hello) }
                 let t_srv = fork {
                     if (try l_box.recv()) is .Ok(ls) {
                         if (try pool_box.recv()) is .Ok(p) {
@@ -3452,18 +3470,19 @@ test "http_pac_script_and_connect_tunnel_in_simhost" {
                             defer Shared.release_mutex(move out_lock)
                             let flog = Shared.new_mutex(Option.None<freetg.config.RotatingFileLog>)
                             defer Shared.release_mutex(move flog)
-                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 2, 0, .Disabled, .Disabled, .Disabled, out_lock, flog)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 4, 4, 0, .Disabled, .Disabled, .Disabled, out_lock, flog)
                         } else {
                             Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
                         }
                     }
                 }
 
-                // Client 1: GET /proxy.pac returns valid PAC referencing bound_port
+                // Client 1: GET /freetg-<token>.pac with exact Host returns valid PAC + anti-XSSI headers
                 if (try std.sys.Net.connect(addr, .None)) is .Ok(c1) {
                     defer std.sys.Net.close_quiet(move c1)
                     let _ = (try std.sys.Net.set_nonblocking(c1, true)).is_ok()
-                    assert send_fd_all_nb(c1, b"GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                    let req = "GET /freetg-$pac_tok.pac HTTP/1.1\r\nHost: 127.0.0.1:$bound_port\r\n\r\n"
+                    assert send_fd_all_nb(c1, req)
                     let resp_buf = std.bytes.Bytes.with_capacity(1024)
                     let t_start = std.sys.Clock.now()
                     while std.sys.Clock.now() < t_start + 5_000_000_000 {
@@ -3479,17 +3498,43 @@ test "http_pac_script_and_connect_tunnel_in_simhost" {
                     let txt = std.text.from_utf8_lossy(resp_buf.view_of())
                     if txt.contains("200 OK")
                         && txt.contains("application/x-ns-proxy-autoconfig")
-                        && txt.contains("PROXY 127.0.0.1:$bound_port")
+                        && txt.contains("X-Content-Type-Options: nosniff")
+                        && txt.contains("Cross-Origin-Resource-Policy: same-origin")
+                        && txt.contains("Cache-Control: no-store")
+                        && txt.contains("return \"PROXY 127.0.0.1:$bound_port\";")
                     {
                         got_pac.store(true, .Release)
                     }
                 }
 
-                // Client 2: HTTP CONNECT miniapp.example.test:<mini_port> tunnels synthetic TLS ClientHello
+                // Client 2: legacy /proxy.pac alias is removed -> 404 Not Found
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c_old) {
+                    defer std.sys.Net.close_quiet(move c_old)
+                    let _ = (try std.sys.Net.set_nonblocking(c_old, true)).is_ok()
+                    let req = "GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1:$bound_port\r\n\r\n"
+                    assert send_fd_all_nb(c_old, req)
+                    let resp_buf = std.bytes.Bytes.with_capacity(256)
+                    let t_start = std.sys.Clock.now()
+                    while std.sys.Clock.now() < t_start + 5_000_000_000 {
+                        match (try std.sys.Net.recv_upto(c_old, mut resp_buf, 256)) {
+                            .Ok(0) => break,
+                            .Ok(_) => continue,
+                            .Err(e) => {
+                                if !(e.kind is .WouldBlock) { break }
+                                let _ = (try std.tasks.sleep(std.time.millis(2))).is_ok()
+                            }
+                        }
+                    }
+                    if std.text.from_utf8_lossy(resp_buf.view_of()).contains("404 Not Found") {
+                        old_alias_404.store(true, .Release)
+                    }
+                }
+
+                // Client 3: HTTP CONNECT telegram.org:443 tunnels to TG_WEB_GATEWAY_IP:443
                 if (try std.sys.Net.connect(addr, .None)) is .Ok(c2) {
                     defer std.sys.Net.close_quiet(move c2)
                     let _ = (try std.sys.Net.set_nonblocking(c2, true)).is_ok()
-                    let req = "CONNECT miniapp.example.test:$mini_port HTTP/1.1\r\nHost: miniapp.example.test:$mini_port\r\n\r\n"
+                    let req = "CONNECT telegram.org:443 HTTP/1.1\r\nHost: telegram.org:443\r\n\r\n"
                     assert send_fd_all_nb(c2, req)
                     if read_exact_timeout(c2, 39, 5_000_000_000) is .Some(hdr) {
                         let hdr_s = std.text.from_utf8_lossy(hdr.view_of())
@@ -3500,7 +3545,7 @@ test "http_pac_script_and_connect_tunnel_in_simhost" {
                         synth_ch.push_byte(0x01)
                         synth_ch.push_u16_be(43u16)
                         synth_ch.push_str("xxxx")
-                        synth_ch.push_str("miniapp.example.test")
+                        synth_ch.push_str("telegram.org")
                         while synth_ch.len() < 48 { synth_ch.push_byte(0x41) }
                         assert send_fd_all_nb(c2, synth_ch.view_of())
                         if read_exact_timeout(c2, 14, 5_000_000_000) is .Some(rep) {
@@ -3511,14 +3556,39 @@ test "http_pac_script_and_connect_tunnel_in_simhost" {
                     }
                 }
 
-                mini_stop.store(true, .Release)
+                // Client 4: HTTP CONNECT arbitrary non-TG host rejected with 403 Forbidden
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c3) {
+                    defer std.sys.Net.close_quiet(move c3)
+                    let _ = (try std.sys.Net.set_nonblocking(c3, true)).is_ok()
+                    let req = "CONNECT evil.example.com:443 HTTP/1.1\r\nHost: evil.example.com:443\r\n\r\n"
+                    assert send_fd_all_nb(c3, req)
+                    let resp_buf = std.bytes.Bytes.with_capacity(256)
+                    let t_start = std.sys.Clock.now()
+                    while std.sys.Clock.now() < t_start + 5_000_000_000 {
+                        match (try std.sys.Net.recv_upto(c3, mut resp_buf, 256)) {
+                            .Ok(0) => break,
+                            .Ok(_) => continue,
+                            .Err(e) => {
+                                if !(e.kind is .WouldBlock) { break }
+                                let _ = (try std.tasks.sleep(std.time.millis(2))).is_ok()
+                            }
+                        }
+                    }
+                    if std.text.from_utf8_lossy(resp_buf.view_of()).contains("403 Forbidden") {
+                        disallowed_connect_403.store(true, .Release)
+                    }
+                }
+
+                tg_stop.store(true, .Release)
                 std.tasks.Task.join_ok(move t_srv)
-                std.tasks.Task.join_ok(move t_mini)
+                std.tasks.Task.join_ok(move t_tg)
             }
         }
 
         assert got_pac.load(.Acquire)
+        assert old_alias_404.load(.Acquire)
         assert got_connect.load(.Acquire)
-        assert got_mini_hello.load(.Acquire)
+        assert disallowed_connect_403.load(.Acquire)
+        assert got_tg_hello.load(.Acquire)
     } }
 }

@@ -1,0 +1,706 @@
+/// Security regression tests for BloodCore:
+/// 1. Loopback-only peer gating for SOCKS5, HTTP CONNECT, and PAC
+/// 2. Anti-SSRF IPv4/IPv6 destination filtering on DirectTcp (literal + DNS)
+/// 3. HTTP CONNECT Telegram-only + port 443 allowlist & real DC IP dialing
+/// 4. Anti-XSSI PAC token matching, Host check, Origin/Referer/Sec-Fetch-* rejection, IIFE isolation
+/// 5. Secret-out-of-argv via `FREETG_SECRET` env var (with `--secret` precedence)
+/// 6. 512-entry fixed ring buffer MTProto handshake replay cache
+namespace freetg.tests
+
+priv fn send_all_nb(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let off: u64 = 0
+    while off < data.len() {
+        match (try std.sys.Net.send_from(fd, std.bytes.Bytes.from_vec(data.to_vec()), off)) {
+            .Ok(0) => return false,
+            .Ok(n) => off += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    return false
+                }
+                if (try std.tasks.sleep(std.time.millis(1))).is_err() {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn recv_exact_nb(
+    fd: std.os.Fd,
+    want: u64,
+    timeout_ns: u64,
+) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let t0 = std.sys.Clock.now()
+    while buf.len() < want {
+        match (try std.sys.Net.recv_upto(fd, mut buf, want - buf.len())) {
+            .Ok(0) => return .None,
+            .Ok(_) => continue,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    return .None
+                }
+                if std.sys.Clock.now() >= t0 + timeout_ns {
+                    return .None
+                }
+                if (try std.tasks.sleep(std.time.millis(2))).is_err() {
+                    return .None
+                }
+            }
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn recv_all_until_eof_nb(
+    fd: std.os.Fd,
+    timeout_ns: u64,
+) -> str needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let t0 = std.sys.Clock.now()
+    while std.sys.Clock.now() < t0 + timeout_ns {
+        match (try std.sys.Net.recv_upto(fd, mut buf, 1024)) {
+            .Ok(0) => break,
+            .Ok(_) => continue,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    break
+                }
+                if (try std.tasks.sleep(std.time.millis(2))).is_err() {
+                    break
+                }
+            }
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv layer NoopDialer: freetg.carousel.StreamDialer {
+    fn dial(
+        req: freetg.carousel.DialRequest,
+        roots: Shared<tls.TrustStore>,
+    ) -> freetg.carousel.StreamingSocket fails { freetg.transport.TransportError } {
+        let _ = req.dc
+        let _ = roots
+        fail .Closed
+    }
+}
+
+priv fn make_nonce(seed: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    out[0] = ((seed >> 24) & 0xff).to_u8()
+    out[1] = ((seed >> 16) & 0xff).to_u8()
+    out[2] = ((seed >> 8) & 0xff).to_u8()
+    out[3] = (seed & 0xff).to_u8()
+    for i in 4u64..16u64 {
+        out[i] = ((seed * 13 + i * 7 + 3) & 0xff).to_u8()
+    }
+    out
+}
+
+priv fn make_valid_mtproto_handshake(
+    secret: [u8; 16],
+    seed: u8,
+) -> [u8; 64] needs { freetg.crypto.Aes256CtrAccel } {
+    let rnd: [u8; 64] = [0; 64]
+    for i in 0u64..64u64 {
+        rnd[i] = ((i * 31 + seed.to_u64() * 19 + 11) & 0xff).to_u8()
+    }
+    let init = freetg.crypto.build_client_obfs2_from_entropy(rnd, [0x42, 0x24], secret, 2, .Secure)
+    init.init_bytes
+}
+
+test "security_anti_ssrf_ipv4_and_ipv6_classification" {
+    // Blocked IPv4 ranges
+    assert !freetg.proxy.is_public_routable_ipv4([0, 0, 0, 0])
+    assert !freetg.proxy.is_public_routable_ipv4([0, 255, 255, 255])
+    assert !freetg.proxy.is_public_routable_ipv4([10, 0, 0, 1])
+    assert !freetg.proxy.is_public_routable_ipv4([10, 255, 255, 254])
+    assert !freetg.proxy.is_public_routable_ipv4([100, 64, 0, 1])
+    assert !freetg.proxy.is_public_routable_ipv4([100, 127, 255, 254])
+    assert !freetg.proxy.is_public_routable_ipv4([127, 0, 0, 1])
+    assert !freetg.proxy.is_public_routable_ipv4([127, 255, 255, 254])
+    assert !freetg.proxy.is_public_routable_ipv4([169, 254, 169, 254])
+    assert !freetg.proxy.is_public_routable_ipv4([172, 16, 0, 1])
+    assert !freetg.proxy.is_public_routable_ipv4([172, 31, 255, 254])
+    assert !freetg.proxy.is_public_routable_ipv4([192, 168, 0, 1])
+    assert !freetg.proxy.is_public_routable_ipv4([192, 168, 255, 254])
+    assert !freetg.proxy.is_public_routable_ipv4([224, 0, 0, 1])
+    assert !freetg.proxy.is_public_routable_ipv4([239, 255, 255, 255])
+    assert !freetg.proxy.is_public_routable_ipv4([240, 0, 0, 1])
+    assert !freetg.proxy.is_public_routable_ipv4([255, 255, 255, 255])
+
+    // Public routable IPv4 boundary cases
+    assert freetg.proxy.is_public_routable_ipv4([1, 1, 1, 1])
+    assert freetg.proxy.is_public_routable_ipv4([8, 8, 8, 8])
+    assert freetg.proxy.is_public_routable_ipv4([9, 255, 255, 255])
+    assert freetg.proxy.is_public_routable_ipv4([11, 0, 0, 1])
+    assert freetg.proxy.is_public_routable_ipv4([100, 63, 255, 255])
+    assert freetg.proxy.is_public_routable_ipv4([100, 128, 0, 1])
+    assert freetg.proxy.is_public_routable_ipv4([126, 255, 255, 255])
+    assert freetg.proxy.is_public_routable_ipv4([128, 0, 0, 1])
+    assert freetg.proxy.is_public_routable_ipv4([169, 253, 255, 255])
+    assert freetg.proxy.is_public_routable_ipv4([169, 255, 0, 1])
+    assert freetg.proxy.is_public_routable_ipv4([172, 15, 255, 255])
+    assert freetg.proxy.is_public_routable_ipv4([172, 32, 0, 1])
+    assert freetg.proxy.is_public_routable_ipv4([192, 167, 1, 1])
+    assert freetg.proxy.is_public_routable_ipv4([192, 169, 0, 1])
+    assert freetg.proxy.is_public_routable_ipv4([149, 154, 167, 51])
+    assert freetg.proxy.is_public_routable_ipv4([223, 255, 255, 255])
+
+    // Blocked IPv6 ranges: ::, ::1, fc00::/7, fe80::/10, ff00::/8, ::ffff:<non-public>
+    assert !freetg.proxy.is_public_routable_ipv6([0; 16])
+    assert !freetg.proxy.is_public_routable_ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    assert !freetg.proxy.is_public_routable_ipv6([0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    assert !freetg.proxy.is_public_routable_ipv6([0xfd, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    assert !freetg.proxy.is_public_routable_ipv6([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    assert !freetg.proxy.is_public_routable_ipv6([0xfe, 0xbf, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    assert !freetg.proxy.is_public_routable_ipv6([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    assert !freetg.proxy.is_public_routable_ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1])
+    assert !freetg.proxy.is_public_routable_ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 169, 254, 169, 254])
+    assert !freetg.proxy.is_public_routable_ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 1])
+
+    // Public IPv6 + IPv4-mapped public IPv4
+    assert freetg.proxy.is_public_routable_ipv6([0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11])
+    assert freetg.proxy.is_public_routable_ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 93, 184, 216, 34])
+    assert freetg.proxy.is_public_routable_ipv6([0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+
+    // String parser wrapper (fails closed on malformed input)
+    assert !freetg.proxy.is_public_routable_ip_str("127.0.0.1")
+    assert !freetg.proxy.is_public_routable_ip_str("::1")
+    assert !freetg.proxy.is_public_routable_ip_str("::ffff:127.0.0.1")
+    assert !freetg.proxy.is_public_routable_ip_str("fe80::1")
+    assert !freetg.proxy.is_public_routable_ip_str("not-an-ip")
+    assert freetg.proxy.is_public_routable_ip_str("93.184.216.34")
+    assert freetg.proxy.is_public_routable_ip_str("::ffff:93.184.216.34")
+    assert freetg.proxy.is_public_routable_ip_str("2606:4700:4700::1111")
+}
+
+test "security_pac_token_and_anti_xssi_header_validation" {
+    let tok = "a1b2c3d4e5f60718"
+    assert freetg.proxy.is_valid_pac_token(tok)
+    assert !freetg.proxy.is_valid_pac_token("")
+    assert !freetg.proxy.is_valid_pac_token("short77")
+    assert !freetg.proxy.is_valid_pac_token("A1B2C3D4E5F60718")
+    assert !freetg.proxy.is_valid_pac_token("0123456789abcdef0123456789abcdef0")
+
+    // PAC URL helper accepts legacy proxy + 8..32 hex tokens
+    assert freetg.proxy.is_freetg_loopback_pac_url("http://127.0.0.1:1080/freetg-proxy.pac")
+    assert freetg.proxy.is_freetg_loopback_pac_url("http://127.0.0.1:1080/freetg-$tok.pac")
+    assert !freetg.proxy.is_freetg_loopback_pac_url("http://127.0.0.1:1080/proxy.pac")
+    assert !freetg.proxy.is_freetg_loopback_pac_url("http://127.0.0.1:1080/wpad.dat")
+    assert !freetg.proxy.is_freetg_loopback_pac_url("http://10.0.0.1:1080/freetg-$tok.pac")
+
+    // Valid requests: 127.0.0.1:<port> and localhost:<port> (case-insensitive Host)
+    let ok_v4 = "GET /freetg-$tok.pac HTTP/1.1\r\nHost: 127.0.0.1:1080\r\nUser-Agent: WinHTTP\r\n\r\n"
+    assert freetg.proxy.validate_pac_http_request("GET", "/freetg-$tok.pac", ok_v4, tok, 1080) == .Allowed
+
+    let ok_local = "GET /freetg-$tok.pac HTTP/1.1\r\nHOST: LocalHost:1080\r\n\r\n"
+    assert freetg.proxy.validate_pac_http_request("GET", "/freetg-$tok.pac", ok_local, tok, 1080) == .Allowed
+
+    // Wrong paths / aliases / query string / HEAD -> NotFound
+    assert freetg.proxy.validate_pac_http_request("GET", "/proxy.pac", ok_v4, tok, 1080) == .NotFound
+    assert freetg.proxy.validate_pac_http_request("GET", "/wpad.dat", ok_v4, tok, 1080) == .NotFound
+    assert freetg.proxy.validate_pac_http_request("GET", "/freetg-proxy.pac", ok_v4, tok, 1080) == .NotFound
+    assert freetg.proxy.validate_pac_http_request("GET", "/freetg-$tok.pac?cb=1", ok_v4, tok, 1080) == .NotFound
+    assert freetg.proxy.validate_pac_http_request("GET", "/freetg-0000000000000000.pac", ok_v4, tok, 1080) == .NotFound
+    assert freetg.proxy.validate_pac_http_request("HEAD", "/freetg-$tok.pac", ok_v4, tok, 1080) == .NotFound
+    assert freetg.proxy.validate_pac_http_request("GET", "/freetg-$tok.pac", ok_v4, "", 1080) == .NotFound
+
+    // Host header mismatches / missing / duplicate -> Forbidden
+    let bad_host = "GET /freetg-$tok.pac HTTP/1.1\r\nHost: evil.example:1080\r\n\r\n"
+    assert freetg.proxy.validate_pac_http_request("GET", "/freetg-$tok.pac", bad_host, tok, 1080) == .Forbidden
+
+    let bad_port = "GET /freetg-$tok.pac HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n"
+    assert freetg.proxy.validate_pac_http_request("GET", "/freetg-$tok.pac", bad_port, tok, 1080) == .Forbidden
+
+    let no_port = "GET /freetg-$tok.pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    assert freetg.proxy.validate_pac_http_request("GET", "/freetg-$tok.pac", no_port, tok, 1080) == .Forbidden
+
+    let no_host = "GET /freetg-$tok.pac HTTP/1.1\r\nUser-Agent: test\r\n\r\n"
+    assert freetg.proxy.validate_pac_http_request("GET", "/freetg-$tok.pac", no_host, tok, 1080) == .Forbidden
+
+    let dup_host = "GET /freetg-$tok.pac HTTP/1.1\r\nHost: 127.0.0.1:1080\r\nHost: 127.0.0.1:1080\r\n\r\n"
+    assert freetg.proxy.validate_pac_http_request("GET", "/freetg-$tok.pac", dup_host, tok, 1080) == .Forbidden
+
+    // XSSI browser headers (case-insensitive) -> Forbidden
+    let with_origin = "GET /freetg-$tok.pac HTTP/1.1\r\nHost: 127.0.0.1:1080\r\nOrigin: https://evil.test\r\n\r\n"
+    assert freetg.proxy.validate_pac_http_request("GET", "/freetg-$tok.pac", with_origin, tok, 1080) == .Forbidden
+
+    let with_referer = "GET /freetg-$tok.pac HTTP/1.1\r\nHost: 127.0.0.1:1080\r\nREFERER: https://evil.test/page\r\n\r\n"
+    assert freetg.proxy.validate_pac_http_request("GET", "/freetg-$tok.pac", with_referer, tok, 1080) == .Forbidden
+
+    let with_sec_fetch = "GET /freetg-$tok.pac HTTP/1.1\r\nHost: 127.0.0.1:1080\r\nsec-fetch-mode: no-cors\r\n\r\n"
+    assert freetg.proxy.validate_pac_http_request("GET", "/freetg-$tok.pac", with_sec_fetch, tok, 1080) == .Forbidden
+
+    let with_sec_fetch_dest = "GET /freetg-$tok.pac HTTP/1.1\r\nHost: 127.0.0.1:1080\r\nSec-Fetch-Dest: script\r\n\r\n"
+    assert freetg.proxy.validate_pac_http_request("GET", "/freetg-$tok.pac", with_sec_fetch_dest, tok, 1080) == .Forbidden
+
+    // Random token generation produces 16 lowercase hex chars
+    provide { std.sys.Random.Fixed } {
+        let gen = freetg.proxy.generate_pac_token()
+        assert gen.len() == 16
+        assert freetg.proxy.is_valid_pac_token(gen)
+    }
+}
+
+test "security_http_connect_host_and_port_allowlist" {
+    // Allowed: Telegram Web / Mini-App hosts and Telegram DC IPs on port 443 ONLY
+    assert freetg.proxy.is_http_connect_allowed(freetg.proxy.Socks5Target {
+        addr: .Domain { host: "telegram.org" },
+        port: 443,
+    })
+    assert freetg.proxy.is_http_connect_allowed(freetg.proxy.Socks5Target {
+        addr: .Domain { host: "webappinternal.telegram.org" },
+        port: 443,
+    })
+    assert freetg.proxy.is_http_connect_allowed(freetg.proxy.Socks5Target {
+        addr: .Domain { host: "t.me" },
+        port: 443,
+    })
+    assert freetg.proxy.is_http_connect_allowed(freetg.proxy.Socks5Target {
+        addr: .Ipv4 { ip: "149.154.167.99" },
+        port: 443,
+    })
+    assert freetg.proxy.is_http_connect_allowed(freetg.proxy.Socks5Target {
+        addr: .Ipv4 { ip: "149.154.167.51" },
+        port: 443,
+    })
+
+    // Rejected: non-443 ports even on Telegram hosts/DCs
+    assert !freetg.proxy.is_http_connect_allowed(freetg.proxy.Socks5Target {
+        addr: .Domain { host: "telegram.org" },
+        port: 80,
+    })
+    assert !freetg.proxy.is_http_connect_allowed(freetg.proxy.Socks5Target {
+        addr: .Domain { host: "telegram.org" },
+        port: 8443,
+    })
+    assert !freetg.proxy.is_http_connect_allowed(freetg.proxy.Socks5Target {
+        addr: .Ipv4 { ip: "149.154.167.51" },
+        port: 80,
+    })
+
+    // Rejected: arbitrary non-Telegram hosts/IPs even on port 443
+    assert !freetg.proxy.is_http_connect_allowed(freetg.proxy.Socks5Target {
+        addr: .Domain { host: "example.com" },
+        port: 443,
+    })
+    assert !freetg.proxy.is_http_connect_allowed(freetg.proxy.Socks5Target {
+        addr: .Ipv4 { ip: "127.0.0.1" },
+        port: 443,
+    })
+    assert !freetg.proxy.is_http_connect_allowed(freetg.proxy.Socks5Target {
+        addr: .Ipv4 { ip: "169.254.169.254" },
+        port: 443,
+    })
+    assert !freetg.proxy.is_http_connect_allowed(freetg.proxy.Socks5Target {
+        addr: .Ipv6 { ip: "::1" },
+        port: 443,
+    })
+}
+
+test "security_replay_ring_512_duplicate_rejection_and_eviction" {
+    let ring = freetg.proxy.HandshakeReplayCache.new()
+
+    // Fill all 512 slots with distinct nonces -> all accepted.
+    for i in 0u64..freetg.proxy.REPLAY_CACHE_CAPACITY {
+        assert ring.check_and_insert(make_nonce(i + 1))
+    }
+
+    // Exact duplicates anywhere in the 512-entry window must be rejected without evicting entries.
+    assert !ring.check_and_insert(make_nonce(1))
+    assert !ring.check_and_insert(make_nonce(256))
+    assert !ring.check_and_insert(make_nonce(512))
+
+    // Inserting the 513th distinct nonce overwrites slot 0 (nonce 1) while keeping nonce 2..512.
+    assert ring.check_and_insert(make_nonce(513))
+    assert !ring.check_and_insert(make_nonce(513))
+    assert !ring.check_and_insert(make_nonce(2))
+    // Nonce 1 was evicted and is accepted again (overwriting slot 1 = nonce 2).
+    assert ring.check_and_insert(make_nonce(1))
+    assert ring.check_and_insert(make_nonce(2))
+}
+
+test "security_socks5_ssrf_and_http_connect_dc_ip_in_simhost" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
+        freetg.proxy.PeerLoopbackCheck.AssumeLoopback,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(909)
+        let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
+
+        // Bind a mock server on real TG DC2 IP 149.154.167.51:443 (NOT TG_WEB_GATEWAY_IP!)
+        let (dc2_lfd, _) = freetg.proxy.bind_listener_with_retry("149.154.167.51", 443)?
+        let dc2_lch = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move dc2_lch) { move f => std.sys.Net.close_quiet(move f) }
+        match dc2_lch.try_send(move dc2_lfd) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+        }
+
+        let (listener_fd, bound_port) = freetg.proxy.bind_listener_with_retry("127.0.0.1", 0)?
+        let listeners = Vec.new_linear<std.os.Fd>()
+        Vec.push_linear(mut listeners, move listener_fd)
+
+        let roots = Shared.new(tls.TrustStore.new())
+        let pool = freetg.carousel.DcCarouselPool.new(freetg.carousel.CarouselConfig { pool_size: 0 }, move roots)
+        defer freetg.carousel.DcCarouselPool.close(move pool)
+        let stats = Shared.new_mutex(freetg.proxy.ServerStats {})
+        defer Shared.release_mutex(move stats)
+        let stop_flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop_flag)
+
+        let ssrf_lit_v4_blocked = std.sync.Atomic.new(false)
+        let ssrf_lit_v6_blocked = std.sync.Atomic.new(false)
+        let ssrf_dns_blocked = std.sync.Atomic.new(false)
+        let http_dc_dialed_real_ip = std.sync.Atomic.new(false)
+        let dc2_stop = std.sync.Atomic.new(false)
+
+        provide {
+            std.sys.Stdio.Null,
+            std.sys.Dns.Memory,
+            NoopDialer,
+        } {
+            std.sys.DnsTable.set("rebind.evil.test", ["93.184.216.34", "169.254.169.254"])
+
+            let pool_box = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+            defer std.sync.Channel.close_drain(move pool_box) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+            match pool_box.try_send(freetg.carousel.DcCarouselPool.share(pool)) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => freetg.carousel.DcCarouselPool.release(move item),
+            }
+            let l_box = std.sync.Channel.new<Vec<std.os.Fd>>(1)
+            defer std.sync.Channel.close_drain(move l_box) { move v =>
+                Vec.drain_with(move v) { move f => std.sys.Net.close_quiet(move f) }
+            }
+            match l_box.try_send(move listeners) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => Vec.drain_with(move item) { move f => std.sys.Net.close_quiet(move f) },
+            }
+
+            let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", bound_port)?
+            scope {
+                let t_dc2 = fork {
+                    if (try dc2_lch.recv()) is .Ok(lfd) {
+                        defer std.sys.Net.close_quiet(move lfd)
+                        while !dc2_stop.load(.Acquire) {
+                            match (try std.sys.Net.accept_nonblocking(lfd)) {
+                                .Ok(cfd) => {
+                                    defer std.sys.Net.close_quiet(move cfd)
+                                    let _ = (try std.sys.Net.set_nonblocking(cfd, true)).is_ok()
+                                    if recv_exact_nb(cfd, 5, 5_000_000_000) is .Some(msg) {
+                                        if msg.view_of().eq(b"HELLO") {
+                                            let _ = send_all_nb(cfd, b"DC2OK")
+                                        }
+                                    }
+                                    break
+                                }
+                                .Err(_) => {
+                                    let _ = (try std.tasks.sleep(std.time.millis(2))).is_ok()
+                                }
+                            }
+                        }
+                    }
+                }
+                let t_srv = fork {
+                    if (try l_box.recv()) is .Ok(ls) {
+                        if (try pool_box.recv()) is .Ok(p) {
+                            defer freetg.carousel.DcCarouselPool.release(move p)
+                            let out_lock = Shared.new_mutex(())
+                            defer Shared.release_mutex(move out_lock)
+                            let flog = Shared.new_mutex(Option.None<freetg.config.RotatingFileLog>)
+                            defer Shared.release_mutex(move flog)
+                            freetg.proxy.serve_listeners(move ls, secret, p, stats, stop_flag, 4, 4, 0, .Disabled, .Disabled, .Disabled, out_lock, flog)
+                        } else {
+                            Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
+                        }
+                    }
+                }
+
+                // Client 1: SOCKS5 literal IPv4 127.0.0.1:8080 -> REP 0x02 (not allowed)
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let _ = (try std.sys.Net.set_nonblocking(c1, true)).is_ok()
+                    assert send_all_nb(c1, [0x05, 0x01, 0x00])
+                    if recv_exact_nb(c1, 2, 5_000_000_000) is .Some(_) {
+                        let req: [u8; 10] = [0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x1f, 0x90]
+                        assert send_all_nb(c1, req)
+                        if recv_exact_nb(c1, 10, 5_000_000_000) is .Some(rep) {
+                            if rep[0] == 0x05 && rep[1] == freetg.proxy.SOCKS5_REP_NOT_ALLOWED {
+                                ssrf_lit_v4_blocked.store(true, .Release)
+                            }
+                        }
+                    }
+                }
+
+                // Client 2: SOCKS5 literal IPv6 ::1:443 -> REP 0x02 (not allowed)
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c2) {
+                    defer std.sys.Net.close_quiet(move c2)
+                    let _ = (try std.sys.Net.set_nonblocking(c2, true)).is_ok()
+                    assert send_all_nb(c2, [0x05, 0x01, 0x00])
+                    if recv_exact_nb(c2, 2, 5_000_000_000) is .Some(_) {
+                        let req: [u8; 22] = [
+                            0x05, 0x01, 0x00, 0x04,
+                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                            0x01, 0xbb,
+                        ]
+                        assert send_all_nb(c2, req)
+                        if recv_exact_nb(c2, 10, 5_000_000_000) is .Some(rep) {
+                            if rep[0] == 0x05 && rep[1] == freetg.proxy.SOCKS5_REP_NOT_ALLOWED {
+                                ssrf_lit_v6_blocked.store(true, .Release)
+                            }
+                        }
+                    }
+                }
+
+                // Client 3: SOCKS5 DNS returning a private IP (169.254.169.254) -> REP 0x02
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c3) {
+                    defer std.sys.Net.close_quiet(move c3)
+                    let _ = (try std.sys.Net.set_nonblocking(c3, true)).is_ok()
+                    assert send_all_nb(c3, [0x05, 0x01, 0x00])
+                    if recv_exact_nb(c3, 2, 5_000_000_000) is .Some(_) {
+                        let dom = b"rebind.evil.test"
+                        let req = std.bytes.Bytes.with_capacity(7 + dom.len())
+                        req.push_byte(0x05)
+                        req.push_byte(0x01)
+                        req.push_byte(0x00)
+                        req.push_byte(0x03)
+                        req.push_byte(dom.len().to_u8())
+                        req.push_bytes(dom)
+                        req.push_u16_be(443u16)
+                        assert send_all_nb(c3, req.view_of())
+                        if recv_exact_nb(c3, 10, 5_000_000_000) is .Some(rep) {
+                            if rep[0] == 0x05 && rep[1] == freetg.proxy.SOCKS5_REP_NOT_ALLOWED {
+                                ssrf_dns_blocked.store(true, .Release)
+                            }
+                        }
+                    }
+                }
+
+                // Client 4: HTTP CONNECT 149.154.167.51:443 dials 149.154.167.51 (NOT TG_WEB_GATEWAY_IP)
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c4) {
+                    defer std.sys.Net.close_quiet(move c4)
+                    let _ = (try std.sys.Net.set_nonblocking(c4, true)).is_ok()
+                    let req = "CONNECT 149.154.167.51:443 HTTP/1.1\r\nHost: 149.154.167.51:443\r\n\r\n"
+                    assert send_all_nb(c4, req)
+                    if recv_exact_nb(c4, 39, 5_000_000_000) is .Some(hdr) {
+                        if std.text.from_utf8_lossy(hdr.view_of()).contains("200 Connection Established") {
+                            assert send_all_nb(c4, b"HELLO")
+                            if recv_exact_nb(c4, 5, 5_000_000_000) is .Some(rep) {
+                                if rep.view_of().eq(b"DC2OK") {
+                                    http_dc_dialed_real_ip.store(true, .Release)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                dc2_stop.store(true, .Release)
+                std.tasks.Task.join_ok(move t_srv)
+                std.tasks.Task.join_ok(move t_dc2)
+            }
+        }
+
+        assert ssrf_lit_v4_blocked.load(.Acquire)
+        assert ssrf_lit_v6_blocked.load(.Acquire)
+        assert ssrf_dns_blocked.load(.Acquire)
+        assert http_dc_dialed_real_ip.load(.Acquire)
+    } }
+}
+
+test "security_non_loopback_peer_rejects_socks5_and_http_and_replay_rejects_duplicate_mtproto" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
+        freetg.proxy.PeerLoopbackCheck.DenyNonLoopback,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(910)
+        let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
+        let hs_bytes = make_valid_mtproto_handshake(secret, 7)
+
+        let (listener_fd, bound_port) = freetg.proxy.bind_listener_with_retry("127.0.0.1", 0)?
+        let listeners = Vec.new_linear<std.os.Fd>()
+        Vec.push_linear(mut listeners, move listener_fd)
+
+        let roots = Shared.new(tls.TrustStore.new())
+        let pool = freetg.carousel.DcCarouselPool.new(freetg.carousel.CarouselConfig { pool_size: 0 }, move roots)
+        defer freetg.carousel.DcCarouselPool.close(move pool)
+        pool.set_pac_token("0123456789abcdef")
+
+        let stats = Shared.new_mutex(freetg.proxy.ServerStats {})
+        defer Shared.release_mutex(move stats)
+        let stop_flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop_flag)
+
+        provide {
+            std.sys.Stdio.Null,
+            std.sys.Dns.Memory,
+            NoopDialer,
+        } {
+            let pool_box = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+            defer std.sync.Channel.close_drain(move pool_box) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+            match pool_box.try_send(freetg.carousel.DcCarouselPool.share(pool)) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => freetg.carousel.DcCarouselPool.release(move item),
+            }
+            let l_box = std.sync.Channel.new<Vec<std.os.Fd>>(1)
+            defer std.sync.Channel.close_drain(move l_box) { move v =>
+                Vec.drain_with(move v) { move f => std.sys.Net.close_quiet(move f) }
+            }
+            match l_box.try_send(move listeners) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => Vec.drain_with(move item) { move f => std.sys.Net.close_quiet(move f) },
+            }
+
+            let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", bound_port)?
+            scope {
+                let t_srv = fork {
+                    if (try l_box.recv()) is .Ok(ls) {
+                        if (try pool_box.recv()) is .Ok(p) {
+                            defer freetg.carousel.DcCarouselPool.release(move p)
+                            let out_lock = Shared.new_mutex(())
+                            defer Shared.release_mutex(move out_lock)
+                            let flog = Shared.new_mutex(Option.None<freetg.config.RotatingFileLog>)
+                            defer Shared.release_mutex(move flog)
+                            freetg.proxy.serve_listeners(move ls, secret, p, stats, stop_flag, 2, 4, 0, .Disabled, .Disabled, .Disabled, out_lock, flog)
+                        } else {
+                            Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
+                        }
+                    }
+                }
+
+                // 1. Non-loopback SOCKS5 greeting -> immediately closed (0 bytes reply), connections_bad += 1
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let _ = (try std.sys.Net.set_nonblocking(c1, true)).is_ok()
+                    assert send_all_nb(c1, [0x05, 0x01, 0x00])
+                    assert recv_all_until_eof_nb(c1, 2_000_000_000).is_empty()
+                }
+
+                // 2. Non-loopback HTTP GET PAC -> immediately closed (0 bytes reply), connections_bad += 1
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c2) {
+                    defer std.sys.Net.close_quiet(move c2)
+                    let _ = (try std.sys.Net.set_nonblocking(c2, true)).is_ok()
+                    let req = "GET /freetg-0123456789abcdef.pac HTTP/1.1\r\nHost: 127.0.0.1:$bound_port\r\n\r\n"
+                    assert send_all_nb(c2, req)
+                    assert recv_all_until_eof_nb(c2, 2_000_000_000).is_empty()
+                }
+
+                // 3. First valid MTProto handshake from non-loopback peer -> ACCEPTED (not bad; NoopDialer fails upstream)
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c3) {
+                    defer std.sys.Net.close_quiet(move c3)
+                    let _ = (try std.sys.Net.set_nonblocking(c3, true)).is_ok()
+                    assert send_all_nb(c3, hs_bytes)
+                    let _ = recv_all_until_eof_nb(c3, 2_000_000_000)
+                }
+
+                // 4. Exact replay of the same MTProto handshake -> REJECTED before run_client_session, connections_bad += 1
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c4) {
+                    defer std.sys.Net.close_quiet(move c4)
+                    let _ = (try std.sys.Net.set_nonblocking(c4, true)).is_ok()
+                    assert send_all_nb(c4, hs_bytes)
+                    let _ = recv_all_until_eof_nb(c4, 2_000_000_000)
+                }
+
+                std.tasks.Task.join_ok(move t_srv)
+            }
+        }
+
+        let snap = Shared.with_mutex(stats) { mut s => s }
+        assert snap.connections_total == 4
+        // 1 (SOCKS5 non-loopback) + 1 (HTTP non-loopback) + 0 (first valid MTProto) + 1 (replayed MTProto) = 3
+        assert snap.connections_bad == 3
+        // Only the first valid MTProto handshake reached run_client_session (and failed dial once), NOT the replay!
+        assert pool.stats().requests_failed == 1
+    } }
+}
+
+test "security_freetg_secret_env_var_and_cli_precedence" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        std.tasks.Tasks.Deterministic,
+    } {
+        scope {
+            let t = fork {
+                let env_secret = "abcdef0123456789abcdef0123456789"
+                let cli_secret = "11112222333344445555666677778888"
+                std.sim.Env.set_var("FREETG_SECRET", "dd$env_secret")
+
+                // 1. Without --secret, FREETG_SECRET env var is used.
+                if (try freetg.parse_cli_args(["--port", "1080"])) is .Ok(.Serve { opts: opts1 }) {
+                    assert !opts1.secret_override
+                    if (try freetg.resolve_proxy_config(opts1)) is .Ok((proxy1, _, _)) {
+                        assert proxy1.secret.eq_str(env_secret)
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+
+                // 2. Explicit --secret CLI flag overrides FREETG_SECRET.
+                if (try freetg.parse_cli_args(["--secret", cli_secret.clone()])) is .Ok(.Serve { opts: opts2 }) {
+                    assert opts2.secret_override
+                    if (try freetg.resolve_proxy_config(opts2)) is .Ok((proxy2, _, _)) {
+                        assert proxy2.secret.eq_str(cli_secret)
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+
+                // 3. In --use-config mode, FREETG_SECRET overrides saved config.json secret, and --secret overrides both.
+                let saved = freetg.config.AppConfig {
+                    secret: "99998888777766665555444433332222",
+                }
+                assert (try freetg.config.save_config_at("/cfg/env/config.json", saved)).is_ok()
+
+                if (try freetg.parse_cli_args(["--use-config", "--config-dir", "/cfg/env"])) is .Ok(.Serve { opts: opts3 }) {
+                    if (try freetg.resolve_proxy_config(opts3)) is .Ok((proxy3, _, _)) {
+                        assert proxy3.secret.eq_str(env_secret)
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+
+                if (try freetg.parse_cli_args([
+                    "--use-config", "--config-dir", "/cfg/env", "--secret", cli_secret.clone(),
+                ])) is .Ok(.Serve { opts: opts4 }) {
+                    if (try freetg.resolve_proxy_config(opts4)) is .Ok((proxy4, _, _)) {
+                        assert proxy4.secret.eq_str(cli_secret)
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            }
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
