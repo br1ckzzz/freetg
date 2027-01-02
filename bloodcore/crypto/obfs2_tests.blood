@@ -162,3 +162,44 @@ test "generate_relay_init_with_fixed_random_roundtrips" {
         assert back.view_of().eq(payload)
     }
 }
+
+test "obfs2_plain_handshake_roundtrip_and_fallback_dc" {
+    provide { std.sys.Random.Fixed, Aes256CtrAccel.Software } {
+        // Explicit negative media DC (-4) parses media=true, dc_id=4, bidirectional cipher parity.
+        let init_med = generate_relay_init(.Secure, -4)?
+        let .Some(hs_med) = try_plain_obfs2_handshake(init_med.init_bytes, 2, false) else {
+            assert false
+            return
+        }
+        assert hs_med.dc_id == 4 && hs_med.dc_idx == -4 && hs_med.is_media && !hs_med.is_test_dc
+        assert hs_med.proto_tag == .Secure
+        let msg_up = b"plain-obfs2-up-from-socks5"
+        let ct_up = init_med.encryptor.apply_vec(msg_up)
+        let pt_up = hs_med.decryptor.apply_vec(ct_up.view_of())
+        assert pt_up.view_of().eq(msg_up)
+        let msg_dn = b"plain-obfs2-down-to-socks5"
+        let ct_dn = hs_med.encryptor.apply_vec(msg_dn)
+        let pt_dn = init_med.decryptor.apply_vec(ct_dn.view_of())
+        assert pt_dn.view_of().eq(msg_dn)
+        hs_med.decryptor.wipe()
+        hs_med.encryptor.wipe()
+
+        // Zeroed dc_idx (0) falls back to SOCKS5 destination IP's inferred (fallback_dc, fallback_is_test).
+        let init_zero = generate_relay_init(.Intermediate, 0)?
+        let .Some(hs_fb) = try_plain_obfs2_handshake(init_zero.init_bytes, 5, false) else {
+            assert false
+            return
+        }
+        assert hs_fb.dc_id == 5 && hs_fb.dc_idx == 5 && !hs_fb.is_media && !hs_fb.is_test_dc
+        assert hs_fb.proto_tag == .Intermediate
+        hs_fb.decryptor.wipe()
+        hs_fb.encryptor.wipe()
+
+        // Zeroed dc_idx with fallback_dc == 0 must be rejected.
+        assert try_plain_obfs2_handshake(init_zero.init_bytes, 0, false).is_none()
+
+        // Non-obfs2 TLS ClientHello bytes are rejected cleanly.
+        let tls_fake: [u8; 64] = [0x16; 64]
+        assert try_plain_obfs2_handshake(tls_fake, 2, false).is_none()
+    }
+}

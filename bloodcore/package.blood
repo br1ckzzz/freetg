@@ -1,6 +1,6 @@
 Package {
     name: "freetg_bloodcore"
-    version: "0.6.0"
+    version: "0.7.0"
     entry: "freetg.main"
     caps: [.Stdio, .Env, .Random, .Clock, .Fs, .Net, .Scheduler, .Process]
     windows: Windows {

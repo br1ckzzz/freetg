@@ -361,6 +361,12 @@ pub fn tg_proxy_url(host: str, port: u16, secret_hex: str) -> str {
     "tg://proxy?server=$link_host&port=$port&secret=dd$clean_secret"
 }
 
+/// Builds the Telegram Desktop one-click `tg://socks?server=...&port=...` URL (enables Mini Apps).
+pub fn tg_socks_url(host: str, port: u16) -> str {
+    let link_host = get_link_host(host)
+    "tg://socks?server=$link_host&port=$port"
+}
+
 /// Returns `true` if `(host, port)` can be bound right now on TCP.
 pub fn is_port_available(host: str, port: u16) -> bool needs { std.sys.Net } {
     if port == 0 {

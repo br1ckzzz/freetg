@@ -2962,3 +2962,375 @@ test "proxy_serve_listeners_control_stdio_and_rotating_proxy_log_in_simhost" {
         assert log_text.contains("rtt=33ms")
     } }
 }
+
+test "socks5_greeting_routing_and_classifier_invariants" {
+    // Greeting validation
+    assert is_socks5_greeting([0x05, 0x01, 0x00])
+    assert socks5_greeting_offers_no_auth([0x05, 0x01, 0x00])
+    assert is_socks5_greeting([0x05, 0x02, 0x02, 0x00])
+    assert socks5_greeting_offers_no_auth([0x05, 0x02, 0x02, 0x00])
+    assert is_socks5_greeting([0x05, 0x01, 0x02])
+    assert !socks5_greeting_offers_no_auth([0x05, 0x01, 0x02])
+    assert !is_socks5_greeting([0x04, 0x01, 0x00])
+    assert !is_socks5_greeting([0x05, 0x00])
+    assert !is_socks5_greeting([0x05, 0x02, 0x00])
+    assert !is_socks5_greeting([0x05, 0x01, 0x77])
+
+    // IPv4 parser & formatter
+    assert parse_ipv4_octets("149.154.167.99") == .Some([149, 154, 167, 99])
+    assert parse_ipv4_octets("0.0.0.0") == .Some([0, 0, 0, 0])
+    assert parse_ipv4_octets("256.1.1.1").is_none()
+    assert parse_ipv4_octets("149.154.167").is_none()
+    assert format_ipv4_bytes([149, 154, 167, 220]) == "149.154.167.220"
+
+    // Telegram web frontend host & blocked IP detection
+    assert is_telegram_web_host("telegram.org")
+    assert is_telegram_web_host("WEBAPPINTERNAL.TELEGRAM.ORG.")
+    assert is_telegram_web_host("t.me")
+    assert is_telegram_web_host("kws2.web.telegram.org")
+    assert !is_telegram_web_host("nottelegram.org")
+    assert !is_telegram_web_host("app.goswap.io")
+
+    // Telegram DC IP classifier (excludes .99 web and .220 gateway)
+    assert classify_telegram_dc_ip("149.154.175.50") == .Some((1, false))
+    assert classify_telegram_dc_ip("149.154.167.51") == .Some((2, false))
+    assert classify_telegram_dc_ip("149.154.175.100") == .Some((3, false))
+    assert classify_telegram_dc_ip("149.154.167.91") == .Some((4, false))
+    assert classify_telegram_dc_ip("149.154.171.5") == .Some((5, false))
+    assert classify_telegram_dc_ip("91.105.192.100") == .Some((203, false))
+    assert classify_telegram_dc_ip("149.154.167.40") == .Some((2, true))
+    assert classify_telegram_dc_ip("149.154.167.99").is_none()
+    assert classify_telegram_dc_ip("149.154.167.220").is_none()
+    assert classify_telegram_dc_ip("1.1.1.1").is_none()
+
+    // Full route classification
+    assert classify_socks5_route(Socks5Target {
+        addr: .Domain { host: "telegram.org" },
+        port: 443,
+    }) == .TgWebGateway { host: "telegram.org", port: 443 }
+    assert classify_socks5_route(Socks5Target {
+        addr: .Ipv4 { ip: "149.154.167.99" },
+        port: 443,
+    }) == .TgWebGateway { host: "149.154.167.99", port: 443 }
+    assert classify_socks5_route(Socks5Target {
+        addr: .Ipv4 { ip: "149.154.167.51" },
+        port: 443,
+    }) == .TelegramDc { dc: 2, is_test_dc: false, ip: "149.154.167.51", port: 443 }
+    assert classify_socks5_route(Socks5Target {
+        addr: .Domain { host: "app.goswap.io" },
+        port: 443,
+    }) == .DirectTcp { addr: .Domain { host: "app.goswap.io" }, port: 443 }
+
+    // Startup banner exposes both MTProto and SOCKS5 Mini-Apps links
+    let cfg = freetg.config.to_proxy_config(freetg.config.AppConfig {}, 30)?
+    let banner = format_startup_banner(cfg, [1080u16], "0.7.0")
+    assert banner.contains("Connect link  : tg://proxy?server=127.0.0.1&port=1080&secret=dd")
+    assert banner.contains("SOCKS5 link   : tg://socks?server=127.0.0.1&port=1080 (Mini Apps + MTProto)")
+    assert freetg.config.tg_socks_url("0.0.0.0", 1088) == "tg://socks?server=127.0.0.1&port=1088"
+}
+
+priv fn run_mock_miniapp_echo_server(
+    l_ch: std.sync.Channel<std.os.Fd>,
+    stop_flag: std.sync.Atomic<bool>,
+    got_hello: std.sync.Atomic<bool>,
+) needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let .Ok(lfd) = (try l_ch.recv()) else { return }
+    defer std.sys.Net.close_quiet(move lfd)
+
+    while !stop_flag.load(.Acquire) {
+        match (try std.sys.Net.accept_nonblocking(lfd)) {
+            .Ok(cfd) => {
+                defer std.sys.Net.close_quiet(move cfd)
+                let _ = (try std.sys.Net.set_nonblocking(cfd, true)).is_ok()
+                // Expect the full 48-byte synthetic TLS ClientHello (arriving across 2 split segments).
+                if read_exact_timeout(cfd, 48, 5_000_000_000) is .Some(payload) {
+                    if payload.len() == 48 && payload[0] == 0x16 && payload[1] == 0x03 {
+                        got_hello.store(true, .Release)
+                        let _ = send_fd_all_nb(cfd, b"MINIAPP_TLS_OK")
+                    }
+                }
+                return
+            }
+            .Err(_) => {
+                let _ = (try std.tasks.sleep(std.time.millis(2))).is_ok()
+            }
+        }
+    }
+}
+
+test "socks5_dual_protocol_server_routes_tg_dc_direct_tcp_and_0x05_mtproto" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(707)
+        let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
+
+        // Stage 2 upstream WS pairs: 1 for SOCKS5->TelegramDC2, 1 for 0x05-prefixed MTProto client.
+        let up_ch = std.sync.Channel.new<StagedUpstream>(4)
+        let srv_ch = std.sync.Channel.new<std.os.Fd>(4)
+        defer std.sync.Channel.close_drain(move up_ch) { move s => staged_close(move s) }
+        defer std.sync.Channel.close_drain(move srv_ch) { move f => std.sys.Net.close_quiet(move f) }
+        for _ in 0u64..2u64 {
+            let (up_c, up_s) = std.sim.SimNet.pair()?
+            match up_ch.try_send(StagedUpstream { fd: up_c }) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => staged_close(move item),
+            }
+            send_fd_chan(srv_ch, move up_s)
+        }
+
+        // Bind mock Mini-App backend listener on 127.0.0.1:<mini_port> and map via Memory DNS.
+        let (mini_lfd, mini_port) = bind_listener_with_retry("127.0.0.1", 0)?
+        let mini_lch = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move mini_lch) { move f => std.sys.Net.close_quiet(move f) }
+        match mini_lch.try_send(move mini_lfd) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+        }
+
+        let (listener_fd, bound_port) = bind_listener_with_retry("127.0.0.1", 0)?
+        let listeners = Vec.new_linear<std.os.Fd>()
+        Vec.push_linear(mut listeners, move listener_fd)
+
+        let roots = Shared.new(tls.TrustStore.new())
+        let pool = freetg.carousel.DcCarouselPool.new(freetg.carousel.CarouselConfig { pool_size: 0 }, move roots)
+        defer freetg.carousel.DcCarouselPool.close(move pool)
+        let stats = Shared.new_mutex(ServerStats {})
+        defer Shared.release_mutex(move stats)
+        let stop_flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop_flag)
+        let counters = Shared.new_mutex(DialCounters {})
+        defer Shared.release_mutex(move counters)
+
+        let saw_dc1 = std.sync.Atomic.new(false)
+        let saw_dc2 = std.sync.Atomic.new(false)
+        let got_mini_hello = std.sync.Atomic.new(false)
+        let mini_stop = std.sync.Atomic.new(false)
+
+        let socks_dc_ok = std.sync.Atomic.new(false)
+        let socks_mini_ok = std.sync.Atomic.new(false)
+        let socks_reject_ok = std.sync.Atomic.new(false)
+        let mtproto_0x05_ok = std.sync.Atomic.new(false)
+
+        provide {
+            std.sys.Stdio.Null,
+            std.sys.Dns.Memory,
+            ChannelUpstreamDialer(up_ch, 5, counters),
+        } {
+            std.sys.DnsTable.set("miniapp.example.test", ["127.0.0.1"])
+
+            let pool_srv = freetg.carousel.DcCarouselPool.share(pool)
+            let pool_box = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+            defer std.sync.Channel.close_drain(move pool_box) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+            send_pool_chan(pool_box, move pool_srv)
+
+            let l_box = std.sync.Channel.new<Vec<std.os.Fd>>(1)
+            defer std.sync.Channel.close_drain(move l_box) { move v =>
+                Vec.drain_with(move v) { move f => std.sys.Net.close_quiet(move f) }
+            }
+            match l_box.try_send(move listeners) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => Vec.drain_with(move item) { move f => std.sys.Net.close_quiet(move f) },
+            }
+
+            let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", bound_port)?
+
+            // Plain obfs2 init (no proxy secret, dc_idx=0 -> inferred DC2 from 149.154.167.51)
+            let plain_init = freetg.crypto.generate_relay_init(.Secure, 0)?
+            let dc_req_wire = freetg.crypto.encode_mtproto_reply(b"PING_FROM_TG_DESKTOP_01!", .Secure)?
+            let dc_req_ct = plain_init.encryptor.apply_vec(dc_req_wire.view_of())
+
+            // MTProto dd-secret client whose byte 0 is explicitly 0x05 (must NOT be misrouted to SOCKS5!)
+            let rnd_0x05: [u8; 64] = [0; 64]
+            rnd_0x05[0] = 0x05
+            rnd_0x05[1] = 0x01
+            rnd_0x05[2] = 0x00
+            for i in 3u64..64u64 {
+                rnd_0x05[i] = ((i * 29 + 7) & 0xff).to_u8()
+            }
+            let enc_pre: [u8; 48] = [0; 48]
+            for i in 0u64..48u64 { enc_pre[i] = rnd_0x05[8 + i] }
+            let k_buf: [u8; 48] = [0; 48]
+            for i in 0u64..32u64 { k_buf[i] = enc_pre[i] }
+            for i in 0u64..16u64 { k_buf[32 + i] = secret[i] }
+            let c_enc_key = std.crypto.sha256(k_buf)
+            let c_enc_iv: [u8; 16] = [0; 16]
+            for i in 0u64..16u64 { c_enc_iv[i] = enc_pre[32 + i] }
+            let c_enc = freetg.crypto.Aes256Ctr.new(c_enc_key, c_enc_iv)
+            let ks05 = c_enc.keystream_64()
+            let dec_pre: [u8; 48] = [0; 48]
+            for i in 0u64..48u64 { dec_pre[i] = enc_pre[47 - i] }
+            for i in 0u64..32u64 { k_buf[i] = dec_pre[i] }
+            for i in 0u64..16u64 { k_buf[32 + i] = secret[i] }
+            let c_dec_key = std.crypto.sha256(k_buf)
+            let c_dec_iv: [u8; 16] = [0; 16]
+            for i in 0u64..16u64 { c_dec_iv[i] = dec_pre[32 + i] }
+            let c_dec = freetg.crypto.Aes256Ctr.new(c_dec_key, c_dec_iv)
+            let hs05: [u8; 64] = [0; 64]
+            for i in 0u64..64u64 { hs05[i] = rnd_0x05[i] }
+            let tail05: [u8; 8] = [0xdd, 0xdd, 0xdd, 0xdd, 2, 0, 0x11, 0x22]
+            for i in 0u64..8u64 { hs05[56 + i] = tail05[i] ^ ks05[56 + i] }
+            let mt_req_wire = freetg.crypto.encode_mtproto_reply(b"PING_FROM_TG_DESKTOP_01!", .Secure)?
+            let mt_req_ct = c_enc.apply_vec(mt_req_wire.view_of())
+
+            scope {
+                let t_dc1 = fork { run_echo_dc_ws_server(srv_ch, false, saw_dc1) }
+                let t_dc2 = fork { run_echo_dc_ws_server(srv_ch, false, saw_dc2) }
+                let t_mini = fork { run_mock_miniapp_echo_server(mini_lch, mini_stop, got_mini_hello) }
+                let t_srv = fork {
+                    if (try l_box.recv()) is .Ok(ls) {
+                        if (try pool_box.recv()) is .Ok(p) {
+                            defer freetg.carousel.DcCarouselPool.release(move p)
+                            let out_lock = Shared.new_mutex(())
+                            defer Shared.release_mutex(move out_lock)
+                            let flog = Shared.new_mutex(Option.None<freetg.config.RotatingFileLog>)
+                            defer Shared.release_mutex(move flog)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 4, 4, 0, .Disabled, .Disabled, .Disabled, out_lock, flog)
+                        } else {
+                            Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
+                        }
+                    }
+                }
+
+                // Client 1: SOCKS5 -> Telegram DC2 IP (149.154.167.51:443) -> Carousel Pool WS!
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let _ = (try std.sys.Net.set_nonblocking(c1, true)).is_ok()
+                    assert send_fd_all_nb(c1, [0x05, 0x01, 0x00])
+                    if read_exact_timeout(c1, 2, 5_000_000_000) is .Some(m1) {
+                        assert m1[0] == 0x05 && m1[1] == 0x00
+                        // CONNECT 149.154.167.51:443
+                        let req1: [u8; 10] = [0x05, 0x01, 0x00, 0x01, 149, 154, 167, 51, 0x01, 0xbb]
+                        assert send_fd_all_nb(c1, req1)
+                        if read_exact_timeout(c1, 10, 5_000_000_000) is .Some(r1) {
+                            assert r1[0] == 0x05 && r1[1] == 0x00
+                            assert send_fd_all_nb(c1, plain_init.init_bytes)
+                            assert send_fd_all_nb(c1, dc_req_ct.view_of())
+                            if read_exact_timeout(c1, 4, 5_000_000_000) is .Some(hdr1) {
+                                let hdr1_pt = plain_init.decryptor.apply_vec(hdr1.view_of())
+                                let body_len1: u64 = hdr1_pt[0].to_u64()
+                                    | (hdr1_pt[1].to_u64() << 8)
+                                    | (hdr1_pt[2].to_u64() << 16)
+                                    | (hdr1_pt[3].to_u64() << 24)
+                                if read_exact_timeout(c1, body_len1, 5_000_000_000) is .Some(body1_ct) {
+                                    let body1_pt = plain_init.decryptor.apply_vec(body1_ct.view_of())
+                                    let full1 = std.bytes.Bytes.with_capacity(4 + body_len1)
+                                    full1.push_bytes(hdr1_pt.view_of())
+                                    full1.push_bytes(body1_pt.view_of())
+                                    if (try freetg.crypto.decode_mtproto_packet(full1.view_of(), .Secure)) is .Ok(.Packet(p)) {
+                                        if p.body.view_of().eq(b"PONG_FROM_TG_DC2_OK!!!!!") {
+                                            socks_dc_ok.store(true, .Release)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Client 2: SOCKS5 -> Domain miniapp.example.test:<mini_port> (Mini App TCP relay)
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c2) {
+                    defer std.sys.Net.close_quiet(move c2)
+                    let _ = (try std.sys.Net.set_nonblocking(c2, true)).is_ok()
+                    assert send_fd_all_nb(c2, [0x05, 0x01, 0x00])
+                    if read_exact_timeout(c2, 2, 5_000_000_000) is .Some(m2) {
+                        assert m2[0] == 0x05 && m2[1] == 0x00
+                        let dom = b"miniapp.example.test"
+                        let req2 = std.bytes.Bytes.with_capacity(7 + dom.len())
+                        req2.push_byte(0x05)
+                        req2.push_byte(0x01)
+                        req2.push_byte(0x00)
+                        req2.push_byte(0x03)
+                        req2.push_byte(dom.len().to_u8())
+                        req2.push_bytes(dom)
+                        req2.push_u16_be(mini_port)
+                        assert send_fd_all_nb(c2, req2.view_of())
+                        if read_exact_timeout(c2, 10, 5_000_000_000) is .Some(r2) {
+                            assert r2[0] == 0x05 && r2[1] == 0x00
+                            let synth_ch = std.bytes.Bytes.with_capacity(48)
+                            synth_ch.push_byte(0x16)
+                            synth_ch.push_byte(0x03)
+                            synth_ch.push_byte(0x01)
+                            synth_ch.push_u16_be(43u16)
+                            synth_ch.push_str("xxxx")
+                            synth_ch.push_str("miniapp.example.test")
+                            while synth_ch.len() < 48 { synth_ch.push_byte(0x41) }
+                            assert send_fd_all_nb(c2, synth_ch.view_of())
+                            if read_exact_timeout(c2, 14, 5_000_000_000) is .Some(rep2) {
+                                if rep2.view_of().eq(b"MINIAPP_TLS_OK") {
+                                    socks_mini_ok.store(true, .Release)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Client 3: SOCKS5 unsupported CMD (UDP ASSOCIATE = 0x03) -> REP 0x07
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c3) {
+                    defer std.sys.Net.close_quiet(move c3)
+                    let _ = (try std.sys.Net.set_nonblocking(c3, true)).is_ok()
+                    assert send_fd_all_nb(c3, [0x05, 0x01, 0x00])
+                    if read_exact_timeout(c3, 2, 5_000_000_000) is .Some(_) {
+                        let req3: [u8; 10] = [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+                        assert send_fd_all_nb(c3, req3)
+                        if read_exact_timeout(c3, 10, 5_000_000_000) is .Some(r3) {
+                            if r3[0] == 0x05 && r3[1] == SOCKS5_REP_CMD_NOT_SUPPORTED {
+                                socks_reject_ok.store(true, .Release)
+                            }
+                        }
+                    }
+                }
+
+                // Client 4: MTProto dd-secret handshake starting with 0x05 0x01 0x00 -> still MTProto!
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c4) {
+                    defer std.sys.Net.close_quiet(move c4)
+                    let _ = (try std.sys.Net.set_nonblocking(c4, true)).is_ok()
+                    assert send_fd_all_nb(c4, hs05)
+                    assert send_fd_all_nb(c4, mt_req_ct.view_of())
+                    if read_exact_timeout(c4, 4, 5_000_000_000) is .Some(hdr4) {
+                        let hdr4_pt = c_dec.apply_vec(hdr4.view_of())
+                        let body_len4: u64 = hdr4_pt[0].to_u64()
+                            | (hdr4_pt[1].to_u64() << 8)
+                            | (hdr4_pt[2].to_u64() << 16)
+                            | (hdr4_pt[3].to_u64() << 24)
+                        if read_exact_timeout(c4, body_len4, 5_000_000_000) is .Some(body4_ct) {
+                            let body4_pt = c_dec.apply_vec(body4_ct.view_of())
+                            let full4 = std.bytes.Bytes.with_capacity(4 + body_len4)
+                            full4.push_bytes(hdr4_pt.view_of())
+                            full4.push_bytes(body4_pt.view_of())
+                            if (try freetg.crypto.decode_mtproto_packet(full4.view_of(), .Secure)) is .Ok(.Packet(p)) {
+                                if p.body.view_of().eq(b"PONG_FROM_TG_DC2_OK!!!!!") {
+                                    mtproto_0x05_ok.store(true, .Release)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                mini_stop.store(true, .Release)
+                std.tasks.Task.join_ok(move t_srv)
+                std.tasks.Task.join_ok(move t_dc1)
+                std.tasks.Task.join_ok(move t_dc2)
+                std.tasks.Task.join_ok(move t_mini)
+            }
+        }
+
+        assert socks_dc_ok.load(.Acquire)
+        assert socks_mini_ok.load(.Acquire)
+        assert got_mini_hello.load(.Acquire)
+        assert socks_reject_ok.load(.Acquire)
+        assert mtproto_0x05_ok.load(.Acquire)
+        assert saw_dc1.load(.Acquire) && saw_dc2.load(.Acquire)
+        let s_snap = Shared.with_mutex(stats) { mut s => s }
+        assert s_snap.connections_total == 4
+        assert s_snap.connections_bad == 0
+    } }
+}

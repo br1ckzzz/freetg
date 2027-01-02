@@ -1,4 +1,4 @@
-# FreeTG BloodCore (`v0.6.0`)
+# FreeTG BloodCore (`v0.7.0`)
 
 Нативное ядро FreeTG на языке [Blood](https://github.com/anomalyco/blood) (`v0.0.30`), развиваемое параллельно с Python-реализацией в ветке `exp/bloodcore`.
 
@@ -19,7 +19,7 @@
 | `transport/` (`freetg.transport`) | Линейный `TransportStream` (`Plain` Port 80 `ws://` / `Tls` Port 443 `wss://` поверх `tls.Tls`), Anti-DPI v2 стратегии фрагментации `ClientHello`, zero-alloc RFC 6455 `WsStream` с `Poll` FD, `http_get.blood` для HTTPS-обновления доменов. |
 | `carousel/` (`freetg.carousel`) | `DcCarouselPool` (15 Cloudflare Anycast IP + 19 встроенных доменов + декодер Flowseal Caesar), 3-раундовый 2-Arm Staggered Happy Eyeballs (`350 ms`), hot-DC пре-прогрев (`5 min` окно), TSPU auto-adaptation, изоляция Direct TG WS (включая постоянный skip при TLS Alert 70), `probe_deep_stream`, live-хуки `set_live_bypass` и `handle_system_resume`. |
 | `config/` (`freetg.config`) | Общий `config.json` с атомарным `.bak`-восстановлением, персистентный `carousel_cache.json`, ротируемый лог `proxy.log` с редакцией секретов (`rotating_log.blood`), JSONL IPC-протокол `--control-stdio` (`ipc_protocol.blood`). |
-| `proxy/` (`freetg.proxy`) | Многопортовый `std.sys.Poll`-сервер (`TcpProxyServer`), полнодуплексная `ClientSession` с dual-FD `Poll`-помпой, 64 KiB retry-буфером, WS `PING` keepalive (`35s`), пре-вормером и фоновым обновлением доменов/кеша. |
+| `proxy/` (`freetg.proxy`) | Двухпротокольный `std.sys.Poll`-сервер (`MTProto + RFC 1928 SOCKS5` с автодетектом на одном порту), полнодуплексная `ClientSession` с dual-FD `Poll`-помпой, 64 KiB retry-буфером, WS `PING` keepalive (`35s`), умный SOCKS5-маршрутизатор для Telegram Mini Apps (`telegram.org` / `t.me` → `149.154.167.220`, DC IP → Carousel, сторонние HTTPS → Anti-DPI `SniSplit`), пре-вормер с TTL-джиттером. |
 | `main.blood` (`freetg`) | CLI, `--selftest`, `--probe-ws`, `--probe-dc`, `--probe-deep`, `--control-stdio`, `--log-dir`, обработка `SIGINT`/`SIGTERM`. |
 
 > **TLS и крипто-бэкенд (`v0.6.0`):** продакшен-бинарник (`freetg.main`) использует аудируемый AWS-LC (`freetg_awslc.TlsLive` — TLS 1.2 + TLS 1.3, разблокирующий прямой маршрут `Direct TG WS` без `TLS Alert 70`) и аппаратное ускорение `AES-256-CTR` (AES-NI / ARMv8 CE через `AwsLcAesAccel`). Все 106+ детерминированных VM-тестов (`blood test freetg --engine vm`) продолжают работать полностью в чистом Blood (`tls.Disabled` / `Aes256CtrAccel.Software`), а FFI-шим проверяется нативным набором `blood test freetg_awslc --engine native`.
@@ -43,6 +43,10 @@
   - автономный C11 FFI-пакет `bloodcore/awslc/` (`freetg_awslc`: `TlsLive` поверх memory BIO с поддержкой TLS 1.2 и TLS 1.3 + `aes256_ctr_xor_blocks` на `EVP_aes_256_ctr`);
   - подключаемый сервис `freetg.crypto.Aes256CtrAccel` (`Software` в VM-тестах, `AwsLcAesAccel` в нативном `freetg.main`);
   - Windows PE `VERSIONINFO` метаданные (`FreeTG BloodCore 0.6.0`), прямые `Direct TG WS` соединения по TLS 1.2 без `Alert 70`, CI-проверка `freetg_awslc` + `freetg`.
+- [x] **Этап 9 (`v0.7.0`) — Двухпротокольный `MTProto + SOCKS5` (Telegram Mini Apps без прав админа) и TTL-джиттер пула:**
+  - автодетект RFC 1928 SOCKS5 vs 64-байтовый MTProto `obfs2` (включая `0x05`-префикс) на одном и том же порту (`tg://proxy` + `tg://socks`);
+  - умный SOCKS5-маршрутизатор (`proxy/socks5.blood`): `telegram.org` / `*.telegram.org` / `t.me` / `149.154.167.99` → живой `149.154.167.220:443`, Telegram DC IP → `DcCarouselPool` через `try_plain_obfs2_handshake`, сторонние HTTPS-бэкенды Mini Apps → dual-FD `Poll` TCP-релей с Anti-DPI TLS `SniSplit`;
+  - поканальный TTL-джиттер idle-пула (`45s / 66s / 81s`) и 180-секундное восстановление Direct TG WS.
 
 ## CLI-флаги
 

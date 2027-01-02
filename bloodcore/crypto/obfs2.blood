@@ -223,6 +223,114 @@ pub fn try_handshake(
     })
 }
 
+/// Verifies and decrypts a 64-byte direct Telegram client obfuscated2 handshake (without a
+/// proxy secret, as sent by Telegram Desktop over SOCKS5 to a Telegram DC IP).
+/// When the client leaves the 2-byte `dc_idx` field zeroed (relying on the destination IP),
+/// `(fallback_dc, fallback_is_test)` is used.
+pub fn try_plain_obfs2_handshake(
+    handshake: [u8],
+    fallback_dc: u16,
+    fallback_is_test: bool,
+) -> Option<ClientHandshake> needs { Aes256CtrAccel } {
+    if handshake.len() != HANDSHAKE_LEN {
+        return .None
+    }
+
+    let dec_prekey_iv: [u8; 48] = [0; 48]
+    for i in 0u64..48u64 {
+        dec_prekey_iv[i] = handshake[SKIP_LEN + i]
+    }
+    let dec_key: [u8; 32] = [0; 32]
+    for i in 0u64..PREKEY_LEN {
+        dec_key[i] = dec_prekey_iv[i]
+    }
+    let dec_iv: [u8; 16] = [0; 16]
+    for i in 0u64..IV_LEN {
+        dec_iv[i] = dec_prekey_iv[PREKEY_LEN + i]
+    }
+
+    let clt_dec = Aes256Ctr.new(dec_key, dec_iv)
+    let decrypted: [u8; 64] = [0; 64]
+    for i in 0u64..HANDSHAKE_LEN {
+        decrypted[i] = handshake[i]
+    }
+    clt_dec.apply_in_place(mut decrypted)
+
+    let proto_tag = match ProtoTag.from_bytes(decrypted[PROTO_TAG_POS..PROTO_TAG_POS + 4]) {
+        .Some(t) => t,
+        .None => {
+            std.mem.volatile_zero(mut dec_prekey_iv)
+            std.mem.volatile_zero(mut dec_key)
+            std.mem.volatile_zero(mut dec_iv)
+            std.mem.volatile_zero(mut decrypted)
+            clt_dec.wipe()
+            return .None
+        }
+    }
+
+    let dc_raw_u16: u16 = decrypted[DC_IDX_POS].to_u16() | (decrypted[DC_IDX_POS + 1].to_u16() << 8)
+    let dc_signed: i32 = dc_raw_u16.to_i16().to_i32()
+    let (dc_id, is_media, is_test_dc): (u16, bool, bool) = if dc_signed == 0 {
+        if fallback_dc == 0 || fallback_dc > 32767 {
+            std.mem.volatile_zero(mut dec_prekey_iv)
+            std.mem.volatile_zero(mut dec_key)
+            std.mem.volatile_zero(mut dec_iv)
+            std.mem.volatile_zero(mut decrypted)
+            clt_dec.wipe()
+            return .None
+        }
+        (fallback_dc, false, fallback_is_test)
+    } else {
+        let med = dc_signed < 0
+        let dc_abs: u32 = if med { (-dc_signed).to_u32() } else { dc_signed.to_u32() }
+        let tst = dc_abs >= 10000
+        let id_u32: u32 = if tst { dc_abs - 10000 } else { dc_abs }
+        if id_u32 == 0 || id_u32 > 32767 {
+            std.mem.volatile_zero(mut dec_prekey_iv)
+            std.mem.volatile_zero(mut dec_key)
+            std.mem.volatile_zero(mut dec_iv)
+            std.mem.volatile_zero(mut decrypted)
+            clt_dec.wipe()
+            return .None
+        }
+        (id_u32.to_u16(), med, tst)
+    }
+    let dc_idx: i16 = if is_media { (-(dc_id.to_i32())).to_i16() } else { dc_id.to_i16() }
+
+    // Server -> client cipher uses reversed prekey+IV, NOT advanced past the 64-byte init.
+    let enc_prekey_iv: [u8; 48] = [0; 48]
+    for i in 0u64..48u64 {
+        enc_prekey_iv[i] = dec_prekey_iv[47 - i]
+    }
+    let enc_key: [u8; 32] = [0; 32]
+    for i in 0u64..PREKEY_LEN {
+        enc_key[i] = enc_prekey_iv[i]
+    }
+    let enc_iv: [u8; 16] = [0; 16]
+    for i in 0u64..IV_LEN {
+        enc_iv[i] = enc_prekey_iv[PREKEY_LEN + i]
+    }
+    let clt_enc = Aes256Ctr.new(enc_key, enc_iv)
+
+    std.mem.volatile_zero(mut dec_prekey_iv)
+    std.mem.volatile_zero(mut dec_key)
+    std.mem.volatile_zero(mut dec_iv)
+    std.mem.volatile_zero(mut enc_prekey_iv)
+    std.mem.volatile_zero(mut enc_key)
+    std.mem.volatile_zero(mut enc_iv)
+    std.mem.volatile_zero(mut decrypted)
+
+    .Some(ClientHandshake {
+        dc_id,
+        dc_idx,
+        is_media,
+        is_test_dc,
+        proto_tag,
+        decryptor: clt_dec,
+        encryptor: clt_enc,
+    })
+}
+
 /// Builds an upstream Telegram DC obfuscated2 handshake (no proxy secret) from caller-supplied entropy.
 pub fn build_relay_init_from_entropy(
     rnd64: [u8; 64],

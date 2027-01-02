@@ -1,7 +1,7 @@
 /// Experimental FreeTG BloodCore CLI entry point (parity with `run_freetg.py`).
 namespace freetg
 
-pub const VERSION: str = "0.6.0"
+pub const VERSION: str = "0.7.0"
 
 /// Hardware-accelerated AES-256-CTR backend backed by AWS-LC `EVP_aes_256_ctr()` (AES-NI / ARMv8 CE).
 priv layer AwsLcAesAccel: freetg.crypto.Aes256CtrAccel needs { freetg_awslc.Sys } {
@@ -1218,7 +1218,7 @@ test "main_selftest_passes_under_fixed_random" {
 }
 
 test "main_cli_parse_and_resolve_config_parity" {
-    assert VERSION == "0.6.0"
+    assert VERSION == "0.7.0"
     assert parse_cli_args(["--help"])? == .Help
     assert parse_cli_args(["--version"])? == .Version
     assert parse_cli_args(["--selftest"])? == .Selftest

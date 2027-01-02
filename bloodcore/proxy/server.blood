@@ -109,13 +109,16 @@ pub fn format_startup_banner(
     for i in 0u64..bound_ports.len() {
         let port = bound_ports[i]
         let link = freetg.config.tg_proxy_url(cfg.host, port, cfg.secret_hex())
+        let socks_link = freetg.config.tg_socks_url(cfg.host, port)
         out.push_str("  Listen        : ")
         out.push_str(cfg.host)
         out.push_str(":")
         out.push_u64(port.to_u64())
         out.push_str("\n  Connect link  : ")
         out.push_str(link)
-        out.push_str("\n")
+        out.push_str("\n  SOCKS5 link   : ")
+        out.push_str(socks_link)
+        out.push_str(" (Mini Apps + MTProto)\n")
     }
     out.push_str("================================================================\n")
     out.to_str() ?? ""
@@ -350,14 +353,126 @@ pub fn dispatch_ipc_command(
     }
 }
 
-/// Handles one accepted local Telegram TCP client socket: reads the 64-byte obfs2 handshake,
-/// validates the `dd`-secret, and executes `run_client_session`.
+priv enum InitialClientFrame {
+    Socks5 { greeting: Vec<u8> }
+    Mtproto { handshake: [u8; 64] }
+    Closed
+}
+
+/// Reads the initial client bytes on `client_fd` and distinguishes an RFC 1928 SOCKS5 greeting
+/// (`0x05 <nmethods> <methods...>`, client pauses waiting for 2-byte server reply) from a 64-byte
+/// MTProto obfuscated2 handshake (client streams all 64 bytes without waiting).
+priv fn read_initial_client_frame(
+    fd: std.os.Fd,
+    timeout_ns: u64,
+) -> InitialClientFrame needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let buf = std.bytes.Bytes.with_capacity(freetg.crypto.HANDSHAKE_LEN)
+    let start_ns = std.sys.Clock.now()
+
+    // Wait for the first non-empty read (up to 64 bytes).
+    while buf.len() == 0 {
+        match (try std.sys.Net.recv_upto(fd, mut buf, freetg.crypto.HANDSHAKE_LEN)) {
+            .Ok(0) => return .Closed,
+            .Ok(_) => break,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    return .Closed
+                }
+                if std.sys.Clock.now() >= start_ns + timeout_ns {
+                    return .Closed
+                }
+                let ok = try {
+                    std.tasks.sleep(std.time.millis(2))?
+                    true
+                } catch {
+                    std.tasks.Cancelled {} => false
+                }
+                if !ok {
+                    return .Closed
+                }
+            }
+        }
+    }
+
+    // Fast path: if byte 0 is 0x05 and fewer than 64 bytes arrived, check for a SOCKS5 greeting.
+    if buf.len() < freetg.crypto.HANDSHAKE_LEN && buf.view_of()[0] == SOCKS5_VER {
+        if buf.len() < 2 {
+            let need = 2 - buf.len()
+            let .Some(extra) = read_exact_timeout(fd, need, 2_000_000_000) else {
+                return .Closed
+            }
+            buf.push_bytes(extra.view_of())
+        }
+        let nmethods = buf.view_of()[1].to_u64()
+        if nmethods >= 1 && nmethods <= 16 {
+            let greet_len = 2 + nmethods
+            if buf.len() < greet_len {
+                let need = greet_len - buf.len()
+                let .Some(extra) = read_exact_timeout(fd, need, 2_000_000_000) else {
+                    return .Closed
+                }
+                buf.push_bytes(extra.view_of())
+            }
+            if buf.len() == greet_len && is_socks5_greeting(buf.view_of()) {
+                // Brief 5 ms peek: a SOCKS5 client waits for our 2-byte auth reply, whereas a
+                // fragmented MTProto obfs2 handshake starting with 0x05 has more bytes in flight.
+                let _ = (try std.tasks.sleep(std.time.millis(5))).is_ok()
+                match (try std.sys.Net.recv_upto(fd, mut buf, freetg.crypto.HANDSHAKE_LEN - buf.len())) {
+                    .Ok(0) => return .Closed,
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        if e.kind is .WouldBlock {
+                            return .Socks5 { greeting: std.bytes.Bytes.into_vec(move buf) }
+                        }
+                        return .Closed
+                    }
+                }
+            }
+        }
+    }
+
+    // Finish reading the 64-byte MTProto obfuscated2 handshake.
+    while buf.len() < freetg.crypto.HANDSHAKE_LEN {
+        let want = freetg.crypto.HANDSHAKE_LEN - buf.len()
+        match (try std.sys.Net.recv_upto(fd, mut buf, want)) {
+            .Ok(0) => return .Closed,
+            .Ok(_) => continue,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    return .Closed
+                }
+                if std.sys.Clock.now() >= start_ns + timeout_ns {
+                    return .Closed
+                }
+                let ok = try {
+                    std.tasks.sleep(std.time.millis(2))?
+                    true
+                } catch {
+                    std.tasks.Cancelled {} => false
+                }
+                if !ok {
+                    return .Closed
+                }
+            }
+        }
+    }
+
+    let hs_arr: [u8; 64] = [0; 64]
+    let v = buf.view_of()
+    for i in 0u64..64u64 {
+        hs_arr[i] = v[i]
+    }
+    .Mtproto { handshake: hs_arr }
+}
+
+/// Handles one accepted local client socket: auto-detects RFC 1928 SOCKS5 (Telegram Mini Apps +
+/// MTProto) vs 64-byte MTProto `dd`-secret obfs2 handshake and dispatches accordingly.
 pub fn handle_client_socket(
     move client_fd: std.os.Fd,
     secret: [u8; 16],
     pool: freetg.carousel.DcCarouselPool,
     stats: Shared<Mutex<ServerStats>>,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer, freetg.crypto.Aes256CtrAccel } {
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer, freetg.crypto.Aes256CtrAccel } {
     let verbose = pool.config().verbose
     Shared.with_mutex(stats) { mut st =>
         st.connections_total += 1
@@ -370,30 +485,29 @@ pub fn handle_client_socket(
     }
 
     let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).is_ok()
-    let hs_opt = read_exact_timeout(client_fd, freetg.crypto.HANDSHAKE_LEN, HANDSHAKE_TIMEOUT_NS)
-    let .Some(hs_vec) = hs_opt else {
-        if verbose { std.sys.Stdio.eprintln("[session] client closed/timed out before 64B handshake") }
-        std.sys.Net.close_quiet(move client_fd)
-        return
+    match read_initial_client_frame(client_fd, HANDSHAKE_TIMEOUT_NS) {
+        .Closed => {
+            if verbose { std.sys.Stdio.eprintln("[session] client closed/timed out before handshake") }
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        .Socks5 { greeting } => {
+            handle_socks5_session(move client_fd, greeting.view_of(), pool)
+            return
+        }
+        .Mtproto { handshake: hs_arr } => {
+            let .Some(hs) = freetg.crypto.try_handshake(hs_arr, secret) else {
+                Shared.with_mutex(stats) { mut st => st.connections_bad += 1 }
+                if verbose { std.sys.Stdio.eprintln("[session] bad MTProto handshake rejected") }
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            if verbose {
+                std.sys.Stdio.eprintln("[session] handshake ok -> DC${hs.dc_id} idx=${hs.dc_idx} media=${hs.is_media} test=${hs.is_test_dc}")
+            }
+            run_client_session(move client_fd, mut hs, pool)
+        }
     }
-    if hs_vec.len() != 64 {
-        std.sys.Net.close_quiet(move client_fd)
-        return
-    }
-    let hs_arr: [u8; 64] = [0; 64]
-    for i in 0u64..64u64 {
-        hs_arr[i] = hs_vec[i]
-    }
-    let .Some(hs) = freetg.crypto.try_handshake(hs_arr, secret) else {
-        Shared.with_mutex(stats) { mut st => st.connections_bad += 1 }
-        if verbose { std.sys.Stdio.eprintln("[session] bad MTProto handshake rejected") }
-        std.sys.Net.close_quiet(move client_fd)
-        return
-    }
-    if verbose {
-        std.sys.Stdio.eprintln("[session] handshake ok -> DC${hs.dc_id} idx=${hs.dc_idx} media=${hs.is_media} test=${hs.is_test_dc}")
-    }
-    run_client_session(move client_fd, mut hs, pool)
 }
 
 priv fn is_addr_in_use(err: std.sys.IoError) -> bool {
@@ -452,7 +566,7 @@ priv fn run_client_worker(
     jobs_ch: std.sync.Channel<ClientJob>,
     secret: [u8; 16],
     stats: Shared<Mutex<ServerStats>>,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer, freetg.crypto.Aes256CtrAccel } {
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer, freetg.crypto.Aes256CtrAccel } {
     loop {
         match (try jobs_ch.recv()) {
             .Ok(job) => {

@@ -1,0 +1,787 @@
+/// Dual-protocol RFC 1928 SOCKS5 server with smart Telegram WebView2 / Mini Apps routing,
+/// Telegram DC Carousel bridging, and user-space Anti-DPI TLS ClientHello fragmentation.
+namespace freetg.proxy
+
+/// RFC 1928 SOCKS5 protocol constants.
+pub const SOCKS5_VER: u8 = 0x05
+pub const SOCKS5_AUTH_NONE: u8 = 0x00
+pub const SOCKS5_AUTH_NO_ACCEPTABLE: u8 = 0xff
+pub const SOCKS5_CMD_CONNECT: u8 = 0x01
+pub const SOCKS5_ATYP_IPV4: u8 = 0x01
+pub const SOCKS5_ATYP_DOMAIN: u8 = 0x03
+pub const SOCKS5_ATYP_IPV6: u8 = 0x04
+
+/// RFC 1928 SOCKS5 reply codes.
+pub const SOCKS5_REP_SUCCEEDED: u8 = 0x00
+pub const SOCKS5_REP_GENERAL_FAILURE: u8 = 0x01
+pub const SOCKS5_REP_HOST_UNREACHABLE: u8 = 0x04
+pub const SOCKS5_REP_CONN_REFUSED: u8 = 0x05
+pub const SOCKS5_REP_CMD_NOT_SUPPORTED: u8 = 0x07
+pub const SOCKS5_REP_ATYP_NOT_SUPPORTED: u8 = 0x08
+
+/// Reachable Telegram Web / WebSocket gateway IP that serves `telegram.org`,
+/// `webappinternal.telegram.org`, and `t.me` with official TLS certificates when
+/// the default frontend IP `149.154.167.99` is IP-blocked by the ISP.
+pub const TG_WEB_GATEWAY_IP: str = "149.154.167.220"
+
+/// Default Telegram web frontend IP frequently IP-blocked on Russian ISPs.
+pub const TG_BLOCKED_WEB_IP: str = "149.154.167.99"
+
+priv const SOCKS5_CONNECT_TIMEOUT_MS: u64 = 5_000
+priv const SOCKS5_REQUEST_TIMEOUT_NS: u64 = 10_000_000_000
+priv const SOCKS5_IDLE_TIMEOUT_NS: u64 = 180_000_000_000
+priv const SOCKS5_POLL_MAX_TIMEOUT_NS: u64 = 250_000_000
+priv const SOCKS5_RELAY_CHUNK_BYTES: u64 = 16_384
+priv const SOCKS5_POLL_TOKEN_CLIENT: u64 = 1
+priv const SOCKS5_POLL_TOKEN_REMOTE: u64 = 2
+
+/// Decoded SOCKS5 destination address.
+@derive(Eq, Show)
+pub enum Socks5Addr {
+    Ipv4 { ip: str },
+    Domain { host: str },
+    Ipv6 { ip: str },
+}
+
+/// Decoded SOCKS5 `CONNECT` target `(addr, port)`.
+@derive(Eq, Show)
+pub struct Socks5Target {
+    pub addr: Socks5Addr
+    pub port: u16
+}
+
+/// Routing decision for a SOCKS5 `CONNECT` target.
+@derive(Eq, Show)
+pub enum Socks5Route {
+    /// Telegram web/Mini-App frontend (`telegram.org`, `*.telegram.org`, `t.me`, `149.154.167.99`)
+    /// redirected to reachable `149.154.167.220:<port>`.
+    TgWebGateway { host: str, port: u16 },
+    /// Telegram MTProto datacenter IP bridged through `DcCarouselPool` (`run_client_session`).
+    TelegramDc { dc: u16, is_test_dc: bool, ip: str, port: u16 },
+    /// Third-party HTTPS/TCP host (Mini App backends, APIs) relayed with Anti-DPI TLS fragmentation on 443.
+    DirectTcp { addr: Socks5Addr, port: u16 },
+}
+
+/// Returns `true` iff `buf` is a well-formed RFC 1928 SOCKS5 client greeting
+/// (`VER=0x05`, `1 <= NMETHODS <= 16`, exact length `2 + NMETHODS`, valid method codes).
+pub fn is_socks5_greeting(buf: [u8]) -> bool {
+    if buf.len() < 3 || buf.len() > 18 {
+        return false
+    }
+    if buf[0] != SOCKS5_VER {
+        return false
+    }
+    let nmethods = buf[1].to_u64()
+    if nmethods == 0 || nmethods > 16 || 2 + nmethods != buf.len() {
+        return false
+    }
+    for i in 0u64..nmethods {
+        let m = buf[2 + i]
+        if !(m <= 0x09 || m == 0x80 || m == 0xff) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` iff a SOCKS5 greeting offers `NO AUTHENTICATION REQUIRED` (`0x00`).
+pub fn socks5_greeting_offers_no_auth(greeting: [u8]) -> bool {
+    if !is_socks5_greeting(greeting) {
+        return false
+    }
+    let nmethods = greeting[1].to_u64()
+    for i in 0u64..nmethods {
+        if greeting[2 + i] == SOCKS5_AUTH_NONE {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses a dotted IPv4 address into 4 octets, returning `.None` if malformed.
+pub fn parse_ipv4_octets(ip: str) -> Option<[u8; 4]> {
+    let s = ip.trim()
+    if s.is_empty() || s.len() > 15 {
+        return .None
+    }
+    let out: [u8; 4] = [0; 4]
+    let part: u64 = 0
+    let val: u64 = 0
+    let digits: u64 = 0
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '.' {
+            if digits == 0 || part >= 3 || val > 255 {
+                return .None
+            }
+            out[part] = val.to_u8()
+            part += 1
+            val = 0
+            digits = 0
+        } else if b >= '0' && b <= '9' {
+            if digits > 0 && val == 0 {
+                return .None
+            }
+            val = val * 10 + (b - '0').to_u64()
+            digits += 1
+            if digits > 3 || val > 255 {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    if part != 3 || digits == 0 || val > 255 {
+        return .None
+    }
+    out[3] = val.to_u8()
+    .Some(out)
+}
+
+/// Formats 4 IPv4 bytes as `"a.b.c.d"`.
+pub fn format_ipv4_bytes(b: [u8]) -> str {
+    if b.len() < 4 {
+        return "0.0.0.0"
+    }
+    "${b[0]}.${b[1]}.${b[2]}.${b[3]}"
+}
+
+/// Formats 16 IPv6 bytes as 8 colon-separated hex groups (`xxxx:...:xxxx`).
+pub fn format_ipv6_bytes(b: [u8]) -> str {
+    if b.len() < 16 {
+        return "::"
+    }
+    let hex_chars: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ]
+    let out = std.bytes.Bytes.with_capacity(39)
+    for g in 0u64..8u64 {
+        if g > 0 {
+            out.push_byte(':')
+        }
+        let hi = b[g * 2]
+        let lo = b[g * 2 + 1]
+        out.push_byte(hex_chars[((hi >> 4) & 0x0f).to_u64()])
+        out.push_byte(hex_chars[(hi & 0x0f).to_u64()])
+        out.push_byte(hex_chars[((lo >> 4) & 0x0f).to_u64()])
+        out.push_byte(hex_chars[(lo & 0x0f).to_u64()])
+    }
+    out.to_str() ?? "::"
+}
+
+/// Returns `true` if `host` is a Telegram web/Mini-App frontend domain served by `149.154.167.220`.
+pub fn is_telegram_web_host(host: str) -> bool {
+    let trimmed = std.text.ascii_lower_str(host.trim())
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == '.' {
+        end -= 1
+    }
+    if end == 0 {
+        return false
+    }
+    let h: view str = trimmed[0..end]
+    h == "telegram.org"
+        || h.ends_with(".telegram.org")
+        || h == "t.me"
+        || h.ends_with(".t.me")
+        || h == "telegram.me"
+        || h.ends_with(".telegram.me")
+}
+
+/// Classifies an IPv4 address belonging to Telegram's MTProto datacenters into `(dc_id, is_test_dc)`.
+/// Intentionally excludes `149.154.167.99` (web frontend) and `149.154.167.220` (web/WS gateway).
+pub fn classify_telegram_dc_ip(ip: str) -> Option<(u16, bool)> {
+    let .Some(o) = parse_ipv4_octets(ip) else {
+        return .None
+    }
+    if o[0] == 149 && o[1] == 154 {
+        if o[2] == 167 && (o[3] == 99 || o[3] == 220) {
+            return .None
+        }
+        // Test DCs
+        if o[2] == 175 && o[3] == 10 { return .Some((1, true)) }
+        if o[2] == 167 && o[3] == 40 { return .Some((2, true)) }
+        if o[2] == 175 && o[3] == 117 { return .Some((3, true)) }
+        // Production DCs
+        if o[2] == 175 {
+            if o[3] >= 100 && o[3] <= 119 {
+                return .Some((3, false))
+            }
+            return .Some((1, false))
+        }
+        if o[2] == 167 {
+            if o[3] >= 90 && o[3] <= 98 {
+                return .Some((4, false))
+            }
+            return .Some((2, false))
+        }
+        if o[2] == 166 { return .Some((2, false)) }
+        if o[2] == 164 || o[2] == 165 { return .Some((4, false)) }
+        if o[2] == 171 { return .Some((5, false)) }
+        if o[2] >= 160 && o[2] <= 175 {
+            return .Some((2, false))
+        }
+        return .None
+    }
+    if o[0] == 91 && o[1] == 105 && (o[2] == 192 || o[2] == 193) {
+        return .Some((203, false))
+    }
+    if o[0] == 91 && o[1] == 108 {
+        if o[2] >= 56 && o[2] <= 59 { return .Some((5, false)) }
+        if o[2] >= 4 && o[2] <= 23 { return .Some((2, false)) }
+    }
+    .None
+}
+
+/// Decides how BloodCore's SOCKS5 handler should route `target`.
+pub fn classify_socks5_route(target: Socks5Target) -> Socks5Route {
+    match target.addr {
+        .Domain { host } => {
+            if is_telegram_web_host(host) {
+                .TgWebGateway { host: host.clone(), port: target.port }
+            } else {
+                .DirectTcp { addr: .Domain { host: host.clone() }, port: target.port }
+            }
+        }
+        .Ipv4 { ip } => {
+            if ip == TG_BLOCKED_WEB_IP || ip == TG_WEB_GATEWAY_IP {
+                .TgWebGateway { host: ip.clone(), port: target.port }
+            } else if (target.port == 443 || target.port == 80 || target.port == 5222) {
+                match classify_telegram_dc_ip(ip) {
+                    .Some((dc, is_test_dc)) => .TelegramDc {
+                        dc,
+                        is_test_dc,
+                        ip: ip.clone(),
+                        port: target.port,
+                    },
+                    .None => .DirectTcp { addr: .Ipv4 { ip: ip.clone() }, port: target.port },
+                }
+            } else {
+                .DirectTcp { addr: .Ipv4 { ip: ip.clone() }, port: target.port }
+            }
+        }
+        .Ipv6 { ip } => .DirectTcp { addr: .Ipv6 { ip: ip.clone() }, port: target.port },
+    }
+}
+
+priv fn send_socks5_reply(fd: std.os.Fd, rep: u8) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let reply: [u8; 10] = [SOCKS5_VER, rep, 0x00, SOCKS5_ATYP_IPV4, 0, 0, 0, 0, 0, 0]
+    send_fd_all_nb(fd, reply)
+}
+
+priv enum ReadRequestOutcome {
+    Target { target: Socks5Target }
+    Reject { rep: u8 }
+    Closed
+}
+
+priv fn read_socks5_request(
+    fd: std.os.Fd,
+) -> ReadRequestOutcome needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(hdr) = read_exact_timeout(fd, 4, SOCKS5_REQUEST_TIMEOUT_NS) else {
+        return .Closed
+    }
+    if hdr.len() != 4 || hdr[0] != SOCKS5_VER {
+        return .Closed
+    }
+    let cmd = hdr[1]
+    let atyp = hdr[3]
+    if cmd != SOCKS5_CMD_CONNECT {
+        return .Reject { rep: SOCKS5_REP_CMD_NOT_SUPPORTED }
+    }
+
+    if atyp == SOCKS5_ATYP_IPV4 {
+        let .Some(rest) = read_exact_timeout(fd, 6, SOCKS5_REQUEST_TIMEOUT_NS) else {
+            return .Closed
+        }
+        let ip = format_ipv4_bytes(rest.view_of()[0..4])
+        let port = (rest[4].to_u16() << 8) | rest[5].to_u16()
+        return .Target { target: Socks5Target { addr: .Ipv4 { ip }, port } }
+    }
+
+    if atyp == SOCKS5_ATYP_DOMAIN {
+        let .Some(len_buf) = read_exact_timeout(fd, 1, SOCKS5_REQUEST_TIMEOUT_NS) else {
+            return .Closed
+        }
+        let dlen = len_buf[0].to_u64()
+        if dlen == 0 {
+            return .Reject { rep: SOCKS5_REP_ATYP_NOT_SUPPORTED }
+        }
+        let .Some(rest) = read_exact_timeout(fd, dlen + 2, SOCKS5_REQUEST_TIMEOUT_NS) else {
+            return .Closed
+        }
+        let host = std.text.from_utf8_lossy(rest.view_of()[0..dlen])
+        let port = (rest[dlen].to_u16() << 8) | rest[dlen + 1].to_u16()
+        return .Target { target: Socks5Target { addr: .Domain { host }, port } }
+    }
+
+    if atyp == SOCKS5_ATYP_IPV6 {
+        let .Some(rest) = read_exact_timeout(fd, 18, SOCKS5_REQUEST_TIMEOUT_NS) else {
+            return .Closed
+        }
+        let ip = format_ipv6_bytes(rest.view_of()[0..16])
+        let port = (rest[16].to_u16() << 8) | rest[17].to_u16()
+        return .Target { target: Socks5Target { addr: .Ipv6 { ip }, port } }
+    }
+
+    .Reject { rep: SOCKS5_REP_ATYP_NOT_SUPPORTED }
+}
+
+priv fn dial_tcp_ip_nb(
+    ip: str,
+    port: u16,
+    timeout_ms: u64,
+) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let .Ok(addr) = (try std.sys.SocketAddr.parse_ip(ip, port)) else {
+        return .None
+    }
+    let timeout = freetg.transport.timeout_ms_to_timespec(timeout_ms)
+    let .Ok(fd) = (try std.sys.Net.connect(addr, timeout)) else {
+        return .None
+    }
+    let _ = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+    .Some(fd)
+}
+
+priv fn dial_socks5_addr(
+    addr: Socks5Addr,
+    port: u16,
+) -> Option<std.os.Fd> needs { std.sys.Dns, std.sys.Net } {
+    match addr {
+        .Ipv4 { ip } => {
+            let connect_ip = if ip == TG_BLOCKED_WEB_IP { TG_WEB_GATEWAY_IP } else { ip }
+            dial_tcp_ip_nb(connect_ip, port, SOCKS5_CONNECT_TIMEOUT_MS)
+        }
+        .Ipv6 { ip } => dial_tcp_ip_nb(ip, port, SOCKS5_CONNECT_TIMEOUT_MS),
+        .Domain { host } => {
+            if is_telegram_web_host(host) {
+                return dial_tcp_ip_nb(TG_WEB_GATEWAY_IP, port, SOCKS5_CONNECT_TIMEOUT_MS)
+            }
+            let .Ok(resolved) = (try std.sys.Dns.resolve(host)) else {
+                return .None
+            }
+            // Prefer IPv4 addresses first, substituting TG_WEB_GATEWAY_IP if DNS returns blocked .99.
+            for raw_ip in resolved {
+                let ip = raw_ip.trim()
+                if !ip.is_empty() && ip.contains(".") && !ip.contains(":") {
+                    let dial_ip = if ip == TG_BLOCKED_WEB_IP { TG_WEB_GATEWAY_IP } else { ip.clone() }
+                    if dial_tcp_ip_nb(dial_ip, port, SOCKS5_CONNECT_TIMEOUT_MS) is .Some(fd) {
+                        return .Some(fd)
+                    }
+                }
+            }
+            for raw_ip in resolved {
+                let ip = raw_ip.trim()
+                if !ip.is_empty() && ip.contains(":") {
+                    if dial_tcp_ip_nb(ip.clone(), port, SOCKS5_CONNECT_TIMEOUT_MS) is .Some(fd) {
+                        return .Some(fd)
+                    }
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Sends a TLS ClientHello chunk over `remote_fd`, applying `strategy` when `data` begins with
+/// a TLS Handshake record (`0x16 0x03`). Pure TCP-segment splits (`SniSplit` / `MultiCutSni`)
+/// remain 100% RFC-compliant with all HTTPS servers.
+pub fn send_first_relay_chunk(
+    remote_fd: std.os.Fd,
+    data: [u8],
+    sni_hint: str,
+    strategy: freetg.transport.TlsFragStrategy,
+) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    if data.len() == 0 {
+        return true
+    }
+    let is_tls_client_hello = data.len() >= 10 && data[0] == 0x16 && data[1] == 0x03
+    if !is_tls_client_hello {
+        return send_fd_all_nb(remote_fd, data)
+    }
+
+    match strategy {
+        .None => send_fd_all_nb(remote_fd, data),
+        .SniSplit => {
+            if freetg.transport.split_client_hello_around_sni(data, sni_hint) is .Some(cut) {
+                if !send_fd_all_nb(remote_fd, data[0..cut]) {
+                    return false
+                }
+                let _ = (try std.tasks.sleep(std.time.millis(2))).is_ok()
+                send_fd_all_nb(remote_fd, data[cut..data.len()])
+            } else {
+                send_fd_all_nb(remote_fd, data)
+            }
+        }
+        .RecordSplit2 => {
+            if freetg.transport.split_tls_record_into_two(data, 2) is .Some(two_recs) {
+                let first_end: u64 = 7
+                if !send_fd_all_nb(remote_fd, two_recs.view_of()[0..first_end]) {
+                    return false
+                }
+                let _ = (try std.tasks.sleep(std.time.millis(2))).is_ok()
+                send_fd_all_nb(remote_fd, two_recs.view_of()[first_end..two_recs.len()])
+            } else {
+                send_fd_all_nb(remote_fd, data)
+            }
+        }
+        .MultiCutSni => {
+            let cuts = freetg.transport.multi_cut_sni_offsets(data, sni_hint)
+            if cuts.is_empty() {
+                return send_fd_all_nb(remote_fd, data)
+            }
+            let pos: u64 = 0
+            for i in 0u64..cuts.len() {
+                let cut = cuts[i]
+                if cut > pos && cut < data.len() {
+                    if !send_fd_all_nb(remote_fd, data[pos..cut]) {
+                        return false
+                    }
+                    let _ = (try std.tasks.sleep(std.time.millis(2))).is_ok()
+                    pos = cut
+                }
+            }
+            if pos < data.len() {
+                send_fd_all_nb(remote_fd, data[pos..data.len()])
+            } else {
+                true
+            }
+        }
+    }
+}
+
+priv fn open_duplex_poller(
+    client_fd: std.os.Fd,
+    remote_fd: std.os.Fd,
+) -> Option<std.sys.Poller> needs { std.sys.Poll } {
+    let .Ok(poller) = (try std.sys.Poll.open()) else {
+        return .None
+    }
+    let interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(client_fd), std.sys.Token { raw: SOCKS5_POLL_TOKEN_CLIENT }, interest)).is_err() {
+        let _ = (try std.sys.Poll.close(mut poller)).is_ok()
+        return .None
+    }
+    if (try std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(remote_fd), std.sys.Token { raw: SOCKS5_POLL_TOKEN_REMOTE }, interest)).is_err() {
+        let _ = (try std.sys.Poll.close(mut poller)).is_ok()
+        return .None
+    }
+    .Some(poller)
+}
+
+priv fn relay_tcp_duplex(
+    move client_fd: std.os.Fd,
+    move remote_fd: std.os.Fd,
+    initial_client_bytes: [u8],
+    sni_hint: str,
+    frag_strategy: freetg.transport.TlsFragStrategy,
+    pool: freetg.carousel.DcCarouselPool,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move client_fd)
+    defer std.sys.Net.close_quiet(move remote_fd)
+
+    let total_tx: u64 = 0
+    let total_rx: u64 = 0
+    let first_tx = true
+
+    if initial_client_bytes.len() > 0 {
+        if !send_first_relay_chunk(remote_fd, initial_client_bytes, sni_hint, frag_strategy) {
+            return
+        }
+        total_tx += initial_client_bytes.len()
+        first_tx = false
+    }
+
+    let c2r_buf = std.bytes.Bytes.with_capacity(SOCKS5_RELAY_CHUNK_BYTES)
+    let r2c_buf = std.bytes.Bytes.with_capacity(SOCKS5_RELAY_CHUNK_BYTES)
+    let events = Vec.with_capacity<std.sys.PollEvent>(8)
+
+    let poller_opt = open_duplex_poller(client_fd, remote_fd)
+    let last_activity_ns = std.sys.Clock.now()
+
+    match move poller_opt {
+        .Some(poller) => {
+            defer {
+                let _ = (try std.sys.Poll.close(mut poller)).is_ok()
+            }
+            let is_sys = poller.is_system()
+            loop {
+                let progressed = false
+
+                // Drain client -> remote
+                c2r_buf.clear()
+                match (try std.sys.Net.recv_upto(client_fd, mut c2r_buf, SOCKS5_RELAY_CHUNK_BYTES)) {
+                    .Ok(0) => break,
+                    .Ok(n) => {
+                        progressed = true
+                        let ok = if first_tx {
+                            first_tx = false
+                            send_first_relay_chunk(remote_fd, c2r_buf.view_of(), sni_hint, frag_strategy)
+                        } else {
+                            send_fd_all_nb(remote_fd, c2r_buf.view_of())
+                        }
+                        if !ok {
+                            break
+                        }
+                        total_tx += n
+                        last_activity_ns = std.sys.Clock.now()
+                    }
+                    .Err(e) => {
+                        if !(e.kind is .WouldBlock) {
+                            break
+                        }
+                    }
+                }
+
+                // Drain remote -> client
+                r2c_buf.clear()
+                match (try std.sys.Net.recv_upto(remote_fd, mut r2c_buf, SOCKS5_RELAY_CHUNK_BYTES)) {
+                    .Ok(0) => break,
+                    .Ok(n) => {
+                        progressed = true
+                        if !send_fd_all_nb(client_fd, r2c_buf.view_of()) {
+                            break
+                        }
+                        total_rx += n
+                        last_activity_ns = std.sys.Clock.now()
+                    }
+                    .Err(e) => {
+                        if !(e.kind is .WouldBlock) {
+                            break
+                        }
+                    }
+                }
+
+                if progressed {
+                    continue
+                }
+
+                let now_ns = std.sys.Clock.now()
+                if now_ns >= last_activity_ns + SOCKS5_IDLE_TIMEOUT_NS {
+                    break
+                }
+
+                if is_sys {
+                    match (try std.sys.Poll.wait(mut poller, mut events, .Some(SOCKS5_POLL_MAX_TIMEOUT_NS))) {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            let retryable = match e.kind {
+                                .TimedOut | .WouldBlock => true,
+                                .Other { code } => code == std.os.EINTR || code == 10004,
+                                _ => false,
+                            }
+                            if !retryable {
+                                break
+                            }
+                        }
+                    }
+                } else {
+                    let slept = try {
+                        std.tasks.sleep(std.time.millis(2))?
+                        true
+                    } catch {
+                        std.tasks.Cancelled {} => false
+                    }
+                    if !slept {
+                        break
+                    }
+                }
+            }
+        }
+        .None => {
+            loop {
+                let progressed = false
+                c2r_buf.clear()
+                match (try std.sys.Net.recv_upto(client_fd, mut c2r_buf, SOCKS5_RELAY_CHUNK_BYTES)) {
+                    .Ok(0) => break,
+                    .Ok(n) => {
+                        progressed = true
+                        let ok = if first_tx {
+                            first_tx = false
+                            send_first_relay_chunk(remote_fd, c2r_buf.view_of(), sni_hint, frag_strategy)
+                        } else {
+                            send_fd_all_nb(remote_fd, c2r_buf.view_of())
+                        }
+                        if !ok {
+                            break
+                        }
+                        total_tx += n
+                        last_activity_ns = std.sys.Clock.now()
+                    }
+                    .Err(e) => {
+                        if !(e.kind is .WouldBlock) {
+                            break
+                        }
+                    }
+                }
+
+                r2c_buf.clear()
+                match (try std.sys.Net.recv_upto(remote_fd, mut r2c_buf, SOCKS5_RELAY_CHUNK_BYTES)) {
+                    .Ok(0) => break,
+                    .Ok(n) => {
+                        progressed = true
+                        if !send_fd_all_nb(client_fd, r2c_buf.view_of()) {
+                            break
+                        }
+                        total_rx += n
+                        last_activity_ns = std.sys.Clock.now()
+                    }
+                    .Err(e) => {
+                        if !(e.kind is .WouldBlock) {
+                            break
+                        }
+                    }
+                }
+
+                if !progressed {
+                    if std.sys.Clock.now() >= last_activity_ns + SOCKS5_IDLE_TIMEOUT_NS {
+                        break
+                    }
+                    let slept = try {
+                        std.tasks.sleep(std.time.millis(2))?
+                        true
+                    } catch {
+                        std.tasks.Cancelled {} => false
+                    }
+                    if !slept {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    if total_tx > 0 || total_rx > 0 {
+        pool.record_traffic(true, 0, total_tx, total_rx)
+    }
+}
+
+priv fn effective_socks5_tls_frag(
+    port: u16,
+    pool_cfg: freetg.carousel.CarouselConfig,
+) -> freetg.transport.TlsFragStrategy {
+    if port != 443 {
+        return .None
+    }
+    if pool_cfg.frag_strategy != .None {
+        pool_cfg.frag_strategy
+    } else {
+        // Default to pure TCP-segment SniSplit on HTTPS Mini App traffic (RFC-safe for all servers).
+        .SniSplit
+    }
+}
+
+/// Handles a single SOCKS5 (`RFC 1928`) client session after the initial greeting has been read.
+pub fn handle_socks5_session(
+    move client_fd: std.os.Fd,
+    greeting: [u8],
+    pool: freetg.carousel.DcCarouselPool,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls, freetg.carousel.StreamDialer, freetg.crypto.Aes256CtrAccel } {
+    let pool_cfg = pool.config()
+    let verbose = pool_cfg.verbose
+
+    if !socks5_greeting_offers_no_auth(greeting) {
+        let rej: [u8; 2] = [SOCKS5_VER, SOCKS5_AUTH_NO_ACCEPTABLE]
+        let _ = send_fd_all_nb(client_fd, rej)
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    let auth_ok: [u8; 2] = [SOCKS5_VER, SOCKS5_AUTH_NONE]
+    if !send_fd_all_nb(client_fd, auth_ok) {
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    let target = match read_socks5_request(client_fd) {
+        .Target { target } => target,
+        .Reject { rep } => {
+            let _ = send_socks5_reply(client_fd, rep)
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        .Closed => {
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+    }
+
+    let route = classify_socks5_route(target)
+    match route {
+        .TgWebGateway { host, port } => {
+            if verbose {
+                std.sys.Stdio.eprintln("[socks5] TG web redirect $host:$port -> $TG_WEB_GATEWAY_IP:$port")
+            }
+            let .Some(remote_fd) = dial_tcp_ip_nb(TG_WEB_GATEWAY_IP, port, SOCKS5_CONNECT_TIMEOUT_MS) else {
+                let _ = send_socks5_reply(client_fd, SOCKS5_REP_HOST_UNREACHABLE)
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            if !send_socks5_reply(client_fd, SOCKS5_REP_SUCCEEDED) {
+                std.sys.Net.close_quiet(move remote_fd)
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            let empty: [u8] = []
+            relay_tcp_duplex(move client_fd, move remote_fd, empty, host, .None, pool)
+        }
+        .TelegramDc { dc, is_test_dc, ip, port } => {
+            if !send_socks5_reply(client_fd, SOCKS5_REP_SUCCEEDED) {
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            let .Some(hs_vec) = read_exact_timeout(client_fd, freetg.crypto.HANDSHAKE_LEN, HANDSHAKE_TIMEOUT_NS) else {
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            if hs_vec.len() != 64 {
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            let hs_arr: [u8; 64] = [0; 64]
+            for i in 0u64..64u64 {
+                hs_arr[i] = hs_vec[i]
+            }
+            if freetg.crypto.try_plain_obfs2_handshake(hs_arr, dc, is_test_dc) is .Some(hs) {
+                if verbose {
+                    std.sys.Stdio.eprintln("[socks5] Telegram DC$dc ($ip:$port) -> Carousel DC${hs.dc_id} media=${hs.is_media}")
+                }
+                run_client_session(move client_fd, mut hs, pool)
+            } else {
+                // Non-obfs2 payload (e.g. TLS ClientHello on a Telegram IP): relay via reachable gateway/TCP.
+                if verbose {
+                    std.sys.Stdio.eprintln("[socks5] non-obfs2 on $ip:$port -> fallback TCP relay")
+                }
+                let .Some(remote_fd) = dial_tcp_ip_nb(TG_WEB_GATEWAY_IP, port, SOCKS5_CONNECT_TIMEOUT_MS) else {
+                    std.sys.Net.close_quiet(move client_fd)
+                    return
+                }
+                let strat = effective_socks5_tls_frag(port, pool_cfg)
+                relay_tcp_duplex(move client_fd, move remote_fd, hs_arr, "", strat, pool)
+            }
+        }
+        .DirectTcp { addr, port } => {
+            let sni_hint = match addr {
+                .Domain { host } => host.clone(),
+                .Ipv4 { .. } | .Ipv6 { .. } => "",
+            }
+            if verbose {
+                std.sys.Stdio.eprintln("[socks5] direct TCP $addr:$port (frag=${effective_socks5_tls_frag(port, pool_cfg)})")
+            }
+            let .Some(remote_fd) = dial_socks5_addr(addr, port) else {
+                let _ = send_socks5_reply(client_fd, SOCKS5_REP_HOST_UNREACHABLE)
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            if !send_socks5_reply(client_fd, SOCKS5_REP_SUCCEEDED) {
+                std.sys.Net.close_quiet(move remote_fd)
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            let empty: [u8] = []
+            let strat = effective_socks5_tls_frag(port, pool_cfg)
+            relay_tcp_duplex(move client_fd, move remote_fd, empty, sni_hint, strat, pool)
+        }
+    }
+}
