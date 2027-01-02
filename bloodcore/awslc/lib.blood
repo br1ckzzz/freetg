@@ -242,6 +242,41 @@ pub shareable extern service Sys {
         @ptr mut counter: [u8],
         mut data: [u8],
     ) -> i32 = "freetg_aes256_ctr_xor_blocks"
+
+    priv fn win_pac_get_current(mut out: [u8]) -> i32 = "freetg_win_pac_get_current"
+
+    priv fn win_pac_install(url: [u8], allow_replace: i32) -> i32 = "freetg_win_pac_install"
+
+    priv fn win_pac_restore() -> i32 = "freetg_win_pac_restore"
+}
+
+/// Reads the current Windows `HKCU` `AutoConfigURL` value, if any. Returns `.None` on POSIX.
+pub fn win_pac_get_current() -> Option<str> needs { Sys } {
+    let buf: [u8; 512] = [0; 512]
+    let n = Sys.win_pac_get_current(mut buf)
+    if n <= 0 {
+        return .None
+    }
+    let len = n.to_u64()
+    if len > 512 {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(buf[0..len]))
+}
+
+/// Installs a zero-admin Windows `HKCU` `AutoConfigURL` (`http://127.0.0.1:<port>/freetg-proxy.pac`)
+/// and notifies WinINET / Edge WebView2 immediately. When `allow_replace` is `true`, any prior
+/// non-FreeTG `AutoConfigURL` is saved and restored verbatim by `win_pac_restore()`.
+/// When `allow_replace` is `false`, a pre-existing non-FreeTG PAC is left untouched (returns `2`).
+/// No-op returning `0` on non-Windows platforms.
+pub fn win_pac_install(url: str, allow_replace: bool) -> i32 needs { Sys } {
+    Sys.win_pac_install(url, if allow_replace { 1 } else { 0 })
+}
+
+/// Restores the prior `AutoConfigURL` (or removes FreeTG's `/freetg-proxy.pac` if none existed)
+/// and notifies WinINET / Edge WebView2. No-op returning `0` on non-Windows platforms.
+pub fn win_pac_restore() -> i32 needs { Sys } {
+    Sys.win_pac_restore()
 }
 
 /// Hardware-accelerated AES-256-CTR block XOR (`EVP_aes_256_ctr()`).

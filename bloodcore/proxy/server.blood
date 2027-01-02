@@ -118,7 +118,11 @@ pub fn format_startup_banner(
         out.push_str(link)
         out.push_str("\n  SOCKS5 link   : ")
         out.push_str(socks_link)
-        out.push_str(" (Mini Apps + MTProto)\n")
+        out.push_str(" (Mini Apps + MTProto)\n  Mini Apps PAC : http://")
+        out.push_str(freetg.config.get_link_host(cfg.host))
+        out.push_str(":")
+        out.push_u64(port.to_u64())
+        out.push_str("/freetg-proxy.pac\n")
     }
     out.push_str("================================================================\n")
     out.to_str() ?? ""
@@ -354,6 +358,7 @@ pub fn dispatch_ipc_command(
 }
 
 priv enum InitialClientFrame {
+    Http { initial: Vec<u8> }
     Socks5 { greeting: Vec<u8> }
     Mtproto { handshake: [u8; 64] }
     Closed
@@ -394,7 +399,21 @@ priv fn read_initial_client_frame(
         }
     }
 
-    // Fast path: if byte 0 is 0x05 and fewer than 64 bytes arrived, check for a SOCKS5 greeting.
+    // Fast path 1: HTTP proxy / PAC requests (`GET `, `HEAD`, `CONNECT `).
+    if buf.len() >= 4 {
+        if buf.view_range(0, 4).eq(b"CONN") && buf.len() < 8 {
+            let need = 8 - buf.len()
+            let .Some(extra) = read_exact_timeout(fd, need, 2_000_000_000) else {
+                return .Closed
+            }
+            buf.push_bytes(extra.view_of())
+        }
+        if is_http_proxy_prefix(buf.view_of()) {
+            return .Http { initial: std.bytes.Bytes.into_vec(move buf) }
+        }
+    }
+
+    // Fast path 2: if byte 0 is 0x05 and fewer than 64 bytes arrived, check for a SOCKS5 greeting.
     if buf.len() < freetg.crypto.HANDSHAKE_LEN && buf.view_of()[0] == SOCKS5_VER {
         if buf.len() < 2 {
             let need = 2 - buf.len()
@@ -489,6 +508,10 @@ pub fn handle_client_socket(
         .Closed => {
             if verbose { std.sys.Stdio.eprintln("[session] client closed/timed out before handshake") }
             std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        .Http { initial } => {
+            handle_http_proxy_session(move client_fd, initial.view_of(), pool)
             return
         }
         .Socks5 { greeting } => {

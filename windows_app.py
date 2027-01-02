@@ -106,8 +106,35 @@ def run_selftest() -> int:
     return 0 if (ok and tcp_ok and sidecars_ok) else 1
 
 
+def _cleanup_stale_win_pac() -> None:
+    """Remove any leftover FreeTG loopback AutoConfigURL from HKCU without admin rights."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        import winreg
+
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "AutoConfigURL")
+            s = str(val or "").strip()
+            if s.startswith("http://127.0.0.1:") and s.endswith("/freetg-proxy.pac"):
+                winreg.DeleteValue(key, "AutoConfigURL")
+                try:
+                    wininet = ctypes.windll.wininet
+                    wininet.InternetSetOptionW(None, 39, None, 0)
+                    wininet.InternetSetOptionW(None, 37, None, 0)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def run_cleanup() -> int:
-    """Stop any orphaned winws/winws2 processes and stale WinDivert service without GUI."""
+    """Stop any orphaned winws/winws2 processes, stale WinDivert service, and loopback PAC."""
+    _cleanup_stale_win_pac()
     ok, msg = cleanup_stale_winws()
     payload = {
         "status": "CLEANUP_OK" if ok else "CLEANUP_WARN",

@@ -3334,3 +3334,191 @@ test "socks5_dual_protocol_server_routes_tg_dc_direct_tcp_and_0x05_mtproto" {
         assert s_snap.connections_bad == 0
     } }
 }
+
+test "http_pac_script_and_connect_tunnel_in_simhost" {
+    assert is_http_proxy_prefix(b"GET /proxy.pac HTTP/1.1\r\n")
+    assert is_http_proxy_prefix(b"HEAD /proxy.pac HTTP/1.1\r\n")
+    assert is_http_proxy_prefix(b"CONNECT telegram.org:443 HTTP/1.1\r\n")
+    assert !is_http_proxy_prefix([0x05, 0x01, 0x00, 0x00])
+    assert !is_http_proxy_prefix(b"CONNxxxx")
+
+    assert parse_connect_host_port("telegram.org:443") == .Some(Socks5Target {
+        addr: .Domain { host: "telegram.org" },
+        port: 443,
+    })
+    assert parse_connect_host_port("149.154.167.99:443") == .Some(Socks5Target {
+        addr: .Ipv4 { ip: "149.154.167.99" },
+        port: 443,
+    })
+    assert parse_connect_host_port("[::1]:8443") == .Some(Socks5Target {
+        addr: .Ipv6 { ip: "::1" },
+        port: 8443,
+    })
+    assert parse_connect_host_port("telegram.org") == .Some(Socks5Target {
+        addr: .Domain { host: "telegram.org" },
+        port: 443,
+    })
+    assert parse_connect_host_port("bad:99999").is_none()
+
+    let pac = format_pac_script_with_chain("127.0.0.1", 1080, "")
+    assert pac.contains("FindProxyForURL")
+    assert pac.contains("telegram.org")
+    assert pac.contains("149.154.167.99")
+    assert pac.contains("PROXY 127.0.0.1:1080; SOCKS5 127.0.0.1:1080; DIRECT")
+    assert pac.contains("return \"DIRECT\";")
+
+    let chained = format_pac_script_with_chain(
+        "127.0.0.1",
+        1080,
+        "function FindProxyForURL(u, h) { return 'PROXY 127.0.0.1:18080'; }",
+    )
+    assert chained.contains("__freetg_prev")
+    assert chained.contains("PROXY 127.0.0.1:18080")
+    assert chained.contains("PROXY 127.0.0.1:1080; SOCKS5 127.0.0.1:1080; DIRECT")
+    assert chained.contains("return __freetg_prev(url, host);")
+
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        std.tasks.Tasks.Deterministic,
+        tls.Disabled,
+        freetg.crypto.Aes256CtrAccel.Software,
+    } { provide { std.tasks.SimClock } {
+        std.sim.Env.seed(808)
+        let secret = freetg.crypto.normalize_secret(freetg.crypto.DEFAULT_SECRET)?
+
+        let (mini_lfd, mini_port) = bind_listener_with_retry("127.0.0.1", 0)?
+        let mini_lch = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move mini_lch) { move f => std.sys.Net.close_quiet(move f) }
+        match mini_lch.try_send(move mini_lfd) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+        }
+
+        let (listener_fd, bound_port) = bind_listener_with_retry("127.0.0.1", 0)?
+        let listeners = Vec.new_linear<std.os.Fd>()
+        Vec.push_linear(mut listeners, move listener_fd)
+
+        let roots = Shared.new(tls.TrustStore.new())
+        let pool = freetg.carousel.DcCarouselPool.new(freetg.carousel.CarouselConfig { pool_size: 0 }, move roots)
+        defer freetg.carousel.DcCarouselPool.close(move pool)
+        let stats = Shared.new_mutex(ServerStats {})
+        defer Shared.release_mutex(move stats)
+        let stop_flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop_flag)
+        let counters = Shared.new_mutex(DialCounters {})
+        defer Shared.release_mutex(move counters)
+        let up_ch = std.sync.Channel.new<StagedUpstream>(1)
+        defer std.sync.Channel.close_drain(move up_ch) { move s => staged_close(move s) }
+
+        let got_pac = std.sync.Atomic.new(false)
+        let got_connect = std.sync.Atomic.new(false)
+        let got_mini_hello = std.sync.Atomic.new(false)
+        let mini_stop = std.sync.Atomic.new(false)
+
+        provide {
+            std.sys.Stdio.Null,
+            std.sys.Dns.Memory,
+            ChannelUpstreamDialer(up_ch, 5, counters),
+        } {
+            std.sys.DnsTable.set("miniapp.example.test", ["127.0.0.1"])
+
+            let pool_srv = freetg.carousel.DcCarouselPool.share(pool)
+            let pool_box = std.sync.Channel.new<freetg.carousel.DcCarouselPool>(1)
+            defer std.sync.Channel.close_drain(move pool_box) { move p => freetg.carousel.DcCarouselPool.release(move p) }
+            send_pool_chan(pool_box, move pool_srv)
+
+            let l_box = std.sync.Channel.new<Vec<std.os.Fd>>(1)
+            defer std.sync.Channel.close_drain(move l_box) { move v =>
+                Vec.drain_with(move v) { move f => std.sys.Net.close_quiet(move f) }
+            }
+            match l_box.try_send(move listeners) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => Vec.drain_with(move item) { move f => std.sys.Net.close_quiet(move f) },
+            }
+
+            let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", bound_port)?
+            scope {
+                let t_mini = fork { run_mock_miniapp_echo_server(mini_lch, mini_stop, got_mini_hello) }
+                let t_srv = fork {
+                    if (try l_box.recv()) is .Ok(ls) {
+                        if (try pool_box.recv()) is .Ok(p) {
+                            defer freetg.carousel.DcCarouselPool.release(move p)
+                            let out_lock = Shared.new_mutex(())
+                            defer Shared.release_mutex(move out_lock)
+                            let flog = Shared.new_mutex(Option.None<freetg.config.RotatingFileLog>)
+                            defer Shared.release_mutex(move flog)
+                            serve_listeners(move ls, secret, p, stats, stop_flag, 2, 2, 0, .Disabled, .Disabled, .Disabled, out_lock, flog)
+                        } else {
+                            Vec.drain_with(move ls) { move f => std.sys.Net.close_quiet(move f) }
+                        }
+                    }
+                }
+
+                // Client 1: GET /proxy.pac returns valid PAC referencing bound_port
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let _ = (try std.sys.Net.set_nonblocking(c1, true)).is_ok()
+                    assert send_fd_all_nb(c1, b"GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                    let resp_buf = std.bytes.Bytes.with_capacity(1024)
+                    let t_start = std.sys.Clock.now()
+                    while std.sys.Clock.now() < t_start + 5_000_000_000 {
+                        match (try std.sys.Net.recv_upto(c1, mut resp_buf, 1024)) {
+                            .Ok(0) => break,
+                            .Ok(_) => continue,
+                            .Err(e) => {
+                                if !(e.kind is .WouldBlock) { break }
+                                let _ = (try std.tasks.sleep(std.time.millis(2))).is_ok()
+                            }
+                        }
+                    }
+                    let txt = std.text.from_utf8_lossy(resp_buf.view_of())
+                    if txt.contains("200 OK")
+                        && txt.contains("application/x-ns-proxy-autoconfig")
+                        && txt.contains("PROXY 127.0.0.1:$bound_port")
+                    {
+                        got_pac.store(true, .Release)
+                    }
+                }
+
+                // Client 2: HTTP CONNECT miniapp.example.test:<mini_port> tunnels synthetic TLS ClientHello
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c2) {
+                    defer std.sys.Net.close_quiet(move c2)
+                    let _ = (try std.sys.Net.set_nonblocking(c2, true)).is_ok()
+                    let req = "CONNECT miniapp.example.test:$mini_port HTTP/1.1\r\nHost: miniapp.example.test:$mini_port\r\n\r\n"
+                    assert send_fd_all_nb(c2, req)
+                    if read_exact_timeout(c2, 39, 5_000_000_000) is .Some(hdr) {
+                        let hdr_s = std.text.from_utf8_lossy(hdr.view_of())
+                        assert hdr_s.contains("200 Connection Established")
+                        let synth_ch = std.bytes.Bytes.with_capacity(48)
+                        synth_ch.push_byte(0x16)
+                        synth_ch.push_byte(0x03)
+                        synth_ch.push_byte(0x01)
+                        synth_ch.push_u16_be(43u16)
+                        synth_ch.push_str("xxxx")
+                        synth_ch.push_str("miniapp.example.test")
+                        while synth_ch.len() < 48 { synth_ch.push_byte(0x41) }
+                        assert send_fd_all_nb(c2, synth_ch.view_of())
+                        if read_exact_timeout(c2, 14, 5_000_000_000) is .Some(rep) {
+                            if rep.view_of().eq(b"MINIAPP_TLS_OK") {
+                                got_connect.store(true, .Release)
+                            }
+                        }
+                    }
+                }
+
+                mini_stop.store(true, .Release)
+                std.tasks.Task.join_ok(move t_srv)
+                std.tasks.Task.join_ok(move t_mini)
+            }
+        }
+
+        assert got_pac.load(.Acquire)
+        assert got_connect.load(.Acquire)
+        assert got_mini_hello.load(.Acquire)
+    } }
+}

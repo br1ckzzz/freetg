@@ -494,6 +494,20 @@ pub fn DcCarouselPool.config(pool: DcCarouselPool) -> CarouselConfig {
     }
 }
 
+/// Stores a pre-existing local PAC script body to chain as fallback for non-Telegram hosts.
+pub fn DcCarouselPool.set_pac_chain(pool: DcCarouselPool, prev_js: str) {
+    Shared.with_mutex(pool.state) { mut st =>
+        st.pac_prev_js = prev_js.clone()
+    }
+}
+
+/// Returns the chained fallback PAC script body, or empty string when running standalone.
+pub fn DcCarouselPool.pac_chain(pool: DcCarouselPool) -> str {
+    Shared.with_mutex(pool.state) { mut st =>
+        st.pac_prev_js.clone()
+    }
+}
+
 /// Returns the number of currently parked idle streaming sockets.
 pub fn DcCarouselPool.active_idle_count(pool: DcCarouselPool) -> u64 {
     Shared.with_mutex(pool.idle) { mut ipool =>

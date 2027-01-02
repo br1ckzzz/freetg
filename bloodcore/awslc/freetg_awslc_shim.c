@@ -1618,3 +1618,223 @@ int32_t freetg_aes256_ctr_xor_blocks(const uint8_t *key, uint8_t *counter,
     }
     return 0;
 }
+
+/* ---- Part C: Zero-admin Windows HKCU AutoConfigURL (proxy.pac) helper ---- */
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <wininet.h>
+
+static const wchar_t kInternetSettingsKey[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+static const wchar_t kAutoConfigUrlValue[] = L"AutoConfigURL";
+static const wchar_t kLoopbackPacPrefix[] = L"http://127.0.0.1:";
+static const wchar_t kPacSuffix[] = L"/freetg-proxy.pac";
+
+static wchar_t g_installed_pac_url[160];
+static wchar_t g_prev_pac_url[256];
+static int g_has_prev_pac = 0;
+static int g_pac_installed = 0;
+static int g_pac_atexit_registered = 0;
+
+static int wstr_starts_with(const wchar_t *s, const wchar_t *prefix) {
+    size_t plen = wcslen(prefix);
+    return wcsncmp(s, prefix, plen) == 0;
+}
+
+static int wstr_ends_with(const wchar_t *s, const wchar_t *suffix) {
+    size_t slen = wcslen(s);
+    size_t xlen = wcslen(suffix);
+    if (slen < xlen) {
+        return 0;
+    }
+    return wcscmp(s + (slen - xlen), suffix) == 0;
+}
+
+static void notify_wininet_proxy_changed(void) {
+    (void)InternetSetOptionW(NULL, INTERNET_OPTION_SETTINGS_CHANGED, NULL, 0);
+    (void)InternetSetOptionW(NULL, INTERNET_OPTION_REFRESH, NULL, 0);
+}
+
+static int is_valid_loopback_pac_ascii(const uint8_t *url, size_t len) {
+    static const char kPrefix[] = "http://127.0.0.1:";
+    static const char kSuffix[] = "/freetg-proxy.pac";
+    size_t plen = sizeof(kPrefix) - 1u;
+    size_t slen = sizeof(kSuffix) - 1u;
+    if (url == NULL || len <= plen + slen || len >= 128u) {
+        return 0;
+    }
+    if (memcmp(url, kPrefix, plen) != 0 || memcmp(url + len - slen, kSuffix, slen) != 0) {
+        return 0;
+    }
+    for (size_t i = plen; i < len - slen; i++) {
+        if (url[i] < '0' || url[i] > '9') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int32_t freetg_win_pac_get_current(uint8_t *out, size_t cap) {
+    if (out == NULL || cap == 0u) {
+        return 0;
+    }
+    HKEY hkey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kInternetSettingsKey, 0,
+                      KEY_QUERY_VALUE, &hkey) != ERROR_SUCCESS) {
+        return 0;
+    }
+    wchar_t current[256];
+    DWORD cb = (DWORD)sizeof(current);
+    DWORD type = 0;
+    int32_t written = 0;
+    if (RegQueryValueExW(hkey, kAutoConfigUrlValue, NULL, &type,
+                         (LPBYTE)current, &cb) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        current[255] = L'\0';
+        size_t wlen = wcslen(current);
+        int needed = WideCharToMultiByte(CP_UTF8, 0, current, (int)wlen, NULL, 0, NULL, NULL);
+        if (needed > 0 && (size_t)needed <= cap) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, current, (int)wlen, (char *)out, (int)cap, NULL, NULL);
+            if (n > 0) {
+                written = (int32_t)n;
+            }
+        }
+    }
+    (void)RegCloseKey(hkey);
+    return written;
+}
+
+int32_t freetg_win_pac_restore(void) {
+    HKEY hkey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kInternetSettingsKey, 0,
+                      KEY_QUERY_VALUE | KEY_SET_VALUE, &hkey) != ERROR_SUCCESS) {
+        g_pac_installed = 0;
+        g_has_prev_pac = 0;
+        g_installed_pac_url[0] = L'\0';
+        g_prev_pac_url[0] = L'\0';
+        return 0;
+    }
+    wchar_t current[256];
+    DWORD cb = (DWORD)sizeof(current);
+    DWORD type = 0;
+    int changed = 0;
+    if (RegQueryValueExW(hkey, kAutoConfigUrlValue, NULL, &type,
+                         (LPBYTE)current, &cb) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        current[255] = L'\0';
+        int matches_ours = (g_pac_installed && g_installed_pac_url[0] != L'\0' &&
+                            wcscmp(current, g_installed_pac_url) == 0);
+        int is_freetg_loopback = (wstr_starts_with(current, kLoopbackPacPrefix) &&
+                                  wstr_ends_with(current, kPacSuffix));
+        if (matches_ours || is_freetg_loopback) {
+            if (g_has_prev_pac && g_prev_pac_url[0] != L'\0') {
+                DWORD bytes = (DWORD)((wcslen(g_prev_pac_url) + 1u) * sizeof(wchar_t));
+                if (RegSetValueExW(hkey, kAutoConfigUrlValue, 0, REG_SZ,
+                                   (const BYTE *)g_prev_pac_url, bytes) == ERROR_SUCCESS) {
+                    changed = 1;
+                }
+            } else {
+                if (RegDeleteValueW(hkey, kAutoConfigUrlValue) == ERROR_SUCCESS) {
+                    changed = 1;
+                }
+            }
+        }
+    }
+    (void)RegCloseKey(hkey);
+    g_pac_installed = 0;
+    g_has_prev_pac = 0;
+    g_installed_pac_url[0] = L'\0';
+    g_prev_pac_url[0] = L'\0';
+    if (changed) {
+        notify_wininet_proxy_changed();
+    }
+    return changed;
+}
+
+static void freetg_win_pac_atexit(void) {
+    if (g_pac_installed) {
+        (void)freetg_win_pac_restore();
+    }
+}
+
+int32_t freetg_win_pac_install(const uint8_t *url, size_t len, int32_t allow_replace) {
+    if (!is_valid_loopback_pac_ascii(url, len)) {
+        return -1;
+    }
+    wchar_t wurl[160];
+    for (size_t i = 0u; i < len; i++) {
+        wurl[i] = (wchar_t)url[i];
+    }
+    wurl[len] = L'\0';
+
+    HKEY hkey = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kInternetSettingsKey, 0, NULL,
+                        REG_OPTION_NON_VOLATILE, KEY_QUERY_VALUE | KEY_SET_VALUE,
+                        NULL, &hkey, NULL) != ERROR_SUCCESS) {
+        return -1;
+    }
+
+    wchar_t existing[256];
+    DWORD cb = (DWORD)sizeof(existing);
+    DWORD type = 0;
+    g_has_prev_pac = 0;
+    g_prev_pac_url[0] = L'\0';
+    if (RegQueryValueExW(hkey, kAutoConfigUrlValue, NULL, &type,
+                         (LPBYTE)existing, &cb) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        existing[255] = L'\0';
+        int is_ours = (wstr_starts_with(existing, kLoopbackPacPrefix) &&
+                       wstr_ends_with(existing, kPacSuffix));
+        if (existing[0] != L'\0' && !is_ours) {
+            if (!allow_replace) {
+                (void)RegCloseKey(hkey);
+                return 2; /* Preserve user's existing non-FreeTG PAC */
+            }
+            size_t elen = wcslen(existing);
+            if (elen < 255u) {
+                memcpy(g_prev_pac_url, existing, (elen + 1u) * sizeof(wchar_t));
+                g_has_prev_pac = 1;
+            }
+        }
+    }
+
+    DWORD bytes = (DWORD)((len + 1u) * sizeof(wchar_t));
+    LONG rc = RegSetValueExW(hkey, kAutoConfigUrlValue, 0, REG_SZ,
+                             (const BYTE *)wurl, bytes);
+    (void)RegCloseKey(hkey);
+    if (rc != ERROR_SUCCESS) {
+        g_has_prev_pac = 0;
+        g_prev_pac_url[0] = L'\0';
+        return -1;
+    }
+    memcpy(g_installed_pac_url, wurl, (len + 1u) * sizeof(wchar_t));
+    g_pac_installed = 1;
+    if (!g_pac_atexit_registered) {
+        (void)atexit(freetg_win_pac_atexit);
+        g_pac_atexit_registered = 1;
+    }
+    notify_wininet_proxy_changed();
+    return 1;
+}
+#else
+int32_t freetg_win_pac_get_current(uint8_t *out, size_t cap) {
+    (void)out;
+    (void)cap;
+    return 0;
+}
+
+int32_t freetg_win_pac_install(const uint8_t *url, size_t len, int32_t allow_replace) {
+    (void)url;
+    (void)len;
+    (void)allow_replace;
+    return 0;
+}
+
+int32_t freetg_win_pac_restore(void) {
+    return 0;
+}
+#endif

@@ -785,3 +785,382 @@ pub fn handle_socks5_session(
         }
     }
 }
+
+priv const MAX_HTTP_PROXY_HEADER_BYTES: u64 = 8_192
+
+/// Returns `true` if `buf` begins with an HTTP request verb handled by BloodCore's
+/// local Mini-Apps PAC / HTTP-CONNECT listener (`GET `, `HEAD`, or `CONNECT `).
+pub fn is_http_proxy_prefix(buf: [u8]) -> bool {
+    if buf.len() < 4 {
+        return false
+    }
+    let h = buf[0..4]
+    if h.eq(b"GET ") || h.eq(b"HEAD") {
+        return true
+    }
+    if buf.len() >= 8 && buf[0..8].eq(b"CONNECT ") {
+        return true
+    }
+    false
+}
+
+/// Generates a targeted Proxy Auto-Config (`freetg-proxy.pac`) script that routes ONLY
+/// Telegram Web / Mini-App bootstrap domains (`telegram.org`, `*.telegram.org`, `t.me`,
+/// `*.t.me`, `telegram.me`, `149.154.167.99`) through `proxy_host:proxy_port` while
+/// delegating all other traffic either to `DIRECT` or to a pre-existing chained PAC (`prev_pac_js`).
+pub fn format_pac_script_with_chain(
+    proxy_host: str,
+    proxy_port: u16,
+    prev_pac_js: str,
+) -> str {
+    let host = if proxy_host.trim().is_empty() { "127.0.0.1" } else { proxy_host.trim() }
+    if prev_pac_js.trim().is_empty() {
+        return "function FindProxyForURL(url, host) {\n  var h = (host || \"\").toLowerCase();\n  if (h === \"telegram.org\" || dnsDomainIs(h, \".telegram.org\") ||\n      h === \"t.me\" || dnsDomainIs(h, \".t.me\") ||\n      h === \"telegram.me\" || dnsDomainIs(h, \".telegram.me\") ||\n      h === \"149.154.167.99\") {\n    return \"PROXY $host:$proxy_port; SOCKS5 $host:$proxy_port; DIRECT\";\n  }\n  return \"DIRECT\";\n}\n"
+    }
+    let out = std.bytes.Bytes.with_capacity(prev_pac_js.len() + 512)
+    out.push_str("var __freetg_prev = (function() {\n")
+    out.push_str(prev_pac_js)
+    out.push_str("\nreturn typeof FindProxyForURL === \"function\" ? FindProxyForURL : function() { return \"DIRECT\"; };\n})();\n")
+    out.push_str("function FindProxyForURL(url, host) {\n")
+    out.push_str("  var h = (host || \"\").toLowerCase();\n")
+    out.push_str("  if (h === \"telegram.org\" || dnsDomainIs(h, \".telegram.org\") ||\n")
+    out.push_str("      h === \"t.me\" || dnsDomainIs(h, \".t.me\") ||\n")
+    out.push_str("      h === \"telegram.me\" || dnsDomainIs(h, \".telegram.me\") ||\n")
+    out.push_str("      h === \"149.154.167.99\") {\n")
+    out.push_str("    return \"PROXY ")
+    out.push_str(host)
+    out.push_str(":")
+    out.push_u64(proxy_port.to_u64())
+    out.push_str("; SOCKS5 ")
+    out.push_str(host)
+    out.push_str(":")
+    out.push_u64(proxy_port.to_u64())
+    out.push_str("; DIRECT\";\n  }\n  return __freetg_prev(url, host);\n}\n")
+    out.to_str() ?? ""
+}
+
+/// Fetches an existing local loopback HTTP PAC script (`http://127.0.0.1:<port>/<path>` or
+/// `http://localhost:<port>/<path>`) for safe chaining. Strictly loopback-only, 1.5 s timeout,
+/// capped at 64 KiB, and returns `.None` if unreachable or not a valid `FindProxyForURL` script.
+pub fn fetch_local_http_pac(
+    url: str,
+) -> Option<str> needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let trimmed = url.trim()
+    let low = std.text.ascii_lower_str(trimmed)
+    let after_host_opt: Option<str> = if low.starts_with("http://127.0.0.1:") {
+        .Some(trimmed[17..trimmed.len()].clone())
+    } else if low.starts_with("http://localhost:") {
+        .Some(trimmed[17..trimmed.len()].clone())
+    } else {
+        .None
+    }
+    let .Some(after_host) = after_host_opt else {
+        return .None
+    }
+    let slash = std.bytes.find_byte(after_host, 0, after_host.len(), '/')
+    let port_str = after_host[0..slash]
+    let p_opt: Option<u64> = try std.num.parse_u64(port_str)
+    let .Some(p_u64) = p_opt else { return .None }
+    if p_u64 == 0 || p_u64 > 65535 {
+        return .None
+    }
+    let port = p_u64.to_u16()
+    let path = if slash < after_host.len() {
+        after_host[slash..after_host.len()].clone()
+    } else {
+        "/proxy.pac"
+    }
+    let .Some(fd) = dial_tcp_ip_nb("127.0.0.1", port, 1_500) else {
+        return .None
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req = "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+    if !send_fd_all_nb(fd, req) {
+        return .None
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    let start_ns = std.sys.Clock.now()
+    while raw.len() < 65_536 {
+        let want = 65_536 - raw.len()
+        match (try std.sys.Net.recv_upto(fd, mut raw, want)) {
+            .Ok(0) => break,
+            .Ok(_) => continue,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    break
+                }
+                if std.sys.Clock.now() >= start_ns + 1_500_000_000 {
+                    break
+                }
+                let ok = try {
+                    std.tasks.sleep(std.time.millis(5))?
+                    true
+                } catch {
+                    std.tasks.Cancelled {} => false
+                }
+                if !ok {
+                    break
+                }
+            }
+        }
+    }
+
+    let .Some(hdr_end) = find_http_header_end(raw.view_of()) else {
+        return .None
+    }
+    let hdr_txt = std.text.from_utf8_lossy(raw.view_range(0, hdr_end))
+    if !hdr_txt.contains(" 200 ") {
+        return .None
+    }
+    let body = std.text.from_utf8_lossy(raw.view_range(hdr_end, raw.len()))
+    if !body.contains("FindProxyForURL") {
+        return .None
+    }
+    .Some(body)
+}
+
+/// Parses an HTTP `CONNECT` authority (`host:port`, `[ipv6]:port`, or `host`) into a `Socks5Target`.
+pub fn parse_connect_host_port(authority: str) -> Option<Socks5Target> {
+    let s = authority.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if s.starts_with("[") {
+        let close = std.bytes.find_byte(s, 0, s.len(), ']')
+        if close >= s.len() || close <= 1 {
+            return .None
+        }
+        let ip = s[1..close].clone()
+        let port: u16 = if close + 1 < s.len() && s.byte(close + 1) == ':' {
+            let p_str = s[close + 2..s.len()]
+            let p_opt: Option<u64> = try std.num.parse_u64(p_str)
+            let .Some(p_u64) = p_opt else { return .None }
+            if p_u64 == 0 || p_u64 > 65535 { return .None }
+            p_u64.to_u16()
+        } else {
+            443u16
+        }
+        return .Some(Socks5Target { addr: .Ipv6 { ip }, port })
+    }
+
+    let colon = std.bytes.find_byte(s, 0, s.len(), ':')
+    let (host_str, port): (str, u16) = if colon < s.len() {
+        let h = s[0..colon].trim().clone()
+        let p_str = s[colon + 1..s.len()].trim()
+        let p_opt: Option<u64> = try std.num.parse_u64(p_str)
+        let .Some(p_u64) = p_opt else { return .None }
+        if p_u64 == 0 || p_u64 > 65535 { return .None }
+        (h, p_u64.to_u16())
+    } else {
+        (s.clone(), 443u16)
+    }
+    if host_str.is_empty() {
+        return .None
+    }
+    let addr = if parse_ipv4_octets(host_str).is_some() {
+        Socks5Addr.Ipv4 { ip: host_str }
+    } else {
+        Socks5Addr.Domain { host: host_str }
+    }
+    .Some(Socks5Target { addr, port })
+}
+
+priv fn find_http_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 {
+        return .None
+    }
+    let pos = std.bytes.find(buf, 0, buf.len(), b"\r\n\r\n")
+    if pos < buf.len() {
+        .Some(pos + 4)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_http_request_line(header_bytes: [u8]) -> Option<(str, str)> {
+    let crlf = std.bytes.find(header_bytes, 0, header_bytes.len(), b"\r\n")
+    let line_end = if crlf < header_bytes.len() { crlf } else { header_bytes.len() }
+    let line = std.text.from_utf8_lossy(header_bytes[0..line_end])
+    let sp1 = std.bytes.find_byte(line, 0, line.len(), ' ')
+    if sp1 == 0 || sp1 >= line.len() {
+        return .None
+    }
+    let method = line[0..sp1].clone()
+    let rest_start = sp1 + 1
+    let sp2 = std.bytes.find_byte(line, rest_start, line.len(), ' ')
+    let target = if sp2 < line.len() {
+        line[rest_start..sp2].clone()
+    } else {
+        line[rest_start..line.len()].clone()
+    }
+    if target.is_empty() {
+        return .None
+    }
+    .Some((method, target))
+}
+
+/// Handles a single local HTTP request (`GET /proxy.pac` for Windows WebView2 auto-config
+/// or `CONNECT host:port HTTP/1.1` tunnel with smart Telegram gateway rerouting and Anti-DPI).
+pub fn handle_http_proxy_session(
+    move client_fd: std.os.Fd,
+    initial: [u8],
+    pool: freetg.carousel.DcCarouselPool,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
+    let pool_cfg = pool.config()
+    let verbose = pool_cfg.verbose
+
+    let buf = std.bytes.Bytes.with_capacity(512)
+    buf.push_bytes(initial)
+    let start_ns = std.sys.Clock.now()
+
+    let header_end_opt: Option<u64> = find_http_header_end(buf.view_of())
+    while header_end_opt.is_none() {
+        if buf.len() >= MAX_HTTP_PROXY_HEADER_BYTES {
+            let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let want = MAX_HTTP_PROXY_HEADER_BYTES - buf.len()
+        match (try std.sys.Net.recv_upto(client_fd, mut buf, want)) {
+            .Ok(0) => {
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            .Ok(_) => {
+                header_end_opt = find_http_header_end(buf.view_of())
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    std.sys.Net.close_quiet(move client_fd)
+                    return
+                }
+                if std.sys.Clock.now() >= start_ns + SOCKS5_REQUEST_TIMEOUT_NS {
+                    std.sys.Net.close_quiet(move client_fd)
+                    return
+                }
+                let ok = try {
+                    std.tasks.sleep(std.time.millis(2))?
+                    true
+                } catch {
+                    std.tasks.Cancelled {} => false
+                }
+                if !ok {
+                    std.sys.Net.close_quiet(move client_fd)
+                    return
+                }
+            }
+        }
+    }
+
+    let .Some(header_end) = header_end_opt else {
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+    let .Some((method, target)) = parse_http_request_line(buf.view_range(0, header_end)) else {
+        let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    if method == "GET" || method == "HEAD" {
+        let is_pac = target == "/freetg-proxy.pac"
+            || target.starts_with("/freetg-proxy.pac?")
+            || target == "/proxy.pac"
+            || target.starts_with("/proxy.pac?")
+            || target == "/wpad.dat"
+        if is_pac {
+            let local_port = (try std.sys.Net.local_port(client_fd)).ok() ?? 1080u16
+            let prev_js = pool.pac_chain()
+            let body = format_pac_script_with_chain("127.0.0.1", local_port, prev_js)
+            let resp = std.bytes.Bytes.with_capacity(body.len() + 192)
+            resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: ")
+            resp.push_u64(body.len())
+            resp.push_str("\r\nCache-Control: no-cache, no-store\r\nConnection: close\r\n\r\n")
+            if method == "GET" {
+                resp.push_str(body)
+            }
+            let _ = send_fd_all_nb(client_fd, resp.view_of())
+            if verbose {
+                std.sys.Stdio.eprintln("[http] served $target (port=$local_port)")
+            }
+        } else {
+            let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        }
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    if method != "CONNECT" {
+        let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    let .Some(socks_target) = parse_connect_host_port(target) else {
+        let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    let tail_bytes = buf.view_range(header_end, buf.len()).to_vec()
+    let route = classify_socks5_route(socks_target)
+    match route {
+        .TgWebGateway { host, port } => {
+            if verbose {
+                std.sys.Stdio.eprintln("[http-connect] TG web redirect $host:$port -> $TG_WEB_GATEWAY_IP:$port")
+            }
+            let .Some(remote_fd) = dial_tcp_ip_nb(TG_WEB_GATEWAY_IP, port, SOCKS5_CONNECT_TIMEOUT_MS) else {
+                let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            if !send_fd_all_nb(client_fd, b"HTTP/1.1 200 Connection Established\r\n\r\n") {
+                std.sys.Net.close_quiet(move remote_fd)
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            relay_tcp_duplex(move client_fd, move remote_fd, tail_bytes.view_of(), host, .None, pool)
+        }
+        .TelegramDc { ip, port, .. } => {
+            let remote_opt: Option<std.os.Fd> = match dial_tcp_ip_nb(TG_WEB_GATEWAY_IP, port, SOCKS5_CONNECT_TIMEOUT_MS) {
+                .Some(fd) => .Some(fd),
+                .None => dial_tcp_ip_nb(ip, port, SOCKS5_CONNECT_TIMEOUT_MS),
+            }
+            let .Some(remote_fd) = move remote_opt else {
+                let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            if !send_fd_all_nb(client_fd, b"HTTP/1.1 200 Connection Established\r\n\r\n") {
+                std.sys.Net.close_quiet(move remote_fd)
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            let strat = effective_socks5_tls_frag(port, pool_cfg)
+            relay_tcp_duplex(move client_fd, move remote_fd, tail_bytes.view_of(), "", strat, pool)
+        }
+        .DirectTcp { addr, port } => {
+            let sni_hint = match addr {
+                .Domain { host } => host.clone(),
+                .Ipv4 { .. } | .Ipv6 { .. } => "",
+            }
+            if verbose {
+                std.sys.Stdio.eprintln("[http-connect] direct TCP $addr:$port")
+            }
+            let .Some(remote_fd) = dial_socks5_addr(addr, port) else {
+                let _ = send_fd_all_nb(client_fd, b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            if !send_fd_all_nb(client_fd, b"HTTP/1.1 200 Connection Established\r\n\r\n") {
+                std.sys.Net.close_quiet(move remote_fd)
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            let strat = effective_socks5_tls_frag(port, pool_cfg)
+            relay_tcp_duplex(move client_fd, move remote_fd, tail_bytes.view_of(), sni_hint, strat, pool)
+        }
+    }
+}

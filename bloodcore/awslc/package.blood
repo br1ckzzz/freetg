@@ -32,6 +32,9 @@ Package {
             "freetg_tls_conn_negotiated_version",
             "freetg_tls_conn_free",
             "freetg_aes256_ctr_xor_blocks",
+            "freetg_win_pac_get_current",
+            "freetg_win_pac_install",
+            "freetg_win_pac_restore",
         ]
         archives: [
             Archive {
@@ -66,7 +69,7 @@ Package {
             libs: ["anomaly_awslc_ssl", "anomaly_awslc_crypto"]
         }
         windows: Link {
-            libs: ["ws2_32", "advapi32", "bcrypt", "user32"]
+            libs: ["ws2_32", "advapi32", "bcrypt", "user32", "wininet"]
         }
     }
 }
